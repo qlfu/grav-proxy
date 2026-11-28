@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -153,6 +154,7 @@ function FindProxyForURL(url, host) {
 
 type ControlHooks struct {
 	Status  func() map[string]any
+	Logs    func(since uint64) map[string]any
 	Toggle  func() (bool, error)
 	Reload  func() error
 	Recheck func() error
@@ -282,6 +284,22 @@ func (s *Server) Handler() http.Handler {
 		data := map[string]any{"ok": true}
 		if s.hooks.Status != nil {
 			data = s.hooks.Status()
+		}
+		writeJSON(w, http.StatusOK, data)
+	})
+	mux.HandleFunc("/_ctl/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		var since uint64
+		if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+			if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				since = n
+			}
+		}
+		data := map[string]any{"seq": uint64(0), "lines": []any{}}
+		if s.hooks.Logs != nil {
+			data = s.hooks.Logs(since)
 		}
 		writeJSON(w, http.StatusOK, data)
 	})

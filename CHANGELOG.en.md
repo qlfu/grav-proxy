@@ -2,6 +2,19 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.3` — Network-Switch Auto-Recovery, Live Status/Logs & Taskbar Icon Fix
+
+- **Network-change resilience & subscription preservation**:
+  - GUI now keeps `subscriptionUrl` in the input box and **Update** re-probes the subscription rather than pinning to a single stale `vless://` node.
+  - Tray service now runs a startup check 2s after `--tray` launch, watches network interface/IP changes and sleep-wake transitions every 5s, and performs periodic health checks every 90s (`recoverProxy`), automatically picking a working node and recreating the outbound on failure.
+- **Real-time status & live logging**:
+  - Added a 250-entry ring log buffer persisted to `%LOCALAPPDATA%\GravProxy\gravproxy.log` (with >512 KB rotation), `/_ctl/logs?since=...`, and enriched `/_ctl/status` (`uptimeSec`, `pacActive`, `externalProxy`, `lastCheckAt`).
+  - GUI streams `status:live` and `log:line` every 1.5s, showing live uptime, active node with inline **Switch** button, live **Browser PAC** status, and live logs with **Clear**.
+- **Windows taskbar icon fix**:
+  - Sets distinct explicit `SetCurrentProcessExplicitAppUserModelID` values (`qlfu.GravProxy.GUI`, `qlfu.GravProxy.Tray`, `qlfu.GravProxy.Launcher.<target>`) so Windows 11 stops grouping the installer window under the patched `OpenCode.lnk` icon.
+
+---
+
 ## `v2.0.2` — Automatic Happ TUN-Only Mode & Clean Immediate Uninstall
 
 - **Automatic Happ TUN-only mode**:

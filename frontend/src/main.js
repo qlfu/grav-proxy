@@ -7,17 +7,35 @@ const state = {
   claudeScheme: 'bearer',
   busy: false,
   availUpdate: null,
-  installed: false
+  installed: false,
+  savedSubUrl: '',
+  savedEndpointUrl: ''
 };
+
+const MAX_LOG_LINES = 500;
 
 const $ = (id) => document.getElementById(id);
 
 function appendLog(line) {
   const pre = $('txt-log');
-  pre.textContent += (pre.textContent ? '\n' : '') + line;
+  const next = (pre.textContent ? pre.textContent.split('\n') : []);
+  next.push(String(line || ''));
+  if (next.length > MAX_LOG_LINES) {
+    next.splice(0, next.length - MAX_LOG_LINES);
+  }
+  pre.textContent = next.join('\n');
   pre.scrollTop = pre.scrollHeight;
   const clean = String(line || '').trim();
   if (clean) $('txt-last-log').textContent = clean;
+}
+
+function formatUptime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return `${s}с`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}м ${s % 60}с`;
+  const h = Math.floor(m / 60);
+  return `${h}ч ${m % 60}м`;
 }
 
 function setBusy(v) {
@@ -113,10 +131,12 @@ function updateComponentCounter() {
 function collectRequest() {
   const isCustom = !$('txt-smartdns').classList.contains('hidden');
   const sdUrl = isCustom ? $('txt-smartdns').value.trim() : state.sdUrl;
+  const typed = $('txt-vless').value.trim();
+  const preservedSub = (state.savedSubUrl && (!typed || typed === state.savedEndpointUrl)) ? state.savedSubUrl : '';
   return {
     mode: state.mode,
-    endpointInput: $('txt-vless').value.trim(),
-    subscriptionUrl: '',
+    endpointInput: typed,
+    subscriptionUrl: preservedSub,
     smartDnsUrl: sdUrl,
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
@@ -137,13 +157,17 @@ function updateStepRow(key, stepState, text) {
   if (stEl) stEl.textContent = text || '';
 }
 
-function refreshSidebarState(st) {
+function applyLiveStatus(st) {
+  if (!st) return;
   state.installed = !!st.installed;
   const dot = $('dot-install-state');
   const txt = $('txt-install-state');
-  if (st.proxyRunning) {
+  if (st.paused) {
+    dot.className = 'sq-dot warn';
+    txt.textContent = 'На паузе';
+  } else if (st.proxyRunning) {
     dot.className = 'sq-dot ok';
-    txt.textContent = 'Прокси активен';
+    txt.textContent = st.uptimeSec > 0 ? `Прокси активен · ${formatUptime(st.uptimeSec)}` : 'Прокси активен';
   } else if (st.installed) {
     dot.className = 'sq-dot warn';
     txt.textContent = 'Установлен (остановлен)';
@@ -151,13 +175,59 @@ function refreshSidebarState(st) {
     dot.className = 'sq-dot';
     txt.textContent = 'Не установлен';
   }
-  $('txt-target-path').textContent = st.shortDataDir || 'AppData\\Local\\GravProxy';
+
+  const nodeEl = $('txt-active-node');
+  if (nodeEl) {
+    const label = st.activeNode || (st.proxyRunning ? (st.mode || 'активен') : '—');
+    nodeEl.textContent = label;
+    nodeEl.title = label;
+  }
+  const repickBtn = $('btn-repick');
+  if (repickBtn) {
+    repickBtn.classList.toggle('hidden', !(st.proxyRunning && !st.paused && st.pacRunning));
+  }
+
+  const pacDot = $('dot-pac-state');
+  const pacTxt = $('txt-pac-state');
+  if (pacDot && pacTxt) {
+    switch (st.pacState) {
+      case 'ok':
+        pacDot.className = 'sq-dot ok';
+        pacTxt.textContent = 'Активен (:28081)';
+        break;
+      case 'external':
+        pacDot.className = 'sq-dot warn';
+        pacTxt.textContent = 'Внешний прокси / VPN';
+        break;
+      case 'missing':
+        pacDot.className = 'sq-dot err';
+        pacTxt.textContent = 'Сброшен (ожидание...)';
+        break;
+      default:
+        pacDot.className = 'sq-dot';
+        pacTxt.textContent = 'Отключён';
+    }
+  }
   $('btn-install').textContent = st.installed ? 'Обновить' : 'Установить';
+}
+
+function refreshSidebarState(st) {
+  state.installed = !!st.installed;
+  applyLiveStatus({
+    installed: st.installed,
+    proxyRunning: st.proxyRunning,
+    pacRunning: st.pacRunning,
+    activeNode: st.activeEndpoint || '',
+    mode: st.config?.mode || '',
+    pacState: st.config?.components?.browserPac ? (st.pacRunning ? 'ok' : 'missing') : 'off'
+  });
+  $('txt-target-path').textContent = st.shortDataDir || 'AppData\\Local\\GravProxy';
 }
 
 async function init() {
   if (rt()) {
     rt().EventsOn('log:line', (line) => appendLog(line));
+    rt().EventsOn('status:live', (st) => applyLiveStatus(st));
     rt().EventsOn('progress:update', (p) => {
       if (p) {
         $('prog-bar').style.width = `${p.percent || 0}%`;
@@ -202,6 +272,21 @@ async function init() {
   $('btn-tab-steps').addEventListener('click', () => selectExecTab('steps'));
   $('btn-tab-log').addEventListener('click', () => selectExecTab('log'));
   $('btn-log-preview').addEventListener('click', () => selectExecTab('log'));
+  $('btn-clear-log').addEventListener('click', () => {
+    $('txt-log').textContent = '';
+    $('txt-last-log').textContent = 'Журнал пуст';
+  });
+  $('btn-repick').addEventListener('click', async () => {
+    if (state.busy) return;
+    $('btn-repick').disabled = true;
+    try {
+      await app()?.RepickNode();
+      const live = await app()?.GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } finally {
+      $('btn-repick').disabled = false;
+    }
+  });
   $('btn-copy-log').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText($('txt-log').textContent);
@@ -324,10 +409,12 @@ async function init() {
     if (st.config.mode === 'smartdns') setMode('smartdns');
     else setMode('vless');
 
-    if (st.config.endpointUrl) $('txt-vless').value = st.config.endpointUrl;
-    else if (st.config.subscriptionUrl) $('txt-vless').value = st.config.subscriptionUrl;
-    else if (st.happDiscovery?.endpointUrl) $('txt-vless').value = st.happDiscovery.endpointUrl;
+    state.savedSubUrl = st.config.subscriptionUrl || '';
+    state.savedEndpointUrl = st.config.endpointUrl || '';
+    if (st.config.subscriptionUrl) $('txt-vless').value = st.config.subscriptionUrl;
+    else if (st.config.endpointUrl) $('txt-vless').value = st.config.endpointUrl;
     else if (st.happDiscovery?.subUrl) $('txt-vless').value = st.happDiscovery.subUrl;
+    else if (st.happDiscovery?.endpointUrl) $('txt-vless').value = st.happDiscovery.endpointUrl;
 
     const savedSd = st.config.smartDnsUrl || 'smartdns://auto';
     const matching = Array.from(document.querySelectorAll('[data-sd-url]')).find((b) => b.dataset.sdUrl.toLowerCase() === savedSd.toLowerCase());
@@ -350,6 +437,10 @@ async function init() {
     updateComponentCounter();
     updateEndpointSummary();
     refreshSidebarState(st);
+    try {
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } catch {}
 
     if (st.bypassWarnings && st.bypassWarnings.length) {
       st.bypassWarnings.forEach((w) => appendLog('  [WARN] ' + w));

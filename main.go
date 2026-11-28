@@ -42,6 +42,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch strings.ToLower(os.Args[1]) {
 		case "--tray":
+			_ = patcher.SetProcessAppUserModelID("qlfu.GravProxy.Tray")
 			if err := tray.Run(selfExe); err != nil {
 				os.Exit(1)
 			}
@@ -51,6 +52,7 @@ func main() {
 			if len(os.Args) > 2 {
 				target = os.Args[2]
 			}
+			_ = patcher.SetProcessAppUserModelID("qlfu.GravProxy.Launcher." + strings.ToLower(strings.TrimSpace(target)))
 			var forward []string
 			if len(os.Args) > 3 {
 				forward = os.Args[3:]
@@ -62,6 +64,7 @@ func main() {
 		}
 	}
 
+	_ = patcher.SetProcessAppUserModelID("qlfu.GravProxy.GUI")
 	patcher.CloseExistingGUIInstances()
 	patcher.WriteGUIPidFile()
 	defer patcher.RemoveGUIPidFile()

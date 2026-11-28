@@ -140,20 +140,26 @@ type notifyIconDataW struct {
 }
 
 type Service struct {
-	dataDir    string
-	selfExe    string
-	token      string
-	cfg        config.Config
-	mgr         *engine.Manager
-	pacSrv      *pac.Server
-	hwnd        atomic.Uintptr
-	hIcon       uintptr
-	iconRemoved atomic.Bool
-	paused      atomic.Bool
-	mu         sync.Mutex
-	activeInfo string
-	availUpd   *updater.ReleaseInfo
-	stopCh     chan struct{}
+	dataDir      string
+	selfExe      string
+	token        string
+	cfg          config.Config
+	mgr          *engine.Manager
+	pacSrv       *pac.Server
+	logs         *LogBuffer
+	startedAt    time.Time
+	hwnd         atomic.Uintptr
+	hIcon        uintptr
+	iconRemoved  atomic.Bool
+	paused       atomic.Bool
+	mu           sync.Mutex
+	recoverMu    sync.Mutex
+	activeInfo   string
+	lastPACState string
+	lastCheckAt  string
+	lastCheckOk  bool
+	availUpd     *updater.ReleaseInfo
+	stopCh       chan struct{}
 }
 
 var activeService *Service
@@ -191,17 +197,20 @@ func Run(selfExe string) error {
 	}
 
 	svc := &Service{
-		dataDir: dataDir,
-		selfExe: selfExe,
-		token:   tok,
-		cfg:     cfg,
-		mgr:     engine.NewManager(),
-		stopCh:  make(chan struct{}),
+		dataDir:   dataDir,
+		selfExe:   selfExe,
+		token:     tok,
+		cfg:       cfg,
+		mgr:       engine.NewManager(),
+		logs:      NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
+		startedAt: time.Now(),
+		stopCh:    make(chan struct{}),
 	}
 	activeService = svc
 
 	if err := svc.startProxyFromConfig(); err != nil {
 		svc.setActiveInfo("Ошибка старта: " + err.Error())
+		svc.logf("ERR", "Ошибка запуска прокси: %v", err)
 	}
 
 	svc.pacSrv = pac.NewServer(cfg.PACPort, "127.0.0.1", cfg.ProxyPort, tok, func() bool {
@@ -209,26 +218,43 @@ func Run(selfExe string) error {
 	}, pac.ControlHooks{
 		Status: func() map[string]any {
 			ep, pt, running, lastErr := svc.mgr.Active()
+			svc.mu.Lock()
+			pacPort := svc.cfg.PACPort
+			checkAt := svc.lastCheckAt
+			checkOk := svc.lastCheckOk
+			svc.mu.Unlock()
+			pacSt := pac.QuerySystemPACState(pacPort)
 			return map[string]any{
-				"active":   running && !svc.paused.Load(),
-				"running":  running,
-				"paused":   svc.paused.Load(),
-				"port":     pt,
-				"mode":     string(ep.Kind),
-				"endpoint": ep.Summary(),
-				"lastErr":  lastErr,
-				"version":  config.AppVersion,
+				"active":        running && !svc.paused.Load(),
+				"running":       running,
+				"paused":        svc.paused.Load(),
+				"port":          pt,
+				"mode":          string(ep.Kind),
+				"endpoint":      ep.Summary(),
+				"lastErr":       lastErr,
+				"version":       config.AppVersion,
+				"uptimeSec":     int64(time.Since(svc.startedAt).Seconds()),
+				"pacActive":     pacSt.OurPACActive,
+				"externalProxy": pacSt.ExternalProxyActive,
+				"lastCheckAt":   checkAt,
+				"lastCheckOk":   checkOk,
 			}
+		},
+		Logs: func(since uint64) map[string]any {
+			entries, seq := svc.logs.Since(since)
+			return map[string]any{"seq": seq, "lines": entries}
 		},
 		Toggle: func() (bool, error) {
 			return svc.togglePause()
 		},
 		Reload: func() error {
+			svc.logf("INFO", "Перезагрузка конфигурации прокси...")
 			c, _, _ := config.Load()
 			svc.mu.Lock()
 			svc.cfg = c
 			svc.mu.Unlock()
 			if err := svc.startProxyFromConfig(); err != nil {
+				svc.logf("ERR", "Ошибка перезагрузки: %v", err)
 				return err
 			}
 			svc.ensureBrowserPAC()
@@ -238,17 +264,40 @@ func Run(selfExe string) error {
 			return svc.failoverOrRepick()
 		},
 		Stop: func() {
+			svc.logf("INFO", "Остановка службы трея GravProxy")
 			svc.shutdown()
 		},
 	})
-	_ = svc.pacSrv.Start()
+	if err := svc.pacSrv.Start(); err != nil {
+		svc.logf("ERR", "Ошибка PAC-сервера :%d: %v", cfg.PACPort, err)
+	} else {
+		svc.logf("INFO", "Служба трея GravProxy v%s запущена (прокси :%d, PAC :%d)", config.AppVersion, cfg.ProxyPort, cfg.PACPort)
+	}
 	svc.ensureBrowserPAC()
 	defer svc.pacSrv.Stop()
 	defer svc.mgr.Stop()
 
+	time.AfterFunc(2*time.Second, func() {
+		select {
+		case <-svc.stopCh:
+			return
+		default:
+		}
+		if !svc.paused.Load() && svc.mgr.Running() {
+			svc.recoverProxy("Стартовая проверка узла")
+		}
+	})
+
 	go svc.backgroundLoop()
 
 	return svc.runMessageLoop(icoPath)
+}
+
+func (s *Service) logf(level, format string, args ...any) {
+	if s == nil || s.logs == nil {
+		return
+	}
+	s.logs.Add(level, fmt.Sprintf(format, args...))
 }
 
 func (s *Service) startProxyFromConfig() error {
@@ -266,6 +315,7 @@ func (s *Service) startProxyFromConfig() error {
 	s.paused.Store(false)
 	s.setActiveInfo(ep.Summary())
 	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
+	s.logf("OK", "Прокси запущен: %s (127.0.0.1:%d)", ep.Summary(), c.ProxyPort)
 	return nil
 }
 
@@ -355,16 +405,20 @@ func (s *Service) failoverOrRepick() error {
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
+	s.logf("INFO", "Подбор рабочего узла...")
 	nextEp, err := s.resolveEndpointForConfig(c, exclude)
 	if err != nil {
+		s.logf("ERR", "Не удалось подобрать узел: %v", err)
 		return err
 	}
 	if err := s.mgr.Start(nextEp, c.ProxyPort); err != nil {
+		s.logf("ERR", "Ошибка запуска узла %s: %v", nextEp.Summary(), err)
 		return err
 	}
 	s.setActiveInfo(nextEp.Summary())
 	s.updateTrayTooltip("GravProxy · " + nextEp.Summary())
 	s.showBalloon("GravProxy переключён", nextEp.Summary())
+	s.logf("OK", "Активен узел: %s", nextEp.Summary())
 	return nil
 }
 
@@ -373,6 +427,9 @@ func (s *Service) togglePause() (bool, error) {
 		err := s.startProxyFromConfig()
 		if err == nil {
 			s.ensureBrowserPAC()
+			s.logf("INFO", "Прокси возобновлён")
+		} else {
+			s.logf("ERR", "Не удалось возобновить прокси: %v", err)
 		}
 		return err == nil, err
 	}
@@ -380,7 +437,18 @@ func (s *Service) togglePause() (bool, error) {
 	s.mgr.Stop()
 	s.setActiveInfo("Приостановлено")
 	s.updateTrayTooltip("GravProxy · Приостановлено")
+	s.logf("INFO", "Прокси приостановлен пользователем")
 	return false, nil
+}
+
+func (s *Service) setPACStateOnce(state string, level, msg string) {
+	s.mu.Lock()
+	prev := s.lastPACState
+	s.lastPACState = state
+	s.mu.Unlock()
+	if prev != state && msg != "" {
+		s.logf(level, "%s", msg)
+	}
 }
 
 func (s *Service) ensureBrowserPAC() bool {
@@ -391,19 +459,81 @@ func (s *Service) ensureBrowserPAC() bool {
 	c := s.cfg
 	s.mu.Unlock()
 	if !c.Components.BrowserPAC {
+		s.setPACStateOnce("off", "", "")
+		return false
+	}
+	st := pac.QuerySystemPACState(c.PACPort)
+	if st.ExternalProxyActive {
+		s.setPACStateOnce("external", "PAC", "Обнаружен внешний системный прокси/VPN — PAC не перезаписывается")
+		return false
+	}
+	if st.OurPACActive {
+		s.setPACStateOnce("ok", "", "")
 		return false
 	}
 	restored, err := pac.EnsureSystemPAC(pac.DefaultPACURL(c.PACPort), s.dataDir, c.PACPort)
-	return err == nil && restored
+	if err != nil {
+		s.setPACStateOnce("err", "ERR", "Ошибка восстановления Browser PAC: "+err.Error())
+		return false
+	}
+	if restored {
+		s.setPACStateOnce("restored", "PAC", "Browser PAC восстановлен в WinINet")
+		return true
+	}
+	return false
+}
+
+func (s *Service) recoverProxy(reason string) {
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+
+	if s.paused.Load() || !s.mgr.Running() {
+		return
+	}
+	s.mu.Lock()
+	c := s.cfg
+	s.mu.Unlock()
+
+	s.logf("NET", "%s: проверка подключения через 127.0.0.1:%d...", reason, c.ProxyPort)
+	ok, lat, detail := quickProxyCheck(c.ProxyPort)
+	s.mu.Lock()
+	s.lastCheckAt = time.Now().Format("15:04:05")
+	s.lastCheckOk = ok
+	s.mu.Unlock()
+	if ok {
+		s.logf("OK", "%s: маршрут работает (%s, %d ms)", reason, detail, lat)
+		return
+	}
+
+	s.logf("WARN", "%s: сбой подключения (%s) — переподключаю...", reason, detail)
+	if c.Mode == "vless" && strings.TrimSpace(c.SubscriptionURL) == "" {
+		if disc := happ.FindHappConfig(); disc.SubURL != "" {
+			c.SubscriptionURL = disc.SubURL
+			_ = config.SaveToDir(s.dataDir, c)
+			s.mu.Lock()
+			s.cfg = c
+			s.mu.Unlock()
+			s.logf("NET", "Подписка автоматически подхвачена из %s", disc.Source)
+		}
+	}
+	if err := s.failoverOrRepick(); err != nil {
+		s.logf("WARN", "Повторный перезапуск текущего прокси...")
+		if sErr := s.startProxyFromConfig(); sErr != nil {
+			s.logf("ERR", "Восстановление не удалось: %v", sErr)
+		}
+	}
 }
 
 func (s *Service) backgroundLoop() {
 	updTimer := time.NewTimer(25 * time.Second)
 	pacTicker := time.NewTicker(5 * time.Second)
-	healthTicker := time.NewTicker(4 * time.Minute)
+	healthTicker := time.NewTicker(90 * time.Second)
 	defer updTimer.Stop()
 	defer pacTicker.Stop()
 	defer healthTicker.Stop()
+
+	lastNetFP := networkFingerprint()
+	lastTick := time.Now()
 
 	for {
 		select {
@@ -414,23 +544,34 @@ func (s *Service) backgroundLoop() {
 			updTimer.Reset(6 * time.Hour)
 		case <-pacTicker.C:
 			s.ensureBrowserPAC()
+			now := time.Now()
+			slept := now.Sub(lastTick) > 25*time.Second
+			lastTick = now
+			curFP := networkFingerprint()
+			netChanged := curFP != "" && lastNetFP != "" && curFP != lastNetFP
+			if curFP != "" {
+				lastNetFP = curFP
+			}
+			if (slept || netChanged) && !s.paused.Load() && s.mgr.Running() {
+				why := "Смена сети"
+				if slept {
+					why = "Выход из сна"
+				}
+				go func(reason string) {
+					time.Sleep(2 * time.Second)
+					select {
+					case <-s.stopCh:
+						return
+					default:
+					}
+					s.recoverProxy(reason)
+				}(why)
+			}
 		case <-healthTicker.C:
 			if s.paused.Load() || !s.mgr.Running() {
 				continue
 			}
-			ep, pt, _, _ := s.mgr.Active()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			items := engine.TestConnectivity(ctx, fmt.Sprintf("http://127.0.0.1:%d", pt), ep.Kind == happ.KindSmartDNS)
-			cancel()
-			agOK := false
-			for _, it := range items {
-				if it.Name == "Antigravity 2.0" {
-					agOK = it.OK
-				}
-			}
-			if !agOK {
-				_ = s.failoverOrRepick()
-			}
+			go s.recoverProxy("Плановая проверка")
 		}
 	}
 }

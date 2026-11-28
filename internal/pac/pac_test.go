@@ -33,6 +33,9 @@ func TestGeneratePACScriptIsolation(t *testing.T) {
 func TestControlAuthAndRoutes(t *testing.T) {
 	s := NewServer(0, "127.0.0.1", 28080, "secret-token-123456", func() bool { return true }, ControlHooks{
 		Status: func() map[string]any { return map[string]any{"active": true} },
+		Logs: func(since uint64) map[string]any {
+			return map[string]any{"seq": since + 1, "lines": []map[string]any{{"seq": since + 1, "msg": "ok"}}}
+		},
 	})
 	h := s.Handler()
 
@@ -50,12 +53,27 @@ func TestControlAuthAndRoutes(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", w2.Code)
 	}
 
+	// /_ctl/logs requires valid token
+	wLogsUnauth := httptest.NewRecorder()
+	h.ServeHTTP(wLogsUnauth, httptest.NewRequest(http.MethodGet, "/_ctl/logs?since=0", nil))
+	if wLogsUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /_ctl/logs without token, got %d", wLogsUnauth.Code)
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "/_ctl/status", nil)
 	req.Header.Set("X-GravProxy-Token", "secret-token-123456")
 	w3 := httptest.NewRecorder()
 	h.ServeHTTP(w3, req)
 	if w3.Code != http.StatusOK || !strings.Contains(w3.Body.String(), `"active":true`) {
 		t.Fatalf("unexpected authorized /_ctl/status response: %d %s", w3.Code, w3.Body.String())
+	}
+
+	reqLogs := httptest.NewRequest(http.MethodGet, "/_ctl/logs?since=5", nil)
+	reqLogs.Header.Set("X-GravProxy-Token", "secret-token-123456")
+	wLogs := httptest.NewRecorder()
+	h.ServeHTTP(wLogs, reqLogs)
+	if wLogs.Code != http.StatusOK || !strings.Contains(wLogs.Body.String(), `"seq":6`) {
+		t.Fatalf("unexpected authorized /_ctl/logs response: %d %s", wLogs.Code, wLogs.Body.String())
 	}
 }
 

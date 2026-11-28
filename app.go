@@ -29,17 +29,29 @@ type App struct {
 	logFn             func(string)
 	pendingSelfDelete bool
 	cleanupTempExe    string
+	stopLive          chan struct{}
 }
 
 func NewApp(selfExe string) *App {
-	return &App{selfExe: selfExe}
+	return &App{
+		selfExe:  selfExe,
+		stopLive: make(chan struct{}),
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	go a.liveStreamLoop()
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	if a.stopLive != nil {
+		select {
+		case <-a.stopLive:
+		default:
+			close(a.stopLive)
+		}
+	}
 	patcher.RemoveGUIPidFile()
 	if a.cleanupTempExe != "" {
 		cmdLine := fmt.Sprintf(`ping 127.0.0.1 -n 2 >nul & del /f /q "%s"`, a.cleanupTempExe)
@@ -336,12 +348,17 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		in := strings.TrimSpace(req.EndpointInput)
 		subIn := strings.TrimSpace(req.SubscriptionURL)
 
-		if ep, ok := happ.ParseProxyEndpointURL(in); ok {
-			cfg.EndpointURL = ep.Raw
-			if ep.Kind == happ.KindUpstream {
+		var directEp happ.Endpoint
+		hasDirectEp := false
+		if subIn == "" || (in != "" && !strings.EqualFold(in, strings.TrimSpace(cfg.EndpointURL))) {
+			directEp, hasDirectEp = happ.ParseProxyEndpointURL(in)
+		}
+		if hasDirectEp {
+			cfg.EndpointURL = directEp.Raw
+			if directEp.Kind == happ.KindUpstream {
 				cfg.Mode = "upstream"
 			}
-			a.log("  [OK] Выбран узел: " + ep.Summary())
+			a.log("  [OK] Выбран узел: " + directEp.Summary())
 		} else {
 			if subIn == "" && strings.HasPrefix(strings.ToLower(in), "http") {
 				subIn = in
@@ -898,6 +915,175 @@ func sendTrayControl(dataDir string, pacPort int, path string) error {
 	}
 	_ = resp.Body.Close()
 	return nil
+}
+
+type LiveStatus struct {
+	Installed    bool   `json:"installed"`
+	ProxyRunning bool   `json:"proxyRunning"`
+	PACRunning   bool   `json:"pacRunning"`
+	Paused       bool   `json:"paused"`
+	ActiveNode   string `json:"activeNode"`
+	Mode         string `json:"mode"`
+	PACState     string `json:"pacState"`
+	UptimeSec    int64  `json:"uptimeSec"`
+	LastCheckAt  string `json:"lastCheckAt"`
+	LastCheckOk  bool   `json:"lastCheckOk"`
+}
+
+type trayLogEntry struct {
+	Seq   uint64 `json:"seq"`
+	Time  string `json:"time"`
+	Level string `json:"level"`
+	Msg   string `json:"msg"`
+}
+
+type trayLogsResp struct {
+	Seq   uint64         `json:"seq"`
+	Lines []trayLogEntry `json:"lines"`
+}
+
+func (a *App) GetLiveStatus() LiveStatus {
+	cfg, dataDir, _ := config.Load()
+	pOpen := isLoopbackOpen(cfg.ProxyPort, 150*time.Millisecond)
+	pacOpen := isLoopbackOpen(cfg.PACPort, 150*time.Millisecond)
+	ls := LiveStatus{
+		Installed:    isInstalledInDir(dataDir, pOpen, a.pendingSelfDelete),
+		ProxyRunning: pOpen,
+		PACRunning:   pacOpen,
+		Mode:         cfg.Mode,
+		PACState:     "off",
+	}
+
+	if pacOpen {
+		if st := queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+			if s, ok := st["endpoint"].(string); ok {
+				ls.ActiveNode = s
+			}
+			if m, ok := st["mode"].(string); ok && m != "" {
+				ls.Mode = m
+			}
+			if p, ok := st["paused"].(bool); ok {
+				ls.Paused = p
+			}
+			if up, ok := st["uptimeSec"].(float64); ok {
+				ls.UptimeSec = int64(up)
+			}
+			if lc, ok := st["lastCheckAt"].(string); ok {
+				ls.LastCheckAt = lc
+			}
+			if lo, ok := st["lastCheckOk"].(bool); ok {
+				ls.LastCheckOk = lo
+			}
+		}
+	}
+
+	if cfg.Components.BrowserPAC {
+		st := pac.QuerySystemPACState(cfg.PACPort)
+		switch {
+		case st.ExternalProxyActive:
+			ls.PACState = "external"
+		case st.OurPACActive:
+			ls.PACState = "ok"
+		default:
+			ls.PACState = "missing"
+		}
+	}
+	return ls
+}
+
+func (a *App) RepickNode() ActionResult {
+	cfg, dataDir, _ := config.Load()
+	if !isLoopbackOpen(cfg.PACPort, 200*time.Millisecond) {
+		msg := "Служба трея GravProxy не запущена"
+		a.log("  [FAIL] " + msg)
+		return ActionResult{OK: false, Message: msg, Issues: 1}
+	}
+	a.log("== Переключение на рабочий узел...")
+	if err := sendTrayControl(dataDir, cfg.PACPort, "/_ctl/recheck"); err != nil {
+		a.log("  [FAIL] " + err.Error())
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	if st := queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+		if ep, ok := st["endpoint"].(string); ok && ep != "" {
+			a.log("  [OK] Активен узел: " + ep)
+		}
+	}
+	return ActionResult{OK: true, Message: "Узел переключён"}
+}
+
+func (a *App) TogglePause() ActionResult {
+	cfg, dataDir, _ := config.Load()
+	if !isLoopbackOpen(cfg.PACPort, 200*time.Millisecond) {
+		return ActionResult{OK: false, Message: "Служба трея GravProxy не запущена", Issues: 1}
+	}
+	if err := sendTrayControl(dataDir, cfg.PACPort, "/_ctl/toggle"); err != nil {
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	return ActionResult{OK: true}
+}
+
+func (a *App) liveStreamLoop() {
+	var lastSeq uint64
+	emitTick := func() {
+		if a.ctx == nil {
+			return
+		}
+		cfg, dataDir, _ := config.Load()
+		runtime.EventsEmit(a.ctx, "status:live", a.GetLiveStatus())
+		if !isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+			return
+		}
+		res := queryTrayLogs(dataDir, cfg.PACPort, lastSeq)
+		if res == nil {
+			return
+		}
+		if res.Seq < lastSeq {
+			lastSeq = 0
+			res = queryTrayLogs(dataDir, cfg.PACPort, 0)
+			if res == nil {
+				return
+			}
+		}
+		for _, e := range res.Lines {
+			runtime.EventsEmit(a.ctx, "log:line", fmt.Sprintf("[%s] [%s] %s", e.Time, e.Level, e.Msg))
+		}
+		lastSeq = res.Seq
+	}
+
+	emitTick()
+	t := time.NewTicker(1500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.stopLive:
+			return
+		case <-t.C:
+			emitTick()
+		}
+	}
+}
+
+func queryTrayLogs(dataDir string, pacPort int, since uint64) *trayLogsResp {
+	tok := config.ReadControlToken(dataDir)
+	if tok == "" {
+		return nil
+	}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/_ctl/logs?since=%d", pacPort, since), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("X-GravProxy-Token", tok)
+	c := &http.Client{Timeout: 800 * time.Millisecond}
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var out trayLogsResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil
+	}
+	return &out
 }
 
 func queryTrayStatus(dataDir string, pacPort int) map[string]any {
