@@ -40,7 +40,7 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-uninstall', 'btn-detect-happ', 'btn-test-sd'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-uninstall', 'btn-detect-happ', 'btn-detect-blook', 'btn-test-sd'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
@@ -100,7 +100,9 @@ function updateEndpointSummary() {
 
   const typed = $('txt-vless').value.trim();
   if (!typed) {
-    setEndpointDisplay('', 'Happ', 'Оставьте пустым для автопоиска или вставьте vless:// / подписку');
+    setEndpointDisplay('', 'Happ / Blook', 'Нажмите Happ / Blook или вставьте vless:// / подписку');
+  } else if (/^blook:\/\/auto$/i.test(typed)) {
+    setEndpointDisplay('ok', 'Blook VPN', 'Автоподбор зарубежных узлов из Blook VPN (XHTTP)');
   } else if (/^vless:\/\//i.test(typed)) {
     const host = (typed.split('@')[1] || '').split(/[/?#]/)[0];
     setEndpointDisplay('ok', 'VLESS', host ? `Ключ: ${host}` : 'VLESS-ключ указан');
@@ -109,7 +111,7 @@ function updateEndpointSummary() {
   } else if (/^https?:\/\//i.test(typed)) {
     setEndpointDisplay('ok', 'Подписка', typed);
   } else {
-    setEndpointDisplay('warn', 'Проверка', 'Ожидается vless://, подписка https:// или socks5://');
+    setEndpointDisplay('warn', 'Проверка', 'Ожидается vless://, подписка https://, blook://auto или socks5://');
   }
 }
 
@@ -305,11 +307,23 @@ async function init() {
     } else if (res.subUrl) {
       $('txt-vless').value = res.subUrl;
       updateEndpointSummary();
-      setEndpointDisplay('ok', 'Happ', `Найдена подписка (${res.source})`);
+      const tag = /^blook:\/\//i.test(res.subUrl) ? 'Blook VPN' : 'Happ';
+      setEndpointDisplay('ok', tag, `Найдена подписка (${res.source})`);
     } else if (res.encryptedOnly) {
-      setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — вставьте ключ или подписку вручную');
+      setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — нажмите Blook или вставьте ключ вручную');
     } else {
       setEndpointDisplay('warn', 'Happ', 'Конфигурация Happ не найдена');
+    }
+  });
+
+  $('btn-detect-blook').addEventListener('click', async () => {
+    const res = await app().DetectBlook();
+    if (res && res.subUrl) {
+      $('txt-vless').value = res.subUrl;
+      updateEndpointSummary();
+      setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
+    } else {
+      setEndpointDisplay('warn', 'Blook VPN', 'Конфигурация Blook VPN (sync-keys.json) не найдена');
     }
   });
 
@@ -347,6 +361,8 @@ async function init() {
       $('txt-progress-header').textContent = res.ok ? 'Готово' : 'С замечаниями';
       if (!res.ok) selectExecTab('log');
       const st = await app().GetInitialState();
+      state.savedSubUrl = st.config.subscriptionUrl || '';
+      state.savedEndpointUrl = st.config.endpointUrl || '';
       refreshSidebarState(st);
     } finally {
       setBusy(false);
@@ -383,6 +399,8 @@ async function init() {
       const res = await app().Uninstall();
       $('txt-progress-header').textContent = res.ok ? 'Удалено' : 'С замечаниями';
       const st = await app().GetInitialState();
+      state.savedSubUrl = st.config.subscriptionUrl || '';
+      state.savedEndpointUrl = st.config.endpointUrl || '';
       refreshSidebarState(st);
     } finally {
       setBusy(false);

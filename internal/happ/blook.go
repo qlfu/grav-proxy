@@ -1,0 +1,243 @@
+package happ
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const BlookAutoURL = "blook://auto"
+
+func IsBlookAutoURL(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), BlookAutoURL)
+}
+
+type blookSyncFile struct {
+	Keys []blookSyncKey `json:"keys"`
+}
+
+type blookSyncKey struct {
+	ID       string `json:"id"`
+	Zone     string `json:"zone"`
+	Reserve  bool   `json:"reserve"`
+	Original []struct {
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+	} `json:"original"`
+	Fragment struct {
+		Outbounds []struct {
+			Link string `json:"link"`
+		} `json:"outbounds"`
+	} `json:"fragment"`
+}
+
+var blookPreferredZones = map[string]int{
+	"fra": 1,
+	"ams": 2,
+	"zrh": 3,
+	"cdg": 4,
+	"lhr": 5,
+	"waw": 6,
+	"arn": 7,
+	"tll": 8,
+	"vno": 9,
+	"rix": 10,
+	"jfk": 11,
+	"hel": 12,
+	"sin": 13,
+	"nrt": 14,
+}
+
+func isBlookBlockedRegion(zone, countryCode string) bool {
+	z := strings.ToLower(strings.TrimSpace(zone))
+	cc := strings.ToLower(strings.TrimSpace(countryCode))
+	for _, pfx := range []string{"ru", "by", "cn", "ir", "kp", "sy", "cu"} {
+		if cc == pfx || cc == pfx+"wl" || cc == pfx+"rr" {
+			return true
+		}
+	}
+	for _, pfx := range []string{"svo", "msq", "led"} {
+		if z == pfx || strings.HasPrefix(z, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlookCustomXHTTP(ep Endpoint) bool {
+	return strings.Contains(strings.ToLower(ep.XHTTPExtra), "blookxhttp")
+}
+
+func FindBlookSyncFile(extraRoots ...string) string {
+	var candidates []string
+	addRoot := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		candidates = append(candidates,
+			filepath.Join(dir, "sync-keys.json"),
+			filepath.Join(dir, "sync", "sync-keys.json"),
+			filepath.Join(dir, "studio.oneonefive.blook.vpn", "sync", "sync-keys.json"),
+		)
+	}
+	if len(extraRoots) > 0 {
+		for _, er := range extraRoots {
+			addRoot(er)
+		}
+	} else {
+		for _, envName := range []string{"LOCALAPPDATA", "APPDATA"} {
+			if base := os.Getenv(envName); base != "" {
+				addRoot(filepath.Join(base, "studio.oneonefive.blook.vpn"))
+			}
+		}
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+func ParseBlookSyncKeys(data []byte) ([]Endpoint, error) {
+	var doc blookSyncFile
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse Blook sync-keys.json: %w", err)
+	}
+
+	type rankedNode struct {
+		ep       Endpoint
+		zoneRank int
+		order    int
+	}
+
+	seen := make(map[string]struct{})
+	var primary, secondary, reserve []rankedNode
+	seq := 0
+
+	for _, k := range doc.Keys {
+		cc := ""
+		if len(k.Original) > 0 {
+			cc = strings.TrimSpace(k.Original[0].CountryCode)
+		}
+		if isBlookBlockedRegion(k.Zone, cc) {
+			continue
+		}
+		zoneLow := strings.ToLower(strings.TrimSpace(k.Zone))
+		isWL := strings.HasSuffix(zoneLow, "wl")
+		zRank := 100
+		if r, ok := blookPreferredZones[zoneLow]; ok {
+			zRank = r
+		}
+
+		labelCC := strings.ToUpper(cc)
+		if len(labelCC) > 2 {
+			labelCC = labelCC[:2]
+		}
+		label := "Blook"
+		if labelCC != "" && zoneLow != "" {
+			label = fmt.Sprintf("Blook %s (%s)", labelCC, zoneLow)
+		} else if zoneLow != "" {
+			label = fmt.Sprintf("Blook (%s)", zoneLow)
+		}
+
+		var zoneEps []Endpoint
+		for _, ob := range k.Fragment.Outbounds {
+			ep, ok := ParseVlessURL(ob.Link)
+			if !ok || !IsUsableNode(ep) || isBlookCustomXHTTP(ep) {
+				continue
+			}
+			if _, dup := seen[ep.Raw]; dup {
+				continue
+			}
+			seen[ep.Raw] = struct{}{}
+			ep.Name = label
+			zoneEps = append(zoneEps, ep)
+		}
+		if len(zoneEps) == 0 {
+			continue
+		}
+
+		if k.Reserve || isWL {
+			for _, ep := range zoneEps {
+				seq++
+				reserve = append(reserve, rankedNode{ep: ep, zoneRank: zRank, order: seq})
+			}
+			continue
+		}
+
+		primaryIdx := 0
+		for i, ep := range zoneEps {
+			if !strings.EqualFold(strings.TrimSpace(ep.ALPN), "h3") {
+				primaryIdx = i
+				break
+			}
+		}
+		seq++
+		primary = append(primary, rankedNode{ep: zoneEps[primaryIdx], zoneRank: zRank, order: seq})
+		for i, ep := range zoneEps {
+			if i == primaryIdx {
+				continue
+			}
+			seq++
+			secondary = append(secondary, rankedNode{ep: ep, zoneRank: zRank, order: seq})
+		}
+	}
+
+	sortBucket := func(list []rankedNode) {
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].zoneRank != list[j].zoneRank {
+				return list[i].zoneRank < list[j].zoneRank
+			}
+			return list[i].order < list[j].order
+		})
+	}
+	sortBucket(primary)
+	sortBucket(secondary)
+	sortBucket(reserve)
+
+	out := make([]Endpoint, 0, len(primary)+len(secondary)+len(reserve))
+	for _, b := range [][]rankedNode{primary, secondary, reserve} {
+		for _, rn := range b {
+			out = append(out, rn.ep)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("в Blook VPN (sync-keys.json) не найдено подходящих зарубежных VLESS-узлов")
+	}
+	return out, nil
+}
+
+func LoadBlookNodes(extraRoots ...string) ([]Endpoint, string, error) {
+	p := FindBlookSyncFile(extraRoots...)
+	if p == "" {
+		return nil, "", fmt.Errorf("конфигурация Blook VPN (sync-keys.json) не найдена")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, "", fmt.Errorf("не удалось прочитать Blook sync-keys.json: %w", err)
+	}
+	nodes, err := ParseBlookSyncKeys(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	return nodes, "Blook VPN (sync-keys.json)", nil
+}
+
+func FindBlookConfig(extraRoots ...string) HappDiscovery {
+	nodes, _, err := LoadBlookNodes(extraRoots...)
+	if err != nil || len(nodes) == 0 {
+		return HappDiscovery{}
+	}
+	return HappDiscovery{
+		SubURL:         BlookAutoURL,
+		SubURLs:        []string{BlookAutoURL},
+		Source:         fmt.Sprintf("Blook VPN (%d узлов)", len(nodes)),
+		BlookAvailable: true,
+		BlookNodeCount: len(nodes),
+	}
+}

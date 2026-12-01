@@ -2,6 +2,21 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.4` — Blook VPN Support (`XHTTP` / `xray-core`), GeoIP, SmartDNS & Window Layout Fixes
+
+- **Blook VPN auto-discovery & `VLESS + TLS + XHTTP` support**:
+  - Embedded pure-Go `xray-core v1.260327.0` (`CGO_ENABLED=0`) in-process for `type=xhttp` / `splithttp` endpoints (`mixed` HTTP+SOCKS5 inbound, `UseIPv4`, `extra` sanitization), while standard VLESS / SmartDNS / upstream continue using `sing-box v1.14.4`.
+  - Added `%LOCALAPPDATA%\studio.oneonefive.blook.vpn\sync\sync-keys.json` discovery (`blook://auto`) and an inline **Blook** button next to **Happ**: filters out RU/BY regions and proprietary `blookXhttp*` entries, ranks worldwide zones, and works autonomously even when the Blook VPN app is turned off (including startup, repick, and network-change failover).
+  - Added parallel Xray batch probing in `ProbeVlessNodes` with early stop once `>= 3` fully clean nodes are found.
+- **Google GeoIP, SmartDNS fallback & Switch-node fixes**:
+  - `TestConnectivity` now follows redirects and parses `Country version:` on `policies.google.com/terms?hl=en`, accurately flagging blocked countries (`Russia (region blocked)`) instead of reporting a false-positive `region allowed`; `Install()` now logs `[WARN]` when `clean=0`.
+  - `SmartDNSRelay` no longer falls back to the system resolver (and caches direct Google IPs for 90s) during transient DoH failures for AI domains; instead it serves stale cache or the verified SNI-proxy `liveIPs` pool.
+  - Raised `/_ctl/recheck` control request timeout from 2s to 35s so the GUI **Switch** button no longer times out during node probing.
+- **Window resize & text overflow fix**:
+  - Constrained grid columns with `minmax(0, ...)` and `min-width: 0`, added wrapping in mode headers, ellipsis truncation on sidebar rows, word-breaking in logs, and raised default/minimum window width (`820×640`, `MinWidth: 780`) so text never overflows the frame when resizing.
+
+---
+
 ## `v2.0.3` — Network-Switch Auto-Recovery, Live Status/Logs & Taskbar Icon Fix
 
 - **Network-change resilience & subscription preservation**:

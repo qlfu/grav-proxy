@@ -72,9 +72,9 @@ func main() {
 	app := NewApp(selfExe)
 	err = wails.Run(&options.App{
 		Title:     "GravProxy",
-		Width:     780,
+		Width:     820,
 		Height:    640,
-		MinWidth:  760,
+		MinWidth:  780,
 		MinHeight: 620,
 		Frameless: true,
 		AssetServer: &assetserver.Options{

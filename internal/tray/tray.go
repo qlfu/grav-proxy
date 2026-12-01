@@ -320,7 +320,7 @@ func (s *Service) startProxyFromConfig() error {
 }
 
 func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (happ.Endpoint, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	switch c.Mode {
@@ -393,6 +393,13 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 		if disc.EndpointURL != "" {
 			if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok {
 				return ep, nil
+			}
+		} else if disc.SubURL != "" {
+			sub := happ.FetchSubscriptionDetailed(ctx, disc.SubURL)
+			if len(sub.Nodes) > 0 {
+				if probes, err := engine.ProbeVlessNodes(ctx, sub.Nodes); err == nil && len(probes) > 0 && probes[0].Reachable {
+					return probes[0].Endpoint, nil
+				}
 			}
 		}
 		return happ.Endpoint{}, fmt.Errorf("VLESS/SmartDNS конфигурация не задана")

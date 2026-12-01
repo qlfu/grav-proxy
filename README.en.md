@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.0.3-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%201.14.4-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0-green)
+![Version](https://img.shields.io/badge/version-v2.0.4-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
-Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting both **VLESS / Happ** and built-in **SmartDNS (no-VPN)** mode.
+Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.0.3` SHA-256: `3782B35C7FC9574C944B2B676F9590CE6A91AB2EED3B18DDA914700EA4755283`, `41,111,552` bytes).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.0.4` SHA-256: `F2DE457AA875C9E9DB9C43312CEFEA1FCED310E8CB8D1D42076BFFEA8B5E7B29`, `55,280,640` bytes).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 
@@ -62,7 +62,7 @@ Key `v2.0.0` capabilities:
 
 1. Download `GravProxy.exe` from [Releases](https://github.com/qlfu/grav-proxy/releases/latest) and run it.
 2. Choose a mode:
-   - **VLESS / Happ**: leave the input blank for auto-detection (Happ / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), click **«Найти в Happ»** (*Detect in Happ*), or paste a `vless://...` key, `https://...` subscription URL, or `socks5://127.0.0.1:10808`.
+   - **VLESS / Happ / Blook**: leave the input blank for auto-detection (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), click **Happ** or **Blook** (`blook://auto`), or paste a `vless://...` key (including `type=xhttp`), `https://...` subscription URL, or `socks5://127.0.0.1:10808`.
    - **SmartDNS (без VPN)**: pick **Авто** (*Auto*), **`DNS-AI`**, **`GeoHide EU`**, or a custom DoH/DoT/IPv4 resolver and click **«Проверить DNS»** (*Test DNS*) for live diagnostics.
 3. Select desired components (`Tray & Autostart`, `Antigravity 2.0`, `v0.app / Gemini Desktop / NotebookLM (PAC)`, `OpenCode Desktop & CLI`, `Claude Desktop`).
 4. Click **«Установить»** (*Install*) — running target apps are cleanly closed, `GravProxy.exe --tray` starts on `:28080` / `:28081`, binaries and shortcuts are patched, and all 9 connectivity checks run immediately.
@@ -141,4 +141,4 @@ Project layout:
 
 - See [SECURITY.en.md](./SECURITY.en.md) for local storage, checksums, and SmartScreen/AV details.
 - Release history: [CHANGELOG.en.md](./CHANGELOG.en.md).
-- Project license: **MIT** ([LICENSE](./LICENSE)). Release binaries statically link [`sing-box`](https://github.com/SagerNet/sing-box) (`v1.14.4`) under **GPL-3.0-or-later**.
+- Project license: **MIT** ([LICENSE](./LICENSE)). Release binaries statically link [`sing-box`](https://github.com/SagerNet/sing-box) (`v1.14.4`, **GPL-3.0-or-later**) and [`xray-core`](https://github.com/XTLS/Xray-core) (`v1.260327.0`, **MPL-2.0**).

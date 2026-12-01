@@ -14,7 +14,7 @@
           <path d="M 7,2 L 12.5,12 L 1.5,12 Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
         </svg>
         <span class="brand-title">GravProxy</span>
-        <span id="version-label" class="brand-sub">Установщик · v2.0.3</span>
+        <span id="version-label" class="brand-sub">Установщик · v2.0.4</span>
         <button id="btn-update" class="title-tab title-update hidden" type="button" title="Нажмите, чтобы скачать и запустить обновление GravProxy"></button>
       </div>
       <div class="title-right">
@@ -37,7 +37,7 @@
           <div class="mode-header">
             <div class="mode-tabs">
               <span class="section-label">Режим работы</span>
-              <button class="seg-tab active" data-mode="vless" type="button">VLESS / Happ</button>
+              <button class="seg-tab active" data-mode="vless" type="button">VLESS / Happ / Blook</button>
               <button class="seg-tab" data-mode="smartdns" type="button">SmartDNS (без VPN)</button>
             </div>
             <span id="txt-source-tag" class="mono-tag"></span>
@@ -45,8 +45,9 @@
 
           <div id="panel-vless" class="mode-body">
             <div class="input-row">
-              <input id="txt-vless" class="clean-input" type="text" placeholder="vless://..., подписка https:// или оставить пустым" />
-              <button id="btn-detect-happ" class="sec-btn" type="button">Найти в Happ</button>
+              <input id="txt-vless" class="clean-input" type="text" placeholder="vless://..., подписка https://, blook://auto или пусто" />
+              <button id="btn-detect-happ" class="sec-btn sec-btn-compact" type="button" title="Найти подписку или ключ в Happ">Happ</button>
+              <button id="btn-detect-blook" class="sec-btn sec-btn-compact" type="button" title="Подключить узлы из установленного Blook VPN">Blook</button>
             </div>
           </div>
 

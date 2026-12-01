@@ -174,6 +174,10 @@ func (a *App) DetectHapp() happ.HappDiscovery {
 	return happ.FindHappConfig()
 }
 
+func (a *App) DetectBlook() happ.HappDiscovery {
+	return happ.FindBlookConfig()
+}
+
 type SmartDNSTestSummary struct {
 	OK          bool                         `json:"ok"`
 	SelectedURL string                       `json:"selectedUrl"`
@@ -343,7 +347,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 
 	default:
 		cfg.Mode = "vless"
-		a.log("== Поиск и проверка VLESS / Happ")
+		a.log("== Поиск и проверка VLESS / Happ / Blook")
 		a.setProgress(25, "Проверка VLESS-узлов...")
 		in := strings.TrimSpace(req.EndpointInput)
 		subIn := strings.TrimSpace(req.SubscriptionURL)
@@ -360,7 +364,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			}
 			a.log("  [OK] Выбран узел: " + directEp.Summary())
 		} else {
-			if subIn == "" && strings.HasPrefix(strings.ToLower(in), "http") {
+			if subIn == "" && (strings.HasPrefix(strings.ToLower(in), "http") || happ.IsBlookAutoURL(in)) {
 				subIn = in
 			}
 			if subIn == "" {
@@ -414,10 +418,13 @@ func (a *App) Install(req InstallRequest) ActionResult {
 				cfg.EndpointURL = chosen.Endpoint.Raw
 				a.log(fmt.Sprintf("  [OK] Выбран узел: %s (%s, %d ms, clean=%v, gemini=%v, nb=%v; чистых=%d, Gemini=%d)",
 					chosen.Endpoint.Summary(), chosen.Country, chosen.LatencyMs, chosen.GoogleClean, chosen.GeminiClean, chosen.NotebookOk, cleanCnt, gemCnt))
+				if cleanCnt == 0 {
+					a.log("  [WARN] Ни один узел не прошёл Google GeoIP (чистых=0) — Antigravity и NotebookLM могут вернуть 400/unsupported")
+				}
 			}
 		}
 		if cfg.EndpointURL == "" {
-			msg := "Не найдена конфигурация VLESS / Happ. Вставьте ключ vless://, подписку https:// или выберите SmartDNS."
+			msg := "Не найдена конфигурация VLESS / Happ / Blook. Вставьте ключ vless://, подписку https://, blook://auto или выберите SmartDNS."
 			a.log("  [FAIL] " + msg)
 			a.setStep("files", "fail", "не задан")
 			return ActionResult{OK: false, Message: msg, Issues: 1}
@@ -899,6 +906,10 @@ func copySelfExe(src, dst string) error {
 }
 
 func sendTrayControl(dataDir string, pacPort int, path string) error {
+	return sendTrayControlTimeout(dataDir, pacPort, path, 2*time.Second)
+}
+
+func sendTrayControlTimeout(dataDir string, pacPort int, path string, timeout time.Duration) error {
 	tok := config.ReadControlToken(dataDir)
 	if tok == "" {
 		return fmt.Errorf("missing token")
@@ -908,12 +919,15 @@ func sendTrayControl(dataDir string, pacPort int, path string) error {
 		return err
 	}
 	req.Header.Set("X-GravProxy-Token", tok)
-	c := &http.Client{Timeout: 2 * time.Second}
+	c := &http.Client{Timeout: timeout}
 	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("tray control %s returned HTTP %d", path, resp.StatusCode)
+	}
 	return nil
 }
 
@@ -999,7 +1013,7 @@ func (a *App) RepickNode() ActionResult {
 		return ActionResult{OK: false, Message: msg, Issues: 1}
 	}
 	a.log("== Переключение на рабочий узел...")
-	if err := sendTrayControl(dataDir, cfg.PACPort, "/_ctl/recheck"); err != nil {
+	if err := sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/recheck", 35*time.Second); err != nil {
 		a.log("  [FAIL] " + err.Error())
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}

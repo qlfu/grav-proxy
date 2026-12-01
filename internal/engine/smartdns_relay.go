@@ -465,13 +465,60 @@ func (r *SmartDNSRelay) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 	_ = w.WriteMsg(resp)
 }
 
+var smartDNSAIDomainSuffixes = []string{
+	"googleapis.com",
+	"google.com",
+	"gstatic.com",
+	"googleusercontent.com",
+	"antigravity.google",
+	"anthropic.com",
+	"claude.ai",
+	"claude.com",
+	"v0.app",
+	"v0.dev",
+	"vercel.com",
+	"opencode.ai",
+	"openrouter.ai",
+	"openai.com",
+	"chatgpt.com",
+}
+
+func isSmartDNSAIDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	for _, sfx := range smartDNSAIDomainSuffixes {
+		if d == sfx || strings.HasSuffix(d, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *SmartDNSRelay) livePoolIPs() []net.IP {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.liveIPs) == 0 {
+		return nil
+	}
+	out := make([]net.IP, 0, len(r.liveIPs))
+	for _, s := range r.liveIPs {
+		if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+			out = append(out, ip.To4())
+		}
+	}
+	return out
+}
+
 func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
 	now := time.Now()
+	var stale []net.IP
 	r.mu.RLock()
-	if ent, ok := r.cache[domain]; ok && now.Before(ent.expires) {
-		out := append([]net.IP(nil), ent.ips...)
-		r.mu.RUnlock()
-		return out
+	if ent, ok := r.cache[domain]; ok {
+		if now.Before(ent.expires) {
+			out := append([]net.IP(nil), ent.ips...)
+			r.mu.RUnlock()
+			return out
+		}
+		stale = append([]net.IP(nil), ent.ips...)
 	}
 	pinned := r.pinnedUpstream
 	r.mu.RUnlock()
@@ -494,12 +541,22 @@ func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
 		}
 	}
 	if len(raw) == 0 {
+		if len(stale) > 0 {
+			return stale
+		}
+		if isSmartDNSAIDomain(domain) {
+			if pool := r.livePoolIPs(); len(pool) > 0 {
+				return pool
+			}
+			return nil
+		}
 		if sysIPs, sErr := net.DefaultResolver.LookupIP(ctx, "ip4", domain); sErr == nil {
 			raw = sysIPs
 		}
-	}
-	if len(raw) == 0 {
-		return nil
+		if len(raw) == 0 {
+			return nil
+		}
+		return r.filterIPs(raw)
 	}
 
 	filtered := r.filterIPs(raw)

@@ -2,13 +2,13 @@
 
 **Русский** · [English](./README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.0.3-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%201.14.4-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0-green)
+![Version](https://img.shields.io/badge/version-v2.0.4-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
-Полностью открытый (**Open Source**) нативный однофайловый установщик локального прокси (`127.0.0.1:28080`) и PAC-маршрутизатора (`127.0.0.1:28081`) на **Go + Wails v2 (WebView2)** со встроенным в процесс ядром `sing-box` (`v1.14.4`, `CGO_ENABLED=0`, `windows/amd64`) для **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI** и **Claude Desktop** на Windows 10/11 x64 — с основным режимом **VLESS / Happ** и встроенным **SmartDNS (без VPN)**.
+Полностью открытый (**Open Source**) нативный однофайловый установщик локального прокси (`127.0.0.1:28080`) и PAC-маршрутизатора (`127.0.0.1:28081`) на **Go + Wails v2 (WebView2)** со встроенными в процесс ядрами `sing-box` (`v1.14.4`) и `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`) для **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI** и **Claude Desktop** на Windows 10/11 x64 — с поддержкой **VLESS / Happ / Blook VPN (`XHTTP`)** и встроенным **SmartDNS (без VPN)**.
 
-Готовый бинарник `GravProxy.exe` доступен на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.0.3` SHA-256: `3782B35C7FC9574C944B2B676F9590CE6A91AB2EED3B18DDA914700EA4755283`, размер `41 111 552` байт).
+Готовый бинарник `GravProxy.exe` доступен на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.0.4` SHA-256: `F2DE457AA875C9E9DB9C43312CEFEA1FCED310E8CB8D1D42076BFFEA8B5E7B29`, размер `55 280 640` байт).
 
-> **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4`** (zero external `.exe` downloads, zero PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
+> **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4` + `xray-core v1.260327.0`** (zero external `.exe` downloads, zero PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ / Blook VPN (`XHTTP`)** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
 
 <p align="center">
   <img src="./docs/installer-ui.png" alt="Интерфейс установщика GravProxy" width="760">
@@ -62,7 +62,7 @@
 
 1. Скачайте `GravProxy.exe` со страницы [Releases](https://github.com/qlfu/grav-proxy/releases/latest) и запустите.
 2. Выберите режим:
-   - **VLESS / Happ**: оставьте поле пустым для автоподхвата (Happ / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), нажмите **«Найти в Happ»**, либо вставьте `vless://...`, подписку `https://...` или `socks5://127.0.0.1:10808`.
+   - **VLESS / Happ / Blook**: оставьте поле пустым для автоподхвата (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), нажмите **«Happ»** или **«Blook»** (`blook://auto`), либо вставьте `vless://...` (включая `type=xhttp`), подписку `https://...` или `socks5://127.0.0.1:10808`.
    - **SmartDNS (без VPN)**: выберите **«Авто»**, **`DNS-AI`**, **`GeoHide EU`** или свой DoH/DoT/IPv4; кнопкой **«Проверить DNS»** можно сразу увидеть, какие AI-сервисы открываются без VPN.
 3. Отметьте нужные компоненты (`Значок в трее и автозапуск`, `Antigravity 2.0`, `v0.app / Gemini Desktop / NotebookLM (PAC)`, `OpenCode Desktop и CLI`, `Claude Desktop`).
 4. Нажмите **«Установить»** — активные приложения из выбранных компонентов будут аккуратно закрыты перед патчем, запущен встроенный прокси `:28080`, пропатчены бинарники и ярлыки, и выполнена проверка всех 9 эндпоинтов.
@@ -143,4 +143,4 @@ wails build -clean -platform windows/amd64 -tags "with_utls,with_quic" -ldflags 
 
 - Подробнее о модели угроз, хранении конфигурации, контрольных суммах и SmartScreen — в [SECURITY.md](./SECURITY.md).
 - История релизов — в [CHANGELOG.md](./CHANGELOG.md).
-- Лицензия кода проекта: **MIT** ([LICENSE](./LICENSE)). В релизные сборки статически линкуется библиотека [`sing-box`](https://github.com/SagerNet/sing-box) (`v1.14.4`) под лицензией **GPL-3.0-or-later**.
+- Лицензия кода проекта: **MIT** ([LICENSE](./LICENSE)). В релизные сборки статически линкуются [`sing-box`](https://github.com/SagerNet/sing-box) (`v1.14.4`, **GPL-3.0-or-later**) и [`xray-core`](https://github.com/XTLS/Xray-core) (`v1.260327.0`, **MPL-2.0**).

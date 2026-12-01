@@ -47,6 +47,8 @@ type Endpoint struct {
 	Host        string `json:"host,omitempty"`
 	Flow        string `json:"flow,omitempty"`
 	ALPN        string `json:"alpn,omitempty"`
+	XHTTPMode   string `json:"xhttpMode,omitempty"`
+	XHTTPExtra  string `json:"xhttpExtra,omitempty"`
 	Protocol    string `json:"protocol,omitempty"` // "socks" | "http"
 	Username    string `json:"username,omitempty"`
 	Password    string `json:"password,omitempty"`
@@ -138,6 +140,8 @@ func ParseVlessURL(raw string) (Endpoint, bool) {
 	tr := strings.ToLower(q["type"])
 	if tr == "" {
 		tr = "tcp"
+	} else if tr == "splithttp" {
+		tr = "xhttp"
 	}
 
 	rawNoFrag := clean
@@ -168,6 +172,8 @@ func ParseVlessURL(raw string) (Endpoint, bool) {
 		Host:        q["host"],
 		Flow:        q["flow"],
 		ALPN:        q["alpn"],
+		XHTTPMode:   strings.ToLower(strings.TrimSpace(q["mode"])),
+		XHTTPExtra:  strings.TrimSpace(q["extra"]),
 	}, true
 }
 
@@ -533,6 +539,13 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 	if subURL == "" {
 		return SubscriptionResult{Error: "empty subscription URL"}
 	}
+	if IsBlookAutoURL(subURL) {
+		nodes, src, err := LoadBlookNodes()
+		if err != nil {
+			return SubscriptionResult{Error: err.Error()}
+		}
+		return SubscriptionResult{Via: src, Nodes: nodes}
+	}
 
 	type routeSpec struct {
 		label string
@@ -596,11 +609,13 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 }
 
 type HappDiscovery struct {
-	EndpointURL   string   `json:"endpointUrl"`
-	SubURL        string   `json:"subUrl"`
-	SubURLs       []string `json:"subUrls"`
-	Source        string   `json:"source"`
-	EncryptedOnly bool     `json:"encryptedOnly"`
+	EndpointURL    string   `json:"endpointUrl"`
+	SubURL         string   `json:"subUrl"`
+	SubURLs        []string `json:"subUrls"`
+	Source         string   `json:"source"`
+	EncryptedOnly  bool     `json:"encryptedOnly"`
+	BlookAvailable bool     `json:"blookAvailable,omitempty"`
+	BlookNodeCount int      `json:"blookNodeCount,omitempty"`
 }
 
 func FindHappConfig(extraRoots ...string) HappDiscovery {
@@ -669,6 +684,15 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime.After(files[j].mtime) })
 
+	blook := FindBlookConfig(extraRoots...)
+	attachBlook := func(d HappDiscovery) HappDiscovery {
+		if blook.BlookAvailable {
+			d.BlookAvailable = true
+			d.BlookNodeCount = blook.BlookNodeCount
+		}
+		return d
+	}
+
 	sawEncrypted := false
 	for _, f := range files {
 		if strings.EqualFold(f.name, "subs.db") {
@@ -685,24 +709,29 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 		if nodes := ExtractAllVless(text); len(nodes) > 0 {
 			for _, n := range nodes {
 				if IsUsableNode(n) {
-					return HappDiscovery{EndpointURL: n.Raw, Source: fmt.Sprintf("Happ (%s)", f.name)}
+					return attachBlook(HappDiscovery{EndpointURL: n.Raw, Source: fmt.Sprintf("Happ (%s)", f.name)})
 				}
 			}
-			return HappDiscovery{EndpointURL: nodes[0].Raw, Source: fmt.Sprintf("Happ (%s)", f.name)}
+			return attachBlook(HappDiscovery{EndpointURL: nodes[0].Raw, Source: fmt.Sprintf("Happ (%s)", f.name)})
 		}
 	}
 
 	if sub := findHappRegistryVLESS(&sawEncrypted); sub != "" {
-		return HappDiscovery{EndpointURL: sub, Source: "Happ (Registry)"}
+		return attachBlook(HappDiscovery{EndpointURL: sub, Source: "Happ (Registry)"})
 	}
 
 	subURLs := findHappSubscriptionURLs(roots)
 	if len(subURLs) > 0 {
-		return HappDiscovery{
+		return attachBlook(HappDiscovery{
 			SubURL:  subURLs[0],
 			SubURLs: subURLs,
 			Source:  "Happ (subscription_log.txt)",
-		}
+		})
+	}
+
+	if blook.BlookAvailable {
+		blook.EncryptedOnly = sawEncrypted
+		return blook
 	}
 
 	return HappDiscovery{EncryptedOnly: sawEncrypted}
@@ -1040,6 +1069,25 @@ func vlessFromXrayMap(ob map[string]any) string {
 		if ws, ok := stream["wsSettings"].(map[string]any); ok {
 			if v := strVal(ws["path"]); v != "" {
 				params.Set("path", v)
+			}
+		}
+		for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+			if xs, ok := stream[key].(map[string]any); ok {
+				if v := strVal(xs["path"]); v != "" {
+					params.Set("path", v)
+				}
+				if v := strVal(xs["host"]); v != "" {
+					params.Set("host", v)
+				}
+				if v := strVal(xs["mode"]); v != "" {
+					params.Set("mode", v)
+				}
+				if ex, ok := xs["extra"]; ok && ex != nil {
+					if b, err := json.Marshal(ex); err == nil && len(b) > 2 {
+						params.Set("extra", string(b))
+					}
+				}
+				break
 			}
 		}
 	}

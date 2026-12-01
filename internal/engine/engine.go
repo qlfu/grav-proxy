@@ -19,6 +19,7 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	xraycore "github.com/xtls/xray-core/core"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
 )
@@ -276,6 +277,7 @@ func ParseSingBoxOptions(cfgJSON []byte) (context.Context, option.Options, error
 type Manager struct {
 	mu       sync.Mutex
 	instance *box.Box
+	xrayInst *xraycore.Instance
 	relay    *SmartDNSRelay
 	active   happ.Endpoint
 	port     int
@@ -289,6 +291,63 @@ func NewManager() *Manager {
 func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 	if listenPort <= 0 {
 		listenPort = 28080
+	}
+
+	if NeedsXray(ep) {
+		cfgBytes, err := BuildXrayConfigJSON(ep, listenPort, "warning")
+		if err != nil {
+			m.mu.Lock()
+			m.lastErr = err.Error()
+			m.mu.Unlock()
+			return err
+		}
+		pbCfg, err := ParseXrayConfig(cfgBytes)
+		if err != nil {
+			m.mu.Lock()
+			m.lastErr = err.Error()
+			m.mu.Unlock()
+			return fmt.Errorf("invalid xray config: %w", err)
+		}
+		xInst, err := xraycore.New(pbCfg)
+		if err != nil {
+			m.mu.Lock()
+			m.lastErr = err.Error()
+			m.mu.Unlock()
+			return fmt.Errorf("xray init failed: %w", err)
+		}
+
+		m.stopForSamePort(listenPort)
+
+		if err := xInst.Start(); err != nil {
+			_ = xInst.Close()
+			m.mu.Lock()
+			m.lastErr = err.Error()
+			m.mu.Unlock()
+			return fmt.Errorf("xray start failed: %w", err)
+		}
+
+		m.mu.Lock()
+		oldBox := m.instance
+		oldXray := m.xrayInst
+		oldRelay := m.relay
+		m.instance = nil
+		m.xrayInst = xInst
+		m.relay = nil
+		m.active = ep
+		m.port = listenPort
+		m.lastErr = ""
+		m.mu.Unlock()
+
+		if oldBox != nil {
+			_ = oldBox.Close()
+		}
+		if oldXray != nil {
+			_ = oldXray.Close()
+		}
+		if oldRelay != nil {
+			_ = oldRelay.Close()
+		}
+		return nil
 	}
 
 	var newRelay *SmartDNSRelay
@@ -340,6 +399,9 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 		m.mu.Unlock()
 		return fmt.Errorf("sing-box init failed: %w", err)
 	}
+
+	m.stopForSamePort(listenPort)
+
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
 		if newRelay != nil {
@@ -353,8 +415,10 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 
 	m.mu.Lock()
 	old := m.instance
+	oldXray := m.xrayInst
 	oldRelay := m.relay
 	m.instance = inst
+	m.xrayInst = nil
 	m.relay = newRelay
 	m.active = ep
 	m.port = listenPort
@@ -364,21 +428,53 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 	if old != nil {
 		_ = old.Close()
 	}
+	if oldXray != nil {
+		_ = oldXray.Close()
+	}
 	if oldRelay != nil {
 		_ = oldRelay.Close()
 	}
 	return nil
 }
 
+func (m *Manager) stopForSamePort(listenPort int) {
+	m.mu.Lock()
+	if m.port != listenPort || (m.instance == nil && m.xrayInst == nil) {
+		m.mu.Unlock()
+		return
+	}
+	oldBox := m.instance
+	oldXray := m.xrayInst
+	oldRelay := m.relay
+	m.instance = nil
+	m.xrayInst = nil
+	m.relay = nil
+	m.mu.Unlock()
+	if oldBox != nil {
+		_ = oldBox.Close()
+	}
+	if oldXray != nil {
+		_ = oldXray.Close()
+	}
+	if oldRelay != nil {
+		_ = oldRelay.Close()
+	}
+}
+
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	inst := m.instance
+	xInst := m.xrayInst
 	relay := m.relay
 	m.instance = nil
+	m.xrayInst = nil
 	m.relay = nil
 	m.mu.Unlock()
 	if inst != nil {
 		_ = inst.Close()
+	}
+	if xInst != nil {
+		_ = xInst.Close()
 	}
 	if relay != nil {
 		_ = relay.Close()
@@ -388,13 +484,13 @@ func (m *Manager) Stop() {
 func (m *Manager) Running() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.instance != nil
+	return m.instance != nil || m.xrayInst != nil
 }
 
 func (m *Manager) Active() (happ.Endpoint, int, bool, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.active, m.port, m.instance != nil, m.lastErr
+	return m.active, m.port, m.instance != nil || m.xrayInst != nil, m.lastErr
 }
 
 func ReserveLoopbackPorts(count int) ([]int, error) {
@@ -701,28 +797,58 @@ func vlessProbeRank(r VlessProbeResult) int {
 }
 
 func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
-	usable := make([]happ.Endpoint, 0, len(nodes))
+	var singboxNodes, xrayNodes []happ.Endpoint
 	for _, n := range nodes {
-		if happ.IsUsableNode(n) {
-			usable = append(usable, n)
+		if !happ.IsUsableNode(n) {
+			continue
+		}
+		if NeedsXray(n) {
+			xrayNodes = append(xrayNodes, n)
+		} else {
+			singboxNodes = append(singboxNodes, n)
 		}
 	}
-	if len(usable) == 0 {
+	if len(singboxNodes) == 0 && len(xrayNodes) == 0 {
 		return nil, fmt.Errorf("нет пригодных VLESS-узлов (отфильтрованы FakeIP / заглушки)")
 	}
+
 	const batchSize = 20
 	var all []VlessProbeResult
-	for start := 0; start < len(usable); start += batchSize {
-		end := start + batchSize
-		if end > len(usable) {
-			end = len(usable)
+	topRankCount := func(list []VlessProbeResult) int {
+		n := 0
+		for _, r := range list {
+			if vlessProbeRank(r) >= 5 {
+				n++
+			}
 		}
-		part, err := probeVlessBatch(ctx, usable[start:end])
-		if err != nil {
-			return all, err
-		}
-		all = append(all, part...)
+		return n
 	}
+
+	probeGroup := func(group []happ.Endpoint, fn func(context.Context, []happ.Endpoint) ([]VlessProbeResult, error)) error {
+		for start := 0; start < len(group); start += batchSize {
+			if start > 0 && topRankCount(all) >= 3 {
+				break
+			}
+			end := start + batchSize
+			if end > len(group) {
+				end = len(group)
+			}
+			part, err := fn(ctx, group[start:end])
+			if err != nil {
+				return err
+			}
+			all = append(all, part...)
+		}
+		return nil
+	}
+
+	if err := probeGroup(singboxNodes, probeVlessBatch); err != nil && len(all) == 0 && len(xrayNodes) == 0 {
+		return all, err
+	}
+	if err := probeGroup(xrayNodes, probeXrayBatch); err != nil && len(all) == 0 {
+		return all, err
+	}
+
 	sort.SliceStable(all, func(i, j int) bool {
 		ri, rj := vlessProbeRank(all[i]), vlessProbeRank(all[j])
 		if ri != rj {
@@ -871,6 +997,34 @@ type ConnectivityCheckItem struct {
 	Optional   bool   `json:"optional"`
 }
 
+func evalGoogleGeo(code int, loc, body string) (allowed bool, country, detail string) {
+	if m := googleRegionMatch.FindStringSubmatch(body); len(m) > 1 {
+		country = strings.TrimSpace(m[1])
+	}
+	if code == 0 {
+		return false, "", ""
+	}
+	if country != "" && country != "?" {
+		if blockedCountryRe.MatchString(country) {
+			return false, country, fmt.Sprintf("%s (region blocked)", country)
+		}
+		if unsupportedGoogle.MatchString(body) || sorryLocationRe.MatchString(loc) {
+			return false, country, fmt.Sprintf("%s (region unsupported)", country)
+		}
+		if code == 200 {
+			return true, country, fmt.Sprintf("%s (allowed)", country)
+		}
+		return false, country, fmt.Sprintf("%s (HTTP %d)", country, code)
+	}
+	if unsupportedGoogle.MatchString(body) || sorryLocationRe.MatchString(loc) {
+		return false, "", "region unsupported"
+	}
+	if code == 200 {
+		return true, "", "region allowed"
+	}
+	return false, "", fmt.Sprintf("HTTP %d", code)
+}
+
 func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []ConnectivityCheckItem {
 	pURL, _ := url.Parse(proxyAddr)
 	client := &http.Client{
@@ -879,6 +1033,10 @@ func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+	geoClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Timeout:   8 * time.Second,
 	}
 	agURL := "https://cloudcode-pa.googleapis.com"
 	if isSmartDNS {
@@ -910,7 +1068,11 @@ func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []
 		wg.Add(1)
 		go func(idx int, t target) {
 			defer wg.Done()
-			r := probeURL(ctx, client, http.MethodGet, t.url, "")
+			cli := client
+			if t.kind == "geo" {
+				cli = geoClient
+			}
+			r := probeURL(ctx, cli, http.MethodGet, t.url, "")
 			ok := containsInt(t.expect, r.code)
 			detail := fmt.Sprintf("HTTP %d", r.code)
 			if r.code == 0 {
@@ -935,12 +1097,7 @@ func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []
 					}
 				}
 			} else if t.kind == "geo" {
-				if unsupportedGoogle.MatchString(r.body) {
-					ok = false
-					detail = "region unsupported"
-				} else if ok {
-					detail = "region allowed"
-				}
+				ok, _, detail = evalGoogleGeo(r.code, r.loc, r.body)
 			} else if t.name == "Gemini" && ok && sorryLocationRe.MatchString(r.loc) {
 				ok = false
 				if isSmartDNS {
