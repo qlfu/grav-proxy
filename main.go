@@ -267,9 +267,16 @@ func runCLI(selfExe string, args []string) int {
 	case "repatch":
 		app := NewApp(selfExe)
 		app.logFn = func(s string) { fmt.Println(s) }
+		pacMode := cfg.PACMode
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "--pac-mode=") {
+				pacMode = strings.TrimPrefix(a, "--pac-mode=")
+			}
+		}
 		res := app.Repatch(InstallRequest{
 			Antigravity:   true,
 			BrowserPAC:    cfg.Components.BrowserPAC,
+			PACMode:       pacMode,
 			OpenCode:      true,
 			ClaudeDesktop: cfg.Components.ClaudeDesktop,
 			ClaudeBaseURL: cfg.ClaudeBaseURL,
@@ -283,12 +290,15 @@ func runCLI(selfExe string, args []string) int {
 	case "install":
 		smart := false
 		sdURL := cfg.SmartDNSURL
+		pacMode := cfg.PACMode
 		for _, a := range args[1:] {
 			if a == "--smartdns" {
 				smart = true
 			} else if strings.HasPrefix(a, "--smartdns-url=") {
 				smart = true
 				sdURL = strings.TrimPrefix(a, "--smartdns-url=")
+			} else if strings.HasPrefix(a, "--pac-mode=") {
+				pacMode = strings.TrimPrefix(a, "--pac-mode=")
 			}
 		}
 		app := NewApp(selfExe)
@@ -305,6 +315,7 @@ func runCLI(selfExe string, args []string) int {
 			Tray:            true,
 			Antigravity:     true,
 			BrowserPAC:      true,
+			PACMode:         pacMode,
 			OpenCode:        true,
 			ClaudeDesktop:   cfg.Components.ClaudeDesktop,
 			ClaudeBaseURL:   cfg.ClaudeBaseURL,

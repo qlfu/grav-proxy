@@ -2,6 +2,16 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.0.6` — Browser PAC без WinINet (полная совместимость с Blook VPN и другими VPN)
+
+- **Режим Browser PAC через флаги браузеров (`pacMode: "browser"`, по умолчанию для новых установок)**:
+  - Вместо записи `AutoConfigURL` в системный реестр WinINet GravProxy прописывает `--proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2` напрямую в пользовательские ярлыки Chromium-браузеров и **Gemini Desktop** (`Chrome`, `Edge`, `Brave`, `Yandex`, `Vivaldi`, `Opera`, `Arc`, `Gemini.exe`), в пользовательские URL-обработчики `HKCU\Software\Classes\<ProgId>\shell\open\command` (строго перед `--single-argument`) и в автозапуск `HKCU\...\Run\Gemini` — без прав администратора.
+  - Системный WinINet остаётся полностью чистым, поэтому **Blook VPN** и другие VPN-клиенты больше не показывают предупреждение *«Обнаружен сторонний прокси»* при подключении.
+  - Все исходные аргументы, URL-обработчики и записи автозапуска сохраняются в `%LOCALAPPDATA%\GravProxy\browser-pac-backup.json` и полностью откатываются при переключении обратно на **«Системный WinINet»** или нажатии **«Удалить»**.
+  - Поддерживается переключение режимов в GUI (под компонентом Browser PAC) и через CLI-флаг `--pac-mode=browser|system`; для старых `config.json` сохранён прежний режим `system` до явного переключения.
+
+---
+
 ## `v2.0.5` — Полное исключение серверов «Белый список» (Blook VPN и VLESS-подписки)
 
 - **Blook VPN (`sync-keys.json`)**:

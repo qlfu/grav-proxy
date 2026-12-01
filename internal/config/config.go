@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion      = "2.0.5"
+	AppVersion      = "2.0.6"
 	GitHubRepo      = "qlfu/grav-proxy"
 	DefaultProxy    = "http://127.0.0.1:28080"
 	DefaultProxyPt  = 28080
@@ -39,6 +39,7 @@ type Config struct {
 	SmartDNSURL      string     `json:"smartDnsUrl"`
 	ProxyPort        int        `json:"proxyPort"`
 	PACPort          int        `json:"pacPort"`
+	PACMode          string     `json:"pacMode,omitempty"` // "browser" | "system"
 	Theme            string     `json:"theme"` // "auto" | "dark" | "light"
 	Components       Components `json:"components"`
 	ClaudeBaseURL    string     `json:"claudeBaseUrl,omitempty"`
@@ -51,6 +52,7 @@ func Default() Config {
 		SmartDNSURL: "smartdns://auto",
 		ProxyPort:   DefaultProxyPt,
 		PACPort:     DefaultPACPt,
+		PACMode:     "browser",
 		Theme:       "auto",
 		Components: Components{
 			Tray:          true,
@@ -107,8 +109,12 @@ func LoadFromDir(dir string) (Config, error) {
 		cfg.applyLegacyEnvMigration()
 		return cfg, nil
 	}
+	cfg.PACMode = ""
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default(), err
+	}
+	if strings.TrimSpace(cfg.PACMode) == "" {
+		cfg.PACMode = "system"
 	}
 	cfg.normalize()
 	return cfg, nil
@@ -129,6 +135,11 @@ func (c *Config) normalize() {
 	}
 	if c.PACPort <= 0 || c.PACPort > 65535 {
 		c.PACPort = DefaultPACPt
+	}
+	if strings.EqualFold(strings.TrimSpace(c.PACMode), "system") {
+		c.PACMode = "system"
+	} else {
+		c.PACMode = "browser"
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Theme)) {
 	case "dark", "light", "auto":

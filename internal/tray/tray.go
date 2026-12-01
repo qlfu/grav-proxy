@@ -220,10 +220,20 @@ func Run(selfExe string) error {
 			ep, pt, running, lastErr := svc.mgr.Active()
 			svc.mu.Lock()
 			pacPort := svc.cfg.PACPort
+			pacMode := svc.cfg.PACMode
+			pacEnabled := svc.cfg.Components.BrowserPAC
 			checkAt := svc.lastCheckAt
 			checkOk := svc.lastCheckOk
 			svc.mu.Unlock()
-			pacSt := pac.QuerySystemPACState(pacPort)
+			pacActive := false
+			extProxy := false
+			if pacMode == "browser" {
+				pacActive = running && pacEnabled
+			} else {
+				pacSt := pac.QuerySystemPACState(pacPort)
+				pacActive = pacSt.OurPACActive
+				extProxy = pacSt.ExternalProxyActive
+			}
 			return map[string]any{
 				"active":        running && !svc.paused.Load(),
 				"running":       running,
@@ -234,8 +244,9 @@ func Run(selfExe string) error {
 				"lastErr":       lastErr,
 				"version":       config.AppVersion,
 				"uptimeSec":     int64(time.Since(svc.startedAt).Seconds()),
-				"pacActive":     pacSt.OurPACActive,
-				"externalProxy": pacSt.ExternalProxyActive,
+				"pacMode":       pacMode,
+				"pacActive":     pacActive,
+				"externalProxy": extProxy,
 				"lastCheckAt":   checkAt,
 				"lastCheckOk":   checkOk,
 			}
@@ -467,6 +478,10 @@ func (s *Service) ensureBrowserPAC() bool {
 	s.mu.Unlock()
 	if !c.Components.BrowserPAC {
 		s.setPACStateOnce("off", "", "")
+		return false
+	}
+	if c.PACMode == "browser" {
+		s.setPACStateOnce("browser", "PAC", "Browser PAC работает через флаги браузеров (без WinINet)")
 		return false
 	}
 	st := pac.QuerySystemPACState(c.PACPort)

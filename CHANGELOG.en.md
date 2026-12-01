@@ -2,6 +2,16 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.6` — WinINet-Free Browser PAC Mode (Full Compatibility with Blook VPN & Other VPNs)
+
+- **Browser-flag PAC mode (`pacMode: "browser"`, default for fresh installs)**:
+  - Instead of writing `AutoConfigURL` into Windows WinINet settings, GravProxy injects `--proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2` directly into user-writable Chromium & **Gemini Desktop** shortcuts (`Chrome`, `Edge`, `Brave`, `Yandex`, `Vivaldi`, `Opera`, `Arc`, `Gemini.exe`), user-level URL protocol handlers under `HKCU\Software\Classes\<ProgId>\shell\open\command` (placed before `--single-argument`), and `HKCU\...\Run\Gemini` — requiring zero administrator rights.
+  - Keeps Windows WinINet completely clean so **Blook VPN** and other VPN clients no longer show *"Third-party proxy detected"* warnings when connecting.
+  - Backs up all original shortcut arguments, registry handlers, and autostart values to `%LOCALAPPDATA%\GravProxy\browser-pac-backup.json` and cleanly restores everything on **Uninstall** or when switching back to **System WinINet**.
+  - Switchable in GUI right under the Browser PAC component or via `--pac-mode=browser|system`; existing legacy `config.json` files preserve `system` mode until switched.
+
+---
+
 ## `v2.0.5` — Exclude "Whitelist" Servers (Blook VPN & VLESS Subscriptions)
 
 - **Blook VPN (`sync-keys.json`)**:

@@ -373,6 +373,13 @@ html, body {
 .divider { height: 1px; background: var(--border-subtle); margin: 1px 0; }
 
 .claude-inputs { margin: 2px 6px 4px 26px; }
+.pac-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 6px 5px 26px;
+}
+.seg-tab-sm { padding: 2px 8px; font-size: 10.5px; }
 .claude-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px; }
 .claude-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
 .claude-status { font-size: 10.5px; color: var(--text-muted); }

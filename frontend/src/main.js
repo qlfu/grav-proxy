@@ -4,6 +4,7 @@ const rt = () => window.runtime;
 const state = {
   mode: 'vless',
   sdUrl: 'smartdns://auto',
+  pacMode: 'browser',
   claudeScheme: 'bearer',
   busy: false,
   availUpdate: null,
@@ -123,10 +124,16 @@ function selectExecTab(name) {
   $('panel-log').classList.toggle('hidden', isSteps);
 }
 
+function setPacMode(mode) {
+  state.pacMode = mode === 'system' ? 'system' : 'browser';
+  document.querySelectorAll('[data-pac-mode]').forEach((b) => b.classList.toggle('active', b.dataset.pacMode === state.pacMode));
+}
+
 function updateComponentCounter() {
   const ids = ['chk-tray', 'chk-ag', 'chk-pac', 'chk-oc', 'chk-claude'];
   const cnt = ids.filter((id) => $(id).checked).length;
   $('txt-comp-count').textContent = `${cnt} / 5`;
+  $('panel-pac-mode').classList.toggle('hidden', !$('chk-pac').checked);
   $('panel-claude-inputs').classList.toggle('hidden', !$('chk-claude').checked);
 }
 
@@ -143,6 +150,7 @@ function collectRequest() {
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
     browserPac: $('chk-pac').checked,
+    pacMode: state.pacMode,
     openCode: $('chk-oc').checked,
     claudeDesktop: $('chk-claude').checked,
     claudeApiKey: $('txt-claude-key').value.trim(),
@@ -193,9 +201,13 @@ function applyLiveStatus(st) {
   const pacTxt = $('txt-pac-state');
   if (pacDot && pacTxt) {
     switch (st.pacState) {
+      case 'browser':
+        pacDot.className = 'sq-dot ok';
+        pacTxt.textContent = 'Браузеры (:28081)';
+        break;
       case 'ok':
         pacDot.className = 'sq-dot ok';
-        pacTxt.textContent = 'Активен (:28081)';
+        pacTxt.textContent = 'WinINet (:28081)';
         break;
       case 'external':
         pacDot.className = 'sq-dot warn';
@@ -203,7 +215,7 @@ function applyLiveStatus(st) {
         break;
       case 'missing':
         pacDot.className = 'sq-dot err';
-        pacTxt.textContent = 'Сброшен (ожидание...)';
+        pacTxt.textContent = 'Не применён';
         break;
       default:
         pacDot.className = 'sq-dot';
@@ -215,13 +227,14 @@ function applyLiveStatus(st) {
 
 function refreshSidebarState(st) {
   state.installed = !!st.installed;
+  const pacOkState = st.config?.pacMode === 'browser' ? 'browser' : 'ok';
   applyLiveStatus({
     installed: st.installed,
     proxyRunning: st.proxyRunning,
     pacRunning: st.pacRunning,
     activeNode: st.activeEndpoint || '',
     mode: st.config?.mode || '',
-    pacState: st.config?.components?.browserPac ? (st.pacRunning ? 'ok' : 'missing') : 'off'
+    pacState: st.config?.components?.browserPac ? (st.pacRunning ? pacOkState : 'missing') : 'off'
   });
   $('txt-target-path').textContent = st.shortDataDir || 'AppData\\Local\\GravProxy';
 }
@@ -259,6 +272,7 @@ async function init() {
 
   document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   document.querySelectorAll('[data-sd-url]').forEach((b) => b.addEventListener('click', () => setSmartDnsPreset(b.dataset.sdUrl)));
+  document.querySelectorAll('[data-pac-mode]').forEach((b) => b.addEventListener('click', () => setPacMode(b.dataset.pacMode)));
   $('txt-vless').addEventListener('input', updateEndpointSummary);
   $('txt-smartdns').addEventListener('input', updateEndpointSummary);
 
@@ -375,6 +389,8 @@ async function init() {
     try {
       const res = await app().Repatch(collectRequest());
       $('txt-progress-header').textContent = res.ok ? 'Готово' : 'С замечаниями';
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
     } finally {
       setBusy(false);
     }
@@ -446,6 +462,7 @@ async function init() {
     $('chk-tray').checked = st.config.components.tray;
     $('chk-ag').checked = st.config.components.antigravity;
     $('chk-pac').checked = st.config.components.browserPac;
+    setPacMode(st.config.pacMode || 'browser');
     $('chk-oc').checked = st.config.components.openCode;
     $('chk-claude').checked = st.config.components.claudeDesktop;
     $('txt-claude-base').value = st.config.claudeBaseUrl || '';

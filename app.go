@@ -252,6 +252,7 @@ type InstallRequest struct {
 	Tray            bool   `json:"tray"`
 	Antigravity     bool   `json:"antigravity"`
 	BrowserPAC      bool   `json:"browserPac"`
+	PACMode         string `json:"pacMode"` // "browser" | "system"
 	OpenCode        bool   `json:"openCode"`
 	ClaudeDesktop   bool   `json:"claudeDesktop"`
 	ClaudeAPIKey    string `json:"claudeApiKey"`
@@ -301,6 +302,11 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		BrowserPAC:    req.BrowserPAC,
 		OpenCode:      req.OpenCode,
 		ClaudeDesktop: req.ClaudeDesktop,
+	}
+	if strings.EqualFold(strings.TrimSpace(req.PACMode), "system") {
+		cfg.PACMode = "system"
+	} else {
+		cfg.PACMode = "browser"
 	}
 	cfg.ClaudeBaseURL = strings.TrimSpace(req.ClaudeBaseURL)
 	cfg.ClaudeAuthScheme = req.ClaudeScheme
@@ -554,17 +560,18 @@ func (a *App) Install(req InstallRequest) ActionResult {
 
 	pacStepOk := false
 	if req.BrowserPAC {
-		a.setProgress(88, "Регистрация Browser PAC...")
+		a.setProgress(88, "Настройка Browser PAC...")
 		a.setStep("pac", "active", "...")
-		pacURL := pac.DefaultPACURL(cfg.PACPort)
-		if err := pac.EnableSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
+		if err := a.configurePACMode(dataDir, cfg); err != nil {
 			a.log("  [FAIL] PAC: " + err.Error())
 			a.setStep("pac", "fail", "ошибка")
 			issues++
 		} else {
-			a.log("  [OK] Browser PAC включён: " + pacURL)
 			pacStepOk = true
 		}
+	} else {
+		_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
+		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
 	}
 	if req.Antigravity || req.OpenCode {
 		cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode)
@@ -612,8 +619,42 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	return ActionResult{OK: true, Message: "Установка завершена успешно"}
 }
 
+func (a *App) configurePACMode(dataDir string, cfg config.Config) error {
+	pacURL := pac.DefaultPACURL(cfg.PACPort)
+	if cfg.PACMode == "system" {
+		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
+		if err := pac.EnableSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
+			return err
+		}
+		a.log("  [OK] Browser PAC (WinINet) включён: " + pacURL)
+		return nil
+	}
+
+	_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
+	sum, err := patcher.ApplyBrowserPACFlags(dataDir, pacURL)
+	if err != nil {
+		return err
+	}
+	a.log(fmt.Sprintf("  [OK] Browser PAC (без WinINet): ярлыков=%d, URL-обработчиков=%d, автозапуск=%d — совместимо с Blook VPN",
+		sum.Shortcuts, sum.Handlers, sum.RunEntries))
+	if patcher.IsAnyChromiumBrowserRunning() {
+		a.log("  [INFO] Перезапустите Chrome / Edge / Gemini один раз, чтобы браузер подхватил --proxy-pac-url")
+	}
+	return nil
+}
+
 func (a *App) Repatch(req InstallRequest) ActionResult {
 	cfg, dataDir, _ := config.Load()
+	oldPACMode := cfg.PACMode
+	if strings.EqualFold(strings.TrimSpace(req.PACMode), "system") {
+		cfg.PACMode = "system"
+	} else {
+		cfg.PACMode = "browser"
+	}
+	cfg.Components.BrowserPAC = req.BrowserPAC
+	if cfg.PACMode != oldPACMode {
+		_ = config.SaveToDir(dataDir, cfg)
+	}
 	installedExe := filepath.Join(dataDir, "GravProxy.exe")
 	if _, err := os.Stat(installedExe); err != nil {
 		installedExe = a.selfExe
@@ -658,13 +699,16 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 		}
 	}
 	if req.BrowserPAC {
-		pacURL := pac.DefaultPACURL(cfg.PACPort)
-		if err := pac.EnableSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
+		if err := a.configurePACMode(dataDir, cfg); err != nil {
 			a.log("  [FAIL] PAC: " + err.Error())
 			issues++
-		} else {
-			a.log("  [OK] Browser PAC включён: " + pacURL)
 		}
+	} else {
+		_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
+		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
+	}
+	if cfg.PACMode != oldPACMode && isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+		_ = sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/reload", 20*time.Second)
 	}
 	if cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode); cnt > 0 {
 		a.log(fmt.Sprintf("  [OK] Ярлыков обновлено: %d", cnt))
@@ -693,19 +737,31 @@ func (a *App) RunConnectivityTest() []engine.ConnectivityCheckItem {
 	}
 	if cfg.Components.BrowserPAC {
 		pacURL := pac.DefaultPACURL(cfg.PACPort)
-		st := pac.QuerySystemPACState(cfg.PACPort)
-		if st.OurPACActive {
-			a.log(fmt.Sprintf("  [OK]   %-24s активен (%s)", "Browser PAC", pacURL))
-		} else if st.ExternalProxyActive {
-			msg := "переопределён внешним VPN/прокси"
-			if patcher.IsHappTunAvailable() && patcher.IsHappSystemProxyEnabled() {
-				msg = "переопределён Happ System Proxy — нажмите «Перепатчить» для перевода Happ в TUN"
+		if cfg.PACMode == "browser" {
+			if st := pac.QuerySystemPACState(cfg.PACPort); st.OurPACActive {
+				_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
 			}
-			a.log(fmt.Sprintf("  [WARN] %-24s %s", "Browser PAC", msg))
-		} else if restored, err := pac.EnsureSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
-			a.log(fmt.Sprintf("  [FAIL] %-24s %v", "Browser PAC", err))
-		} else if restored {
-			a.log(fmt.Sprintf("  [OK]   %-24s восстановлен (был сброшен VPN/системой)", "Browser PAC"))
+			bst := patcher.QueryBrowserPACState(dataDir)
+			if bst.Active {
+				a.log(fmt.Sprintf("  [OK]   %-24s браузеры (ярлыков=%d, URL=%d · без WinINet)", "Browser PAC", bst.Shortcuts, bst.Handlers))
+			} else {
+				a.log(fmt.Sprintf("  [WARN] %-24s флаги браузеров не применены — нажмите «Перепатчить»", "Browser PAC"))
+			}
+		} else {
+			st := pac.QuerySystemPACState(cfg.PACPort)
+			if st.OurPACActive {
+				a.log(fmt.Sprintf("  [OK]   %-24s активен (%s)", "Browser PAC", pacURL))
+			} else if st.ExternalProxyActive {
+				msg := "переопределён внешним VPN/прокси"
+				if patcher.IsHappTunAvailable() && patcher.IsHappSystemProxyEnabled() {
+					msg = "переопределён Happ System Proxy — нажмите «Перепатчить» для перевода Happ в TUN"
+				}
+				a.log(fmt.Sprintf("  [WARN] %-24s %s", "Browser PAC", msg))
+			} else if restored, err := pac.EnsureSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
+				a.log(fmt.Sprintf("  [FAIL] %-24s %v", "Browser PAC", err))
+			} else if restored {
+				a.log(fmt.Sprintf("  [OK]   %-24s восстановлен (был сброшен VPN/системой)", "Browser PAC"))
+			}
 		}
 	}
 	return items
@@ -731,6 +787,9 @@ func (a *App) Uninstall() ActionResult {
 	patcher.RemoveTrayAutostart()
 	patcher.CleanupLegacyStartupEntries()
 	_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
+	if bSum, err := patcher.RestoreBrowserPACFlags(dataDir); err == nil && (bSum.Shortcuts > 0 || bSum.Handlers > 0 || bSum.RunEntries > 0) {
+		a.log(fmt.Sprintf("  [OK] Флаги Browser PAC сняты (ярлыков=%d, URL=%d, автозапуск=%d)", bSum.Shortcuts, bSum.Handlers, bSum.RunEntries))
+	}
 	a.log("  [OK] Системный Browser PAC снят")
 
 	if closed := patcher.StopTargetApps(true, true, true); len(closed) > 0 {
@@ -992,14 +1051,22 @@ func (a *App) GetLiveStatus() LiveStatus {
 	}
 
 	if cfg.Components.BrowserPAC {
-		st := pac.QuerySystemPACState(cfg.PACPort)
-		switch {
-		case st.ExternalProxyActive:
-			ls.PACState = "external"
-		case st.OurPACActive:
-			ls.PACState = "ok"
-		default:
-			ls.PACState = "missing"
+		if cfg.PACMode == "browser" {
+			if pacOpen && patcher.QueryBrowserPACState(dataDir).Active {
+				ls.PACState = "browser"
+			} else {
+				ls.PACState = "missing"
+			}
+		} else {
+			st := pac.QuerySystemPACState(cfg.PACPort)
+			switch {
+			case st.ExternalProxyActive:
+				ls.PACState = "external"
+			case st.OurPACActive:
+				ls.PACState = "ok"
+			default:
+				ls.PACState = "missing"
+			}
 		}
 	}
 	return ls
