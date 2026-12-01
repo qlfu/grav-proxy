@@ -428,11 +428,12 @@ func ParseProxyEndpointURL(raw string) (Endpoint, bool) {
 }
 
 var (
-	vlessRe      = regexp.MustCompile("(?i)vless://[^\\s\"'<>\\\\`)\\]]+")
-	httpURLRe    = regexp.MustCompile("(?i)https?://[^\\s\"'<>\\\\`)\\]]+")
-	fakeStubRe   = regexp.MustCompile(`(?i)только\s+tg|tg\s+бот|истек|expired|лимит|limit|используйте\s+happ|use\s+happ`)
-	happNameRe    = regexp.MustCompile(`(?i)(^|[^a-z])happ`)
-	happCryptoRe  = regexp.MustCompile(`(?i)happ://crypto`)
+	vlessRe         = regexp.MustCompile("(?i)vless://[^\\s\"'<>\\\\`)\\]]+")
+	httpURLRe       = regexp.MustCompile("(?i)https?://[^\\s\"'<>\\\\`)\\]]+")
+	fakeStubRe      = regexp.MustCompile(`(?i)только\s+tg|tg\s+бот|истек|expired|лимит|limit|используйте\s+happ|use\s+happ`)
+	whitelistNodeRe = regexp.MustCompile(`(?i)бел(?:ый|ые|ого|ому|ых)\s+спис|whitelist|обход\s+бс|(?:^|[\s\[\(\-_·|/])(?:wl|бс)(?:$|[\s\]\)\-_·|/])`)
+	happNameRe      = regexp.MustCompile(`(?i)(^|[^a-z])happ`)
+	happCryptoRe    = regexp.MustCompile(`(?i)happ://crypto`)
 )
 
 func IsFakeIP(ip net.IP) bool {
@@ -458,11 +459,15 @@ func IsUsableServer(server string) bool {
 	return !ip.IsLoopback() && !ip.IsUnspecified() && !IsFakeIP(ip)
 }
 
+func IsWhitelistNode(ep Endpoint) bool {
+	return ep.Name != "" && whitelistNodeRe.MatchString(ep.Name)
+}
+
 func IsUsableNode(ep Endpoint) bool {
 	if !IsUsableServer(ep.Server) {
 		return false
 	}
-	if ep.Name != "" && fakeStubRe.MatchString(ep.Name) {
+	if ep.Name != "" && (fakeStubRe.MatchString(ep.Name) || whitelistNodeRe.MatchString(ep.Name)) {
 		return false
 	}
 	return true

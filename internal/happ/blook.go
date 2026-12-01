@@ -20,10 +20,11 @@ type blookSyncFile struct {
 }
 
 type blookSyncKey struct {
-	ID       string `json:"id"`
-	Zone     string `json:"zone"`
-	Reserve  bool   `json:"reserve"`
-	Original []struct {
+	ID                string `json:"id"`
+	Zone              string `json:"zone"`
+	Reserve           bool   `json:"reserve"`
+	WhitelistPriority *int   `json:"whitelistPriority"`
+	Original          []struct {
 		Country     string `json:"country"`
 		CountryCode string `json:"countryCode"`
 	} `json:"original"`
@@ -63,6 +64,21 @@ func isBlookBlockedRegion(zone, countryCode string) bool {
 		if z == pfx || strings.HasPrefix(z, pfx) {
 			return true
 		}
+	}
+	return false
+}
+
+func isBlookWhitelistKey(k blookSyncKey, cc string) bool {
+	if k.WhitelistPriority != nil {
+		return true
+	}
+	z := strings.ToLower(strings.TrimSpace(k.Zone))
+	if strings.HasSuffix(z, "wl") {
+		return true
+	}
+	c := strings.ToLower(strings.TrimSpace(cc))
+	if strings.HasSuffix(c, "wl") {
+		return true
 	}
 	return false
 }
@@ -124,11 +140,10 @@ func ParseBlookSyncKeys(data []byte) ([]Endpoint, error) {
 		if len(k.Original) > 0 {
 			cc = strings.TrimSpace(k.Original[0].CountryCode)
 		}
-		if isBlookBlockedRegion(k.Zone, cc) {
+		if isBlookWhitelistKey(k, cc) || isBlookBlockedRegion(k.Zone, cc) {
 			continue
 		}
 		zoneLow := strings.ToLower(strings.TrimSpace(k.Zone))
-		isWL := strings.HasSuffix(zoneLow, "wl")
 		zRank := 100
 		if r, ok := blookPreferredZones[zoneLow]; ok {
 			zRank = r
@@ -162,7 +177,7 @@ func ParseBlookSyncKeys(data []byte) ([]Endpoint, error) {
 			continue
 		}
 
-		if k.Reserve || isWL {
+		if k.Reserve {
 			for _, ep := range zoneEps {
 				seq++
 				reserve = append(reserve, rankedNode{ep: ep, zoneRank: zRank, order: seq})

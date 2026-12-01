@@ -44,10 +44,30 @@ func TestParseBlookSyncKeysFilteringAndOrdering(t *testing.T) {
 				"id": "3",
 				"zone": "amswl",
 				"reserve": false,
+				"whitelistPriority": -1,
 				"original": [{"country": "NL WL", "countryCode": "nlwl"}],
 				"fragment": {"outbounds": [
 					{"link": "vless://11111111-2222-3333-4444-555555555555@wl1.example.com:443?type=xhttp&security=tls&mode=packet-up&extra=%7B%22blookXhttpUpload%22%3Atrue%7D"},
 					{"link": "vless://11111111-2222-3333-4444-555555555555@wl2.example.com:443?type=xhttp&security=tls&mode=packet-up&extra=%7B%22noGRPCHeader%22%3Atrue%7D"}
+				]}
+			},
+			{
+				"id": "3b",
+				"zone": "hel2",
+				"reserve": false,
+				"whitelistPriority": 0,
+				"original": [{"country": "Finland", "countryCode": "fi"}],
+				"fragment": {"outbounds": [
+					{"link": "vless://11111111-2222-3333-4444-555555555555@wl-prio.example.com:443?type=xhttp&security=tls&mode=stream-one"}
+				]}
+			},
+			{
+				"id": "3c",
+				"zone": "wawrr",
+				"reserve": true,
+				"original": [{"country": "Poland", "countryCode": "plrr"}],
+				"fragment": {"outbounds": [
+					{"link": "vless://11111111-2222-3333-4444-555555555555@pl-res.example.com:443?type=xhttp&security=tls&mode=stream-one"}
 				]}
 			},
 			{
@@ -77,7 +97,7 @@ func TestParseBlookSyncKeysFilteringAndOrdering(t *testing.T) {
 		t.Fatalf("ParseBlookSyncKeys failed: %v", err)
 	}
 	if len(nodes) != 4 {
-		t.Fatalf("expected 4 usable non-RU non-custom nodes, got %d: %+v", len(nodes), nodes)
+		t.Fatalf("expected 4 usable non-RU non-whitelist nodes, got %d: %+v", len(nodes), nodes)
 	}
 	if nodes[0].Server != "de.example.com" || nodes[0].Name != "Blook DE (fra)" {
 		t.Fatalf("expected fra first, got %+v", nodes[0])
@@ -88,8 +108,38 @@ func TestParseBlookSyncKeysFilteringAndOrdering(t *testing.T) {
 	if nodes[2].Server != "us-h3.example.com" {
 		t.Fatalf("expected jfk h3 secondary third, got %+v", nodes[2])
 	}
-	if nodes[3].Server != "wl2.example.com" {
-		t.Fatalf("expected non-custom wl fallback last, got %+v", nodes[3])
+	if nodes[3].Server != "pl-res.example.com" {
+		t.Fatalf("expected reserve node last and all whitelist nodes excluded, got %+v", nodes[3])
+	}
+}
+
+func TestWhitelistNodesExcludedInIsUsableNode(t *testing.T) {
+	blockedNames := []string{
+		"Швеция — Белый список #8",
+		"Белые списки | Финляндия",
+		"Нидерланды [Whitelist]",
+		"NL WL #8",
+		"Финляндия (БС) #4",
+		"Обход БС Германия",
+	}
+	for _, name := range blockedNames {
+		ep := Endpoint{Kind: KindVLESS, Server: "de.example.com", Port: 443, Name: name}
+		if IsUsableNode(ep) {
+			t.Fatalf("expected whitelist node %q to be excluded", name)
+		}
+	}
+
+	allowedNames := []string{
+		"Germany Frankfurt #1",
+		"Нидерланды Амстердам #2",
+		"Newland Cloud #3",
+		"OwlFast EU",
+	}
+	for _, name := range allowedNames {
+		ep := Endpoint{Kind: KindVLESS, Server: "de.example.com", Port: 443, Name: name}
+		if !IsUsableNode(ep) {
+			t.Fatalf("expected normal node %q to stay usable", name)
+		}
 	}
 }
 
@@ -108,4 +158,23 @@ func TestFindBlookConfigInExtraRoot(t *testing.T) {
 	if !disc.BlookAvailable || disc.SubURL != BlookAutoURL || disc.BlookNodeCount != 1 {
 		t.Fatalf("unexpected FindBlookConfig result: %+v", disc)
 	}
+}
+
+func TestLiveBlookSyncKeysExcludesAllWhitelist(t *testing.T) {
+	if os.Getenv("GRAV_LIVE_BLOOK") != "1" {
+		t.Skip("set GRAV_LIVE_BLOOK=1 to inspect host Blook sync-keys.json")
+	}
+	nodes, src, err := LoadBlookNodes()
+	if err != nil {
+		t.Fatalf("LoadBlookNodes failed: %v", err)
+	}
+	for _, n := range nodes {
+		if IsWhitelistNode(n) {
+			t.Fatalf("whitelist node leaked: %+v", n)
+		}
+		if len(n.Name) > 0 && (n.Name == "Blook RU (ledwl)" || n.Name == "Blook SE (arnwl)" || n.Name == "Blook NL (amswl)" || n.Name == "Blook FI (helwl)") {
+			t.Fatalf("Blook whitelist zone leaked: %s", n.Name)
+		}
+	}
+	t.Logf("verified %d non-whitelist nodes from %s", len(nodes), src)
 }

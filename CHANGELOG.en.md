@@ -2,6 +2,15 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.5` — Exclude "Whitelist" Servers (Blook VPN & VLESS Subscriptions)
+
+- **Blook VPN (`sync-keys.json`)**:
+  - Completely excludes all Whitelist-group servers (`whitelistPriority != nil`, `*wl` zones, and `*wl` `countryCode` entries such as `ledwl`, `arnwl`, `amswl`, `helwl`) so they are never probed or used even as reserve fallbacks.
+- **VLESS / Happ subscriptions**:
+  - `IsUsableNode()` now filters out subscription nodes labeled with Russian/English whitelist tags (`Белый список`, `Белые списки`, `Whitelist`, `Обход БС`, standalone `WL` / `БС` tokens in `#fragment`) so auto-selection only picks regular outbound nodes.
+
+---
+
 ## `v2.0.4` — Blook VPN Support (`XHTTP` / `xray-core`), GeoIP, SmartDNS & Window Layout Fixes
 
 - **Blook VPN auto-discovery & `VLESS + TLS + XHTTP` support**:
