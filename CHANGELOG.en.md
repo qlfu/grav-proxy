@@ -2,6 +2,14 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.7` — Fix Right Sidebar Horizontal Overflow in GUI
+
+- **Right pane & log preview layout (`frontend/src/style.css`)**:
+  - Added explicit `grid-template-columns: minmax(0, 1fr)` and `grid-template-rows: ... minmax(0, 1fr)` on `.window`, `.left-pane`, and `.right-pane` so implicit `auto` grid tracks can no longer expand beyond the window width when long log lines arrive during installation.
+  - Constrained `.sidebar-exec`, `.panel-steps`, `.log-drawer`, and `.log-preview-btn` with `min-width: 0; max-width: 100%; overflow: hidden` and `.last-log-text` with `flex: 1 1 0; min-width: 0`, ensuring ellipsis truncation keeps **Switch**, **Open**, **Log →**, and step statuses cleanly inside the frame even at minimum `780×620` window size.
+
+---
+
 ## `v2.0.6` — WinINet-Free Browser PAC Mode (Full Compatibility with Blook VPN & Other VPNs)
 
 - **Browser-flag PAC mode (`pacMode: "browser"`, default for fresh installs)**:
