@@ -147,6 +147,7 @@ type Service struct {
 	mgr          *engine.Manager
 	pacSrv       *pac.Server
 	logs         *LogBuffer
+	watcher      *appWatcher
 	startedAt    time.Time
 	hwnd         atomic.Uintptr
 	hIcon        uintptr
@@ -203,6 +204,7 @@ func Run(selfExe string) error {
 		cfg:       cfg,
 		mgr:       engine.NewManager(),
 		logs:      NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
+		watcher:   newAppWatcher(dataDir, selfExe),
 		startedAt: time.Now(),
 		stopCh:    make(chan struct{}),
 	}
@@ -549,10 +551,26 @@ func (s *Service) recoverProxy(reason string) {
 func (s *Service) backgroundLoop() {
 	updTimer := time.NewTimer(25 * time.Second)
 	pacTicker := time.NewTicker(5 * time.Second)
+	watchTicker := time.NewTicker(15 * time.Second)
 	healthTicker := time.NewTicker(90 * time.Second)
 	defer updTimer.Stop()
 	defer pacTicker.Stop()
+	defer watchTicker.Stop()
 	defer healthTicker.Stop()
+
+	time.AfterFunc(6*time.Second, func() {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+		if s.watcher != nil {
+			s.mu.Lock()
+			c := s.cfg
+			s.mu.Unlock()
+			s.watcher.Tick(c, s.logf, s.showBalloon)
+		}
+	})
 
 	lastNetFP := networkFingerprint()
 	lastTick := time.Now()
@@ -564,6 +582,13 @@ func (s *Service) backgroundLoop() {
 		case <-updTimer.C:
 			s.checkUpdates(false)
 			updTimer.Reset(6 * time.Hour)
+		case <-watchTicker.C:
+			if s.watcher != nil {
+				s.mu.Lock()
+				c := s.cfg
+				s.mu.Unlock()
+				go s.watcher.Tick(c, s.logf, s.showBalloon)
+			}
 		case <-pacTicker.C:
 			s.ensureBrowserPAC()
 			now := time.Now()

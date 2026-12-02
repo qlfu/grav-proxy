@@ -2,6 +2,17 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.0.8` — Автоперепатч при обновлении приложений и проксирование GitHub
+
+- **Фоновое отслеживание обновлений и автоперепатч (`internal/tray/appwatch.go`)**:
+  - Трей-сервис `GravProxy --tray` проверяет установленные цели через 6 сек после запуска и каждые 15 сек, сохраняя `(Size, ModTimeUnix)` и версию Antigravity в `%LOCALAPPDATA%\GravProxy\watch-state.json`.
+  - Автоматически обнаруживает обновление **Antigravity** (`version`, `language_server*.exe`, `agy*.exe`, `Antigravity.lnk`), **OpenCode** (`OpenCode.exe`, `OpenCode.lnk`) и сброс флагов **Browser PAC** (ярлыки браузеров и `HKCU\...\Run\Gemini`), выдерживает паузу стабильности (дебаунс), перепатчивает на месте без принудительного закрытия приложений, пишет событие `[PATCH]` в журнал и показывает уведомление в трее.
+- **Быстрые обновления и загрузки с GitHub через локальный прокси (`internal/updater`, `internal/pac`)**:
+  - Встроенный апдейтер теперь использует локальный прокси `127.0.0.1:28080` в первую очередь и для проверки релизов (`CheckLatest`), и для скачивания (`DownloadAndVerify`), с автоматическим откатом на прямое подключение при недоступности прокси.
+  - В PAC-маршрутизатор добавлены домены GitHub и CDN релизов (`github.com`, `api.github.com`, `codeload.github.com`, `uploads.github.com`, `githubusercontent.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `raw.githubusercontent.com`, `githubassets.com`, `github.githubassets.com`), ускоряя скачивание релизов в браузере без системного VPN.
+
+---
+
 ## `v2.0.7` — Исправление выезда правой колонки GUI за границы окна
 
 - **Вёрстка правой панели и полосы превью лога (`frontend/src/style.css`)**:

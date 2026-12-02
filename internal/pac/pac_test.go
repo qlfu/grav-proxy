@@ -19,6 +19,14 @@ func TestGeneratePACScriptIsolation(t *testing.T) {
 		"api.anthropic.com",
 		"v0.app",
 		"opencode.ai",
+		"github.com",
+		"api.github.com",
+		"githubusercontent.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"raw.githubusercontent.com",
+		"codeload.github.com",
+		"github.githubassets.com",
 	} {
 		if !strings.Contains(script, host) {
 			t.Fatalf("PAC script missing AI host %s", host)

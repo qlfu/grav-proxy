@@ -95,6 +95,16 @@ var DefaultDomains = []string{
 	"labs.google.com",
 	"aisandbox-pa.googleapis.com",
 	"contribution.usercontent.google.com",
+	"github.com",
+	"api.github.com",
+	"codeload.github.com",
+	"uploads.github.com",
+	"githubusercontent.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"raw.githubusercontent.com",
+	"githubassets.com",
+	"github.githubassets.com",
 }
 
 var domainValidRe = regexp.MustCompile(`^[a-z0-9.-]+$`)

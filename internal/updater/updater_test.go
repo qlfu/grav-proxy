@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,5 +78,91 @@ func TestDownloadAndVerifyChunkedAndSHA(t *testing.T) {
 	info.ExpectedSHA256 = strings.Repeat("0", 64)
 	if _, err := DownloadAndVerify(context.Background(), info, "", 1024, nil); err == nil {
 		t.Fatal("expected SHA-256 mismatch error")
+	}
+}
+
+func TestUpdaterPrefersLocalProxyAndFallsBackToDirect(t *testing.T) {
+	payload := append([]byte{'M', 'Z'}, bytes.Repeat([]byte{0x41}, 16384)...)
+	sum := sha256.Sum256(payload)
+	hexSHA := hex.EncodeToString(sum[:])
+
+	var origin *httptest.Server
+	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v2.0.8",
+				"html_url": origin.URL + "/rel",
+				"assets": []map[string]any{
+					{
+						"name":                 "GravProxy.exe",
+						"browser_download_url": origin.URL + "/bin/GravProxy.exe",
+						"digest":               "sha256:" + hexSHA,
+					},
+				},
+			})
+		case "/bin/GravProxy.exe":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	var proxyHits int32
+	var proxyFail int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxyHits, 1)
+		if atomic.LoadInt32(&proxyFail) != 0 {
+			http.Error(w, "upstream down", http.StatusBadGateway)
+			return
+		}
+		resp, err := http.Get(r.URL.String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	info, err := checkLatestWithURLs(context.Background(), "qlfu/grav-proxy", "2.0.7", origin.URL+"/api", origin.URL+"/web", proxySrv.URL)
+	if err != nil || !info.IsNewer {
+		t.Fatalf("expected proxy CheckLatest success, got info=%+v err=%v", info, err)
+	}
+	if atomic.LoadInt32(&proxyHits) != 1 {
+		t.Fatalf("expected CheckLatest to try proxy first (hits=1), got %d", proxyHits)
+	}
+
+	lastRoute := ""
+	outPath, err := DownloadAndVerify(context.Background(), info, proxySrv.URL, 1024, func(p DownloadProgress) {
+		lastRoute = p.Route
+	})
+	if err != nil {
+		t.Fatalf("expected proxy DownloadAndVerify success: %v", err)
+	}
+	_ = os.Remove(outPath)
+	if lastRoute != "proxy" || atomic.LoadInt32(&proxyHits) != 2 {
+		t.Fatalf("expected download via proxy first (route=proxy, hits=2), got route=%q hits=%d", lastRoute, proxyHits)
+	}
+
+	// Simulate broken proxy (502) -> both CheckLatest and DownloadAndVerify must fall back to direct.
+	atomic.StoreInt32(&proxyFail, 1)
+	info2, err := checkLatestWithURLs(context.Background(), "qlfu/grav-proxy", "2.0.7", origin.URL+"/api", origin.URL+"/web", proxySrv.URL)
+	if err != nil || !info2.IsNewer {
+		t.Fatalf("expected direct fallback on CheckLatest when proxy returns 502, got info=%+v err=%v", info2, err)
+	}
+	lastRoute = ""
+	outPath2, err := DownloadAndVerify(context.Background(), info2, proxySrv.URL, 1024, func(p DownloadProgress) {
+		lastRoute = p.Route
+	})
+	if err != nil {
+		t.Fatalf("expected direct fallback on DownloadAndVerify when proxy returns 502: %v", err)
+	}
+	_ = os.Remove(outPath2)
+	if lastRoute != "direct" {
+		t.Fatalf("expected direct fallback route, got %q", lastRoute)
 	}
 }

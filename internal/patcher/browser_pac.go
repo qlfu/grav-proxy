@@ -534,14 +534,13 @@ func deleteHKCUProgIDCommand(progID string) bool {
 	return deleted
 }
 
-func IsAnyChromiumBrowserRunning() bool {
-	want := map[string]bool{
-		"chrome.exe":  true,
-		"msedge.exe":  true,
-		"brave.exe":   true,
-		"vivaldi.exe": true,
-		"opera.exe":   true,
-		"gemini.exe":  true,
+func IsAnyProcessRunning(names ...string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[strings.ToLower(strings.TrimSpace(n))] = true
 	}
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -561,6 +560,44 @@ func IsAnyChromiumBrowserRunning() bool {
 		}
 		if err := windows.Process32Next(snap, &pe); err != nil {
 			break
+		}
+	}
+	return false
+}
+
+func IsAnyChromiumBrowserRunning() bool {
+	return IsAnyProcessRunning("chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "gemini.exe")
+}
+
+func BrowserPACTrackedShortcuts(dataDir string) []string {
+	bak := loadBrowserPACBackup(dataDir)
+	out := make([]string, 0, len(bak.Shortcuts))
+	for _, s := range bak.Shortcuts {
+		if strings.TrimSpace(s.ShortcutPath) != "" {
+			out = append(out, s.ShortcutPath)
+		}
+	}
+	return out
+}
+
+func BrowserPACNeedsReapply(dataDir, pacURL string) bool {
+	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(pacURL) == "" {
+		return false
+	}
+	bak := loadBrowserPACBackup(dataDir)
+	if len(bak.Shortcuts) == 0 && len(bak.RunEntries) == 0 {
+		return false
+	}
+	if len(bak.RunEntries) > 0 {
+		if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE); err == nil {
+			defer k.Close()
+			for _, r := range bak.RunEntries {
+				if v, _, err := k.GetStringValue(r.ValueName); err == nil {
+					if !strings.Contains(strings.ToLower(v), strings.ToLower(proxyPacArgPrefix+pacURL)) {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false

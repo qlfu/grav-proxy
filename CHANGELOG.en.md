@@ -2,6 +2,17 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.0.8` — Automatic App-Update Repatching & GitHub Proxy Routing
+
+- **Background update watcher & auto-repatch (`internal/tray/appwatch.go`)**:
+  - `GravProxy --tray` now checks targets 6s after startup and every 15s thereafter, persisting file `(Size, ModTimeUnix)` stamps and Antigravity version to `%LOCALAPPDATA%\GravProxy\watch-state.json`.
+  - Automatically detects updates to **Antigravity** (`version`, `language_server*.exe`, `agy*.exe`, `Antigravity.lnk`), **OpenCode** (`OpenCode.exe`, `OpenCode.lnk`), and overwritten **Browser PAC** flags (shortcuts & `HKCU\...\Run\Gemini`), waits for file stability (debounce) so installers aren't interrupted mid-write, re-patches in place without killing running apps, logs `[PATCH]`, and notifies via a tray balloon.
+- **Proxy-first GitHub updates & fast browser downloads (`internal/updater`, `internal/pac`)**:
+  - The built-in updater now prefers the local proxy (`127.0.0.1:28080`) first for both release checks (`CheckLatest`) and binary downloads (`DownloadAndVerify`), automatically falling back to direct if the proxy is unavailable or fails.
+  - Added GitHub & GitHub release CDN domains (`github.com`, `api.github.com`, `codeload.github.com`, `uploads.github.com`, `githubusercontent.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `raw.githubusercontent.com`, `githubassets.com`, `github.githubassets.com`) to the PAC router so browser downloads from GitHub run at full speed without a system-wide VPN.
+
+---
+
 ## `v2.0.7` — Fix Right Sidebar Horizontal Overflow in GUI
 
 - **Right pane & log preview layout (`frontend/src/style.css`)**:

@@ -129,9 +129,16 @@ func checkLatestWithURLs(ctx context.Context, repo, currentVersion, apiURL, webU
 	}
 
 	proxyUp := isProxyOpen(localProxyURL)
-	code, _, body, err := fetch(apiURL, true, false)
-	if (err != nil || code != http.StatusOK) && proxyUp {
+	var code int
+	var body []byte
+	var err error
+	if proxyUp {
 		code, _, body, err = fetch(apiURL, true, true)
+		if err != nil || code != http.StatusOK {
+			code, _, body, err = fetch(apiURL, true, false)
+		}
+	} else {
+		code, _, body, err = fetch(apiURL, true, false)
 	}
 	if err != nil {
 		lastErr = err.Error()
@@ -170,9 +177,15 @@ func checkLatestWithURLs(ctx context.Context, repo, currentVersion, apiURL, webU
 	}
 
 	if info.Tag == "" || info.DownloadURL == "" {
-		wCode, loc, _, wErr := fetch(webURL, false, false)
-		if (wErr != nil || (loc == "" && wCode == 0)) && proxyUp {
+		var loc string
+		var wErr error
+		if proxyUp {
 			_, loc, _, wErr = fetch(webURL, false, true)
+			if wErr != nil || loc == "" {
+				_, loc, _, wErr = fetch(webURL, false, false)
+			}
+		} else {
+			_, loc, _, wErr = fetch(webURL, false, false)
 		}
 		if wErr != nil && lastErr == "" {
 			lastErr = wErr.Error()
@@ -230,20 +243,25 @@ func DownloadAndVerify(ctx context.Context, info *ReleaseInfo, localProxyURL str
 	finalPath := filepath.Join(os.TempDir(), fmt.Sprintf("GravProxy-update-%s-%s.exe", safeVer, suffix))
 
 	proxyOpen := isProxyOpen(localProxyURL)
-	err := downloadChunked(ctx, info.DownloadURL, partPath, "", proxyOpen, progressFn)
-	if err != nil {
-		_ = os.Remove(partPath)
-		if !proxyOpen {
-			proxyOpen = isProxyOpen(localProxyURL)
-		}
-		if !proxyOpen {
-			return "", err
-		}
+	var err error
+	if proxyOpen {
 		err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, progressFn)
 		if err != nil {
 			_ = os.Remove(partPath)
-			return "", err
+			err = downloadChunked(ctx, info.DownloadURL, partPath, "", false, progressFn)
 		}
+	} else {
+		err = downloadChunked(ctx, info.DownloadURL, partPath, "", false, progressFn)
+		if err != nil {
+			_ = os.Remove(partPath)
+			if isProxyOpen(localProxyURL) {
+				err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, progressFn)
+			}
+		}
+	}
+	if err != nil {
+		_ = os.Remove(partPath)
+		return "", err
 	}
 
 	st, err := os.Stat(partPath)
@@ -291,7 +309,7 @@ func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, all
 	tr := &http.Transport{ResponseHeaderTimeout: timeout}
 	if proxyURL != "" {
 		routeName = "proxy"
-		timeout = 25 * time.Second
+		timeout = 15 * time.Second
 		tr.ResponseHeaderTimeout = timeout
 		if pu, err := url.Parse(proxyURL); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
