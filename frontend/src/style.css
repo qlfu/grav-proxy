@@ -475,6 +475,11 @@ html, body {
   flex-shrink: 0;
 }
 .link-btn:hover { text-decoration: underline; }
+.link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
 
 .sidebar-exec {
   display: flex;

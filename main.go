@@ -22,7 +22,6 @@ import (
 	"github.com/qlfu/grav-proxy/internal/config"
 	"github.com/qlfu/grav-proxy/internal/engine"
 	"github.com/qlfu/grav-proxy/internal/happ"
-	"github.com/qlfu/grav-proxy/internal/pac"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 	"github.com/qlfu/grav-proxy/internal/tray"
 )
@@ -38,6 +37,7 @@ func main() {
 	if err != nil {
 		selfExe = os.Args[0]
 	}
+	cleanupOldUpdateFiles(selfExe)
 
 	if len(os.Args) > 1 {
 		switch strings.ToLower(os.Args[1]) {
@@ -253,14 +253,20 @@ func runCLI(selfExe string, args []string) int {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		items := engine.TestConnectivity(ctx, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort), cfg.Mode == "smartdns")
+		failed := 0
 		for _, it := range items {
 			st := "FAIL"
 			if it.OK {
 				st = "OK"
 			} else if it.Optional {
 				st = "SKIP"
+			} else {
+				failed++
 			}
 			fmt.Printf("[%s] %-24s %s (%d ms)\n", st, it.Name, it.Detail, it.LatencyMs)
+		}
+		if failed > 0 {
+			return 1
 		}
 		return 0
 
@@ -274,10 +280,10 @@ func runCLI(selfExe string, args []string) int {
 			}
 		}
 		res := app.Repatch(InstallRequest{
-			Antigravity:   true,
+			Antigravity:   cfg.Components.Antigravity,
 			BrowserPAC:    cfg.Components.BrowserPAC,
 			PACMode:       pacMode,
-			OpenCode:      true,
+			OpenCode:      cfg.Components.OpenCode,
 			ClaudeDesktop: cfg.Components.ClaudeDesktop,
 			ClaudeBaseURL: cfg.ClaudeBaseURL,
 			ClaudeScheme:  cfg.ClaudeAuthScheme,
@@ -353,5 +359,15 @@ func isLoopbackOpen(port int, timeout time.Duration) bool {
 	return true
 }
 
-// Keep unused pac import satisfied cleanly if needed via CLI/app.
-var _ = pac.DefaultDomains
+func cleanupOldUpdateFiles(exe string) {
+	if strings.TrimSpace(exe) == "" {
+		return
+	}
+	matches, err := filepath.Glob(exe + ".old.*")
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
+}

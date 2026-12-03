@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -22,9 +23,11 @@ import (
 )
 
 const (
-	relayQueryTimeout = 3500 * time.Millisecond
-	relayProbeTimeout = 3000 * time.Millisecond
-	relayCacheTTL     = 90 * time.Second
+	relayQueryTimeout    = 3500 * time.Millisecond
+	relayProbeTimeout    = 3000 * time.Millisecond
+	relayCacheTTL        = 90 * time.Second
+	maxRelayCacheEntries = 2048
+	relayRefreshCooldown = 45 * time.Second
 )
 
 type dnsCacheEntry struct {
@@ -34,14 +37,15 @@ type dnsCacheEntry struct {
 
 type tlsProbeFunc func(ctx context.Context, ip, sni string) (time.Duration, error)
 
-// SmartDNSRelay is a local UDP DNS relay that pins the fastest reachable upstream
-// endpoint IP and filters SNI-proxy IPs returning dead/blackholed endpoints.
 type SmartDNSRelay struct {
-	ep     happ.Endpoint
-	pc     net.PacketConn
-	srv    *dns.Server
-	port   int
-	closed chan struct{}
+	ep        happ.Endpoint
+	pc        net.PacketConn
+	srv       *dns.Server
+	port      int
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	mu             sync.RWMutex
 	upstreamIPs    []string
@@ -49,6 +53,9 @@ type SmartDNSRelay struct {
 	liveIPs        []string
 	deadIPs        map[string]struct{}
 	cache          map[string]dnsCacheEntry
+	lastRefresh    time.Time
+
+	refreshing atomic.Bool
 
 	dohMu      sync.Mutex
 	dohClients map[string]*http.Client
@@ -76,8 +83,11 @@ func startSmartDNSRelay(ctx context.Context, ep happ.Endpoint, probeFn tlsProbeF
 		return nil, err
 	}
 
+	relayCtx, relayCancel := context.WithCancel(context.Background())
 	r := &SmartDNSRelay{
 		ep:          ep,
+		ctx:         relayCtx,
+		cancel:      relayCancel,
 		closed:      make(chan struct{}),
 		upstreamIPs: upstreamIPs,
 		deadIPs:     make(map[string]struct{}),
@@ -88,7 +98,7 @@ func startSmartDNSRelay(ctx context.Context, ep happ.Endpoint, probeFn tlsProbeF
 
 	pinned, _, err := r.raceUpstreamIPs(ctx, "daily-cloudcode-pa.googleapis.com")
 	if err != nil {
-		r.closeClients()
+		_ = r.Close()
 		return nil, fmt.Errorf("upstream %s unreachable: %w", ep.Server, err)
 	}
 	r.mu.Lock()
@@ -96,13 +106,13 @@ func startSmartDNSRelay(ctx context.Context, ep happ.Endpoint, probeFn tlsProbeF
 	r.mu.Unlock()
 
 	if err := r.probeSNIProxyPool(ctx); err != nil {
-		r.closeClients()
+		_ = r.Close()
 		return nil, err
 	}
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
-		r.closeClients()
+		_ = r.Close()
 		return nil, err
 	}
 	r.pc = pc
@@ -158,20 +168,20 @@ func (r *SmartDNSRelay) DeadIPCount() int {
 }
 
 func (r *SmartDNSRelay) Close() error {
-	select {
-	case <-r.closed:
-		return nil
-	default:
-		close(r.closed)
-	}
 	var err error
-	if r.srv != nil {
-		err = r.srv.Shutdown()
-	}
-	if r.pc != nil {
-		_ = r.pc.Close()
-	}
-	r.closeClients()
+	r.closeOnce.Do(func() {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		close(r.closed)
+		if r.srv != nil {
+			err = r.srv.Shutdown()
+		}
+		if r.pc != nil {
+			_ = r.pc.Close()
+		}
+		r.closeClients()
+	})
 	return err
 }
 
@@ -523,7 +533,7 @@ func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
 	pinned := r.pinnedUpstream
 	r.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), relayQueryTimeout+time.Second)
+	ctx, cancel := context.WithTimeout(r.ctx, relayQueryTimeout+time.Second)
 	defer cancel()
 
 	var raw []net.IP
@@ -541,6 +551,7 @@ func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
 		}
 	}
 	if len(raw) == 0 {
+		r.triggerPoolRefresh()
 		if len(stale) > 0 {
 			return stale
 		}
@@ -561,14 +572,64 @@ func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
 
 	filtered := r.filterIPs(raw)
 	if len(filtered) > 0 {
-		r.mu.Lock()
-		r.cache[domain] = dnsCacheEntry{
-			ips:     append([]net.IP(nil), filtered...),
-			expires: time.Now().Add(relayCacheTTL),
-		}
-		r.mu.Unlock()
+		r.putCache(domain, filtered)
 	}
 	return filtered
+}
+
+func (r *SmartDNSRelay) putCache(domain string, ips []net.IP) {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.cache[domain]; !exists && len(r.cache) >= maxRelayCacheEntries {
+		for k, v := range r.cache {
+			if !now.Before(v.expires) {
+				delete(r.cache, k)
+			}
+		}
+		for len(r.cache) >= maxRelayCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range r.cache {
+				if oldestKey == "" || v.expires.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expires
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(r.cache, oldestKey)
+		}
+	}
+	r.cache[domain] = dnsCacheEntry{
+		ips:     append([]net.IP(nil), ips...),
+		expires: now.Add(relayCacheTTL),
+	}
+}
+
+func (r *SmartDNSRelay) triggerPoolRefresh() {
+	if r.ctx == nil || r.ctx.Err() != nil {
+		return
+	}
+	r.mu.Lock()
+	if time.Since(r.lastRefresh) < relayRefreshCooldown {
+		r.mu.Unlock()
+		return
+	}
+	if !r.refreshing.CompareAndSwap(false, true) {
+		r.mu.Unlock()
+		return
+	}
+	r.lastRefresh = time.Now()
+	r.mu.Unlock()
+
+	go func() {
+		defer r.refreshing.Store(false)
+		pCtx, cancel := context.WithTimeout(r.ctx, 8*time.Second)
+		defer cancel()
+		_ = r.probeSNIProxyPool(pCtx)
+	}()
 }
 
 func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) ([]net.IP, error) {
@@ -632,6 +693,11 @@ func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) 
 func (r *SmartDNSRelay) dohClientForIP(ip string) *http.Client {
 	r.dohMu.Lock()
 	defer r.dohMu.Unlock()
+	select {
+	case <-r.closed:
+		return nil
+	default:
+	}
 	if c, ok := r.dohClients[ip]; ok {
 		return c
 	}
@@ -683,6 +749,9 @@ func (r *SmartDNSRelay) queryDoH(ctx context.Context, ip string, query *dns.Msg)
 	}
 	endpointURL := fmt.Sprintf("https://%s%s", hostPart, path)
 	client := r.dohClientForIP(ip)
+	if client == nil {
+		return nil, errors.New("relay closed")
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(wire))
 	if err != nil {

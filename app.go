@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,17 +28,42 @@ import (
 
 type App struct {
 	ctx               context.Context
+	stateMu           sync.Mutex
 	selfExe           string
 	logFn             func(string)
 	pendingSelfDelete bool
 	cleanupTempExe    string
 	stopLive          chan struct{}
+	uiReady           chan struct{}
+	readyOnce         sync.Once
+	opRunning         atomic.Bool
+	trayClient        *http.Client
+}
+
+func newTrayClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives:   false,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
 }
 
 func NewApp(selfExe string) *App {
 	return &App{
-		selfExe:  selfExe,
-		stopLive: make(chan struct{}),
+		selfExe:    selfExe,
+		stopLive:   make(chan struct{}),
+		uiReady:    make(chan struct{}),
+		trayClient: newTrayClient(),
+	}
+}
+
+func (a *App) markUIReady() {
+	if a.uiReady != nil {
+		a.readyOnce.Do(func() {
+			close(a.uiReady)
+		})
 	}
 }
 
@@ -53,21 +81,39 @@ func (a *App) shutdown(ctx context.Context) {
 		}
 	}
 	patcher.RemoveGUIPidFile()
-	if a.cleanupTempExe != "" {
-		cmdLine := fmt.Sprintf(`ping 127.0.0.1 -n 2 >nul & del /f /q "%s"`, a.cleanupTempExe)
-		c := exec.Command("cmd.exe", "/c", cmdLine)
-		c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-		_ = c.Start()
+
+	a.stateMu.Lock()
+	cleanupTemp := a.cleanupTempExe
+	pendingDel := a.pendingSelfDelete
+	selfExe := a.selfExe
+	a.cleanupTempExe = ""
+	a.pendingSelfDelete = false
+	a.stateMu.Unlock()
+
+	if cleanupTemp != "" {
+		scheduleSelfCleanup(cleanupTemp, "", "", false)
 		return
 	}
-	if !a.pendingSelfDelete {
+	if !pendingDel {
 		return
 	}
 	_, dataDir, err := config.Load()
 	if err != nil || dataDir == "" {
 		return
 	}
-	cmdLine := fmt.Sprintf(`ping 127.0.0.1 -n 2 >nul & del /f /q "%s" & rmdir "%s"`, a.selfExe, dataDir)
+	scheduleSelfCleanup("", selfExe, dataDir, true)
+}
+
+func scheduleSelfCleanup(cleanupTempExe, selfExe, dataDir string, pendingSelfDelete bool) {
+	var cmdLine string
+	switch {
+	case cleanupTempExe != "":
+		cmdLine = fmt.Sprintf(`ping 127.0.0.1 -n 2 >nul & del /f /q "%s"`, cleanupTempExe)
+	case pendingSelfDelete && dataDir != "" && selfExe != "":
+		cmdLine = fmt.Sprintf(`ping 127.0.0.1 -n 2 >nul & del /f /q "%s" & rmdir "%s"`, selfExe, dataDir)
+	default:
+		return
+	}
 	c := exec.Command("cmd.exe", "/c", cmdLine)
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	_ = c.Start()
@@ -129,11 +175,16 @@ func isInstalledInDir(dataDir string, proxyOpen, pendingSelfDelete bool) bool {
 }
 
 func (a *App) GetInitialState() InitialState {
+	a.markUIReady()
 	cfg, dataDir, _ := config.Load()
 	pOpen := isLoopbackOpen(cfg.ProxyPort, 200*time.Millisecond)
 	pacOpen := isLoopbackOpen(cfg.PACPort, 200*time.Millisecond)
 
-	installed := isInstalledInDir(dataDir, pOpen, a.pendingSelfDelete)
+	a.stateMu.Lock()
+	pendingDel := a.pendingSelfDelete
+	a.stateMu.Unlock()
+
+	installed := isInstalledInDir(dataDir, pOpen, pendingDel)
 
 	shortDir := dataDir
 	if la := os.Getenv("LOCALAPPDATA"); la != "" && strings.HasPrefix(strings.ToLower(dataDir), strings.ToLower(la)) {
@@ -142,7 +193,7 @@ func (a *App) GetInitialState() InitialState {
 
 	activeSummary := ""
 	if pacOpen {
-		if st := queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+		if st := a.queryTrayStatus(dataDir, cfg.PACPort); st != nil {
 			if s, ok := st["endpoint"].(string); ok {
 				activeSummary = s
 			}
@@ -266,8 +317,29 @@ type ActionResult struct {
 	Issues  int    `json:"issues"`
 }
 
+func applyEndpointSelection(cfg *config.Config, mode, endpointURL, smartDNSURL string) {
+	if mode != "" {
+		cfg.Mode = mode
+	}
+	if endpointURL != "" {
+		cfg.EndpointURL = endpointURL
+	}
+	if smartDNSURL != "" {
+		cfg.SmartDNSURL = smartDNSURL
+	}
+	cfg.SubscriptionURL = ""
+}
+
 func (a *App) Install(req InstallRequest) ActionResult {
+	a.opRunning.Store(true)
+	defer a.opRunning.Store(false)
+
+	a.stateMu.Lock()
 	a.pendingSelfDelete = false
+	a.cleanupTempExe = ""
+	selfExe := a.selfExe
+	a.stateMu.Unlock()
+
 	cfg, dataDir, err := config.Load()
 	if err != nil {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
@@ -288,7 +360,6 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		a.log("  [WARN] " + warn)
 	}
 
-	// Resolve endpoint according to selected mode.
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -326,7 +397,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 				a.setStep("files", "fail", "ошибка")
 				return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 			}
-			cfg.SmartDNSURL = ep.Raw
+			applyEndpointSelection(&cfg, "smartdns", "", ep.Raw)
 			a.log("  [OK] Выбран SmartDNS: " + ep.Summary())
 		} else {
 			ep, ok := happ.ParseSmartDNSURL(raw)
@@ -336,7 +407,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 				a.setStep("files", "fail", "ошибка")
 				return ActionResult{OK: false, Message: msg, Issues: 1}
 			}
-			cfg.SmartDNSURL = ep.Raw
+			applyEndpointSelection(&cfg, "smartdns", "", ep.Raw)
 			a.log("  [OK] SmartDNS: " + ep.Summary())
 		}
 
@@ -348,7 +419,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			a.setStep("files", "fail", "ошибка")
 			return ActionResult{OK: false, Message: msg, Issues: 1}
 		}
-		cfg.EndpointURL = ep.Raw
+		applyEndpointSelection(&cfg, "upstream", ep.Raw, "")
 		a.log("  [OK] Upstream прокси: " + ep.Summary())
 
 	default:
@@ -364,10 +435,11 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			directEp, hasDirectEp = happ.ParseProxyEndpointURL(in)
 		}
 		if hasDirectEp {
-			cfg.EndpointURL = directEp.Raw
+			nextMode := "vless"
 			if directEp.Kind == happ.KindUpstream {
-				cfg.Mode = "upstream"
+				nextMode = "upstream"
 			}
+			applyEndpointSelection(&cfg, nextMode, directEp.Raw, "")
 			a.log("  [OK] Выбран узел: " + directEp.Summary())
 		} else {
 			if subIn == "" && (strings.HasPrefix(strings.ToLower(in), "http") || happ.IsBlookAutoURL(in)) {
@@ -376,7 +448,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			if subIn == "" {
 				disc := happ.FindHappConfig()
 				if disc.EndpointURL != "" {
-					cfg.EndpointURL = disc.EndpointURL
+					applyEndpointSelection(&cfg, "", disc.EndpointURL, "")
 					a.log("  [OK] Найдено в " + disc.Source)
 				} else if disc.SubURL != "" {
 					subIn = disc.SubURL
@@ -394,6 +466,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 					a.setStep("files", "fail", "ошибка")
 					return ActionResult{OK: false, Message: msg, Issues: 1}
 				}
+				a.setProgress(32, "Проверка узлов подписки...")
 				a.log(fmt.Sprintf("  [INFO] Найдено узлов: %d (%s), проверяю Google GeoIP...", len(sub.Nodes), sub.Via))
 				probes, err := engine.ProbeVlessNodes(ctx, sub.Nodes)
 				if err != nil || len(probes) == 0 {
@@ -405,6 +478,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 					a.setStep("files", "fail", "ошибка")
 					return ActionResult{OK: false, Message: msg, Issues: 1}
 				}
+				a.setProgress(38, "Сохранение конфигурации...")
 				chosen := probes[0]
 				if !chosen.Reachable {
 					msg := fmt.Sprintf("Не удалось подключиться ни к одному из %d VLESS-узлов подписки (%s)", len(sub.Nodes), chosen.Diagnostics)
@@ -443,10 +517,9 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
 
-	// Stop running tray & legacy processes before updating GravProxy.exe in dataDir.
 	a.setProgress(42, "Остановка предыдущего прокси...")
 	if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
-		_ = sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
+		_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
 		time.Sleep(350 * time.Millisecond)
 	}
 	if n := patcher.StopGravProxyTrayProcesses(dataDir); n > 0 {
@@ -458,10 +531,9 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	waitPortsClosed(cfg.ProxyPort, cfg.PACPort, 1500*time.Millisecond)
 	patcher.CleanupLegacyStartupEntries()
 
-	// Deploy single GravProxy.exe into dataDir.
 	a.setProgress(48, "Копирование GravProxy.exe...")
 	installedExe := filepath.Join(dataDir, "GravProxy.exe")
-	if err := copySelfExe(a.selfExe, installedExe); err != nil {
+	if err := copySelfExe(selfExe, installedExe); err != nil {
 		a.log("  [WARN] Не удалось обновить копию в каталоге данных: " + err.Error())
 	} else {
 		a.log("  [OK] Установлен " + installedExe)
@@ -489,104 +561,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		a.setStep("tray", "skip", "пропущено")
 	}
 
-	if closed := patcher.StopTargetApps(req.Antigravity, req.OpenCode, req.ClaudeDesktop); len(closed) > 0 {
-		a.log("  [OK] Закрыты приложения перед патчем: " + strings.Join(closed, ", "))
-	}
-
-	if req.Antigravity {
-		a.setProgress(65, "Патч Antigravity 2.0...")
-		a.setStep("patch", "active", "...")
-		p, alr, errs := patcher.PatchAntigravityBinaries(dataDir, nil)
-		for _, e := range errs {
-			a.log("  [FAIL] Antigravity: " + e)
-			issues++
-		}
-		if len(errs) > 0 {
-			a.setStep("patch", "fail", "ошибка")
-		} else if p > 0 || alr > 0 {
-			a.log(fmt.Sprintf("  [OK] Antigravity: пропатчено=%d, уже пропатчено=%d", p, alr))
-			a.setStep("patch", "ok", "готово")
-		} else {
-			a.log("  [SKIP] Antigravity не найден")
-			a.setStep("patch", "skip", "не найден")
-		}
-	} else {
-		a.setStep("patch", "skip", "пропущено")
-	}
-
-	if req.OpenCode {
-		a.setProgress(75, "Настройка OpenCode...")
-		a.setStep("opencode", "active", "...")
-		msg, err := patcher.ConfigureOpenCode(dataDir, installedExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort))
-		if err != nil {
-			a.log("  [WARN] OpenCode: " + err.Error())
-			a.setStep("opencode", "skip", "предупр.")
-		} else {
-			a.log("  [OK] " + msg)
-			a.setStep("opencode", "ok", "готово")
-		}
-	} else {
-		a.setStep("opencode", "skip", "пропущено")
-	}
-
-	if req.ClaudeDesktop {
-		a.setProgress(82, "Настройка Claude Desktop...")
-		a.setStep("claude", "active", "...")
-		msg, err := patcher.ConfigureClaudeDesktop(dataDir, "", patcher.ClaudeOptions{
-			ProxyURL:   fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort),
-			APIKey:     req.ClaudeAPIKey,
-			BaseURL:    req.ClaudeBaseURL,
-			AuthScheme: req.ClaudeScheme,
-		})
-		if err != nil {
-			a.log("  [FAIL] Claude Desktop: " + err.Error())
-			a.setStep("claude", "fail", "ошибка")
-			issues++
-		} else {
-			a.log("  [OK] " + msg)
-			a.setStep("claude", "ok", "готово")
-		}
-	} else {
-		a.setStep("claude", "skip", "пропущено")
-	}
-
-	if req.BrowserPAC || req.Antigravity || req.OpenCode {
-		if changed, msg, err := patcher.ConfigureHappTunOnly(dataDir); err != nil {
-			a.log("  [WARN] Happ: " + err.Error())
-		} else if changed {
-			a.log("  [OK] " + msg)
-		}
-	}
-
-	pacStepOk := false
-	if req.BrowserPAC {
-		a.setProgress(88, "Настройка Browser PAC...")
-		a.setStep("pac", "active", "...")
-		if err := a.configurePACMode(dataDir, cfg); err != nil {
-			a.log("  [FAIL] PAC: " + err.Error())
-			a.setStep("pac", "fail", "ошибка")
-			issues++
-		} else {
-			pacStepOk = true
-		}
-	} else {
-		_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
-		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
-	}
-	if req.Antigravity || req.OpenCode {
-		cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode)
-		if cnt > 0 {
-			a.log(fmt.Sprintf("  [OK] Обновлено ярлыков: %d", cnt))
-			pacStepOk = true
-		}
-	}
-	if req.BrowserPAC || req.Antigravity || req.OpenCode {
-		if pacStepOk {
-			a.setStep("pac", "ok", "готово")
-		}
-	} else {
-		a.setStep("pac", "skip", "пропущено")
-	}
+	issues += len(a.applyTargetPatches(dataDir, installedExe, &cfg, req, true))
 
 	a.setProgress(94, "Проверка подключения...")
 	a.setStep("tests", "active", "...")
@@ -643,54 +618,94 @@ func (a *App) configurePACMode(dataDir string, cfg config.Config) error {
 	return nil
 }
 
-func (a *App) Repatch(req InstallRequest) ActionResult {
-	cfg, dataDir, _ := config.Load()
-	oldPACMode := cfg.PACMode
-	if strings.EqualFold(strings.TrimSpace(req.PACMode), "system") {
-		cfg.PACMode = "system"
-	} else {
-		cfg.PACMode = "browser"
-	}
-	cfg.Components.BrowserPAC = req.BrowserPAC
-	if cfg.PACMode != oldPACMode {
-		_ = config.SaveToDir(dataDir, cfg)
-	}
-	installedExe := filepath.Join(dataDir, "GravProxy.exe")
-	if _, err := os.Stat(installedExe); err != nil {
-		installedExe = a.selfExe
-	}
-	issues := 0
-	a.log("== Перепатч приложений")
+func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Config, req InstallRequest, emitSteps bool) []string {
+	var issues []string
 	if closed := patcher.StopTargetApps(req.Antigravity, req.OpenCode, req.ClaudeDesktop); len(closed) > 0 {
 		a.log("  [OK] Закрыты приложения перед патчем: " + strings.Join(closed, ", "))
 	}
 
+	if !emitSteps {
+		a.setProgress(40, "Патч приложений...")
+	}
+
 	if req.Antigravity {
+		if emitSteps {
+			a.setProgress(65, "Патч Antigravity 2.0...")
+			a.setStep("patch", "active", "...")
+		}
 		p, alr, errs := patcher.PatchAntigravityBinaries(dataDir, nil)
 		for _, e := range errs {
-			a.log("  [FAIL] " + e)
-			issues++
+			a.log("  [FAIL] Antigravity: " + e)
+			issues = append(issues, "Antigravity: "+e)
 		}
-		a.log(fmt.Sprintf("  [OK] Antigravity: пропатчено=%d, уже=%d", p, alr))
+		if len(errs) > 0 {
+			if emitSteps {
+				a.setStep("patch", "fail", "ошибка")
+			}
+		} else if p > 0 || alr > 0 {
+			a.log(fmt.Sprintf("  [OK] Antigravity: пропатчено=%d, уже пропатчено=%d", p, alr))
+			if emitSteps {
+				a.setStep("patch", "ok", "готово")
+			}
+		} else {
+			a.log("  [SKIP] Antigravity не найден")
+			if emitSteps {
+				a.setStep("patch", "skip", "не найден")
+			}
+		}
+	} else if emitSteps {
+		a.setStep("patch", "skip", "пропущено")
 	}
+
 	if req.OpenCode {
-		if msg, err := patcher.ConfigureOpenCode(dataDir, installedExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)); err == nil {
-			a.log("  [OK] " + msg)
+		if emitSteps {
+			a.setProgress(75, "Настройка OpenCode...")
+			a.setStep("opencode", "active", "...")
 		}
+		msg, err := patcher.ConfigureOpenCode(dataDir, installedExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort))
+		if err != nil {
+			a.log("  [FAIL] OpenCode: " + err.Error())
+			issues = append(issues, "OpenCode: "+err.Error())
+			if emitSteps {
+				a.setStep("opencode", "fail", "ошибка")
+			}
+		} else {
+			a.log("  [OK] " + msg)
+			if emitSteps {
+				a.setStep("opencode", "ok", "готово")
+			}
+		}
+	} else if emitSteps {
+		a.setStep("opencode", "skip", "пропущено")
 	}
+
 	if req.ClaudeDesktop {
-		if msg, err := patcher.ConfigureClaudeDesktop(dataDir, "", patcher.ClaudeOptions{
+		if emitSteps {
+			a.setProgress(82, "Настройка Claude Desktop...")
+			a.setStep("claude", "active", "...")
+		}
+		msg, err := patcher.ConfigureClaudeDesktop(dataDir, "", patcher.ClaudeOptions{
 			ProxyURL:   fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort),
 			APIKey:     req.ClaudeAPIKey,
 			BaseURL:    req.ClaudeBaseURL,
 			AuthScheme: req.ClaudeScheme,
-		}); err != nil {
+		})
+		if err != nil {
 			a.log("  [FAIL] Claude Desktop: " + err.Error())
-			issues++
+			issues = append(issues, "Claude Desktop: "+err.Error())
+			if emitSteps {
+				a.setStep("claude", "fail", "ошибка")
+			}
 		} else {
 			a.log("  [OK] " + msg)
+			if emitSteps {
+				a.setStep("claude", "ok", "готово")
+			}
 		}
+	} else if emitSteps {
+		a.setStep("claude", "skip", "пропущено")
 	}
+
 	if req.BrowserPAC || req.Antigravity || req.OpenCode {
 		if changed, msg, err := patcher.ConfigureHappTunOnly(dataDir); err != nil {
 			a.log("  [WARN] Happ: " + err.Error())
@@ -698,22 +713,80 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 			a.log("  [OK] " + msg)
 		}
 	}
+
+	if !emitSteps {
+		a.setProgress(70, "Настройка Browser PAC...")
+	}
+
+	pacStepOk := false
 	if req.BrowserPAC {
-		if err := a.configurePACMode(dataDir, cfg); err != nil {
+		if emitSteps {
+			a.setProgress(88, "Настройка Browser PAC...")
+			a.setStep("pac", "active", "...")
+		}
+		if err := a.configurePACMode(dataDir, *cfg); err != nil {
 			a.log("  [FAIL] PAC: " + err.Error())
-			issues++
+			issues = append(issues, "PAC: "+err.Error())
+			if emitSteps {
+				a.setStep("pac", "fail", "ошибка")
+			}
+		} else {
+			pacStepOk = true
 		}
 	} else {
 		_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
 		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
 	}
-	if cfg.PACMode != oldPACMode && isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
-		_ = sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/reload", 20*time.Second)
+	if req.Antigravity || req.OpenCode {
+		cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode)
+		if cnt > 0 {
+			a.log(fmt.Sprintf("  [OK] Обновлено ярлыков: %d", cnt))
+			pacStepOk = true
+		}
 	}
-	if cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode); cnt > 0 {
-		a.log(fmt.Sprintf("  [OK] Ярлыков обновлено: %d", cnt))
+	if emitSteps {
+		if req.BrowserPAC || req.Antigravity || req.OpenCode {
+			if pacStepOk {
+				a.setStep("pac", "ok", "готово")
+			}
+		} else {
+			a.setStep("pac", "skip", "пропущено")
+		}
 	}
-	return ActionResult{OK: issues == 0, Issues: issues, Message: "Перепатч завершён"}
+	return issues
+}
+
+func (a *App) Repatch(req InstallRequest) ActionResult {
+	a.setProgress(10, "Подготовка перепатча...")
+	cfg, dataDir, _ := config.Load()
+	oldPACMode := cfg.PACMode
+	oldBrowserPAC := cfg.Components.BrowserPAC
+	if strings.EqualFold(strings.TrimSpace(req.PACMode), "system") {
+		cfg.PACMode = "system"
+	} else {
+		cfg.PACMode = "browser"
+	}
+	cfg.Components.BrowserPAC = req.BrowserPAC
+	pacChanged := cfg.PACMode != oldPACMode || cfg.Components.BrowserPAC != oldBrowserPAC
+	if pacChanged {
+		_ = config.SaveToDir(dataDir, cfg)
+	}
+
+	a.stateMu.Lock()
+	selfExe := a.selfExe
+	a.stateMu.Unlock()
+
+	installedExe := filepath.Join(dataDir, "GravProxy.exe")
+	if _, err := os.Stat(installedExe); err != nil {
+		installedExe = selfExe
+	}
+	a.log("== Перепатч приложений")
+	issues := a.applyTargetPatches(dataDir, installedExe, &cfg, req, false)
+	if pacChanged && isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+		_ = a.sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/reload", 20*time.Second)
+	}
+	a.setProgress(100, "Готово")
+	return ActionResult{OK: len(issues) == 0, Issues: len(issues), Message: "Перепатч завершён"}
 }
 
 func (a *App) RunConnectivityTest() []engine.ConnectivityCheckItem {
@@ -768,10 +841,13 @@ func (a *App) RunConnectivityTest() []engine.ConnectivityCheckItem {
 }
 
 func (a *App) Uninstall() ActionResult {
+	a.opRunning.Store(true)
+	defer a.opRunning.Store(false)
+
 	cfg, dataDir, _ := config.Load()
 	a.log("== Удаление GravProxy")
 	if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
-		_ = sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
+		_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
 		time.Sleep(350 * time.Millisecond)
 	}
 	_ = patcher.StopGravProxyTrayProcesses(dataDir)
@@ -817,26 +893,35 @@ func (a *App) Uninstall() ActionResult {
 
 	issues := len(errs)
 	if dataDir != "" {
-		newSelf, moved := relocateSelfForUninstall(a.selfExe, dataDir)
+		a.stateMu.Lock()
+		selfExe := a.selfExe
+		a.stateMu.Unlock()
+
+		newSelf, moved := relocateSelfForUninstall(selfExe, dataDir)
 		if moved {
+			a.stateMu.Lock()
 			a.selfExe = newSelf
 			a.cleanupTempExe = newSelf
+			a.stateMu.Unlock()
+			selfExe = newSelf
 		}
 		if wd, wdErr := os.Getwd(); wdErr == nil && isInsideDir(wd, dataDir) {
 			_ = os.Chdir(os.TempDir())
 		}
 
-		if isInsideDir(a.selfExe, dataDir) {
+		if isInsideDir(selfExe, dataDir) {
 			if entries, err := os.ReadDir(dataDir); err == nil {
 				for _, ent := range entries {
 					p := filepath.Join(dataDir, ent.Name())
-					if strings.EqualFold(filepath.Clean(p), filepath.Clean(a.selfExe)) {
+					if strings.EqualFold(filepath.Clean(p), filepath.Clean(selfExe)) {
 						continue
 					}
 					_ = os.RemoveAll(p)
 				}
 			}
+			a.stateMu.Lock()
 			a.pendingSelfDelete = true
+			a.stateMu.Unlock()
 			a.log("  [OK] Данные удалены; GravProxy.exe будет удалён после закрытия окна")
 		} else {
 			var rmErr error
@@ -853,6 +938,17 @@ func (a *App) Uninstall() ActionResult {
 			} else {
 				a.log("  [OK] Каталог данных удалён: " + dataDir)
 			}
+		}
+
+		if a.ctx == nil {
+			a.stateMu.Lock()
+			cleanupTemp := a.cleanupTempExe
+			curSelf := a.selfExe
+			pendingDel := a.pendingSelfDelete
+			a.cleanupTempExe = ""
+			a.pendingSelfDelete = false
+			a.stateMu.Unlock()
+			scheduleSelfCleanup(cleanupTemp, curSelf, dataDir, pendingDel)
 		}
 	}
 
@@ -886,7 +982,30 @@ func relocateSelfForUninstall(selfExe, dataDir string) (string, bool) {
 	if err := os.Rename(selfExe, tmpDel); err == nil {
 		return tmpDel, true
 	}
+	if copyFile(selfExe, tmpDel) == nil {
+		if os.Remove(selfExe) == nil {
+			return tmpDel, true
+		}
+		_ = os.Remove(tmpDel)
+	}
 	return selfExe, false
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Close()
 }
 
 func isInsideDir(child, parent string) bool {
@@ -899,7 +1018,14 @@ func isInsideDir(child, parent string) bool {
 }
 
 func (a *App) SaveTheme(theme string) {
-	cfg, dataDir, err := config.Load()
+	dataDir, err := config.DefaultDataDir()
+	if err != nil || dataDir == "" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, config.ConfigFileName)); err != nil {
+		return
+	}
+	cfg, err := config.LoadFromDir(dataDir)
 	if err != nil {
 		return
 	}
@@ -929,7 +1055,11 @@ func (a *App) DownloadAndApplyUpdate(info updater.ReleaseInfo) error {
 		a.log("  [FAIL] " + err.Error())
 		return err
 	}
-	a.log("  [OK] SHA-256 подтверждён, перезапуск...")
+	if strings.TrimSpace(info.ExpectedSHA256) != "" {
+		a.log("  [OK] SHA-256 подтверждён, перезапуск...")
+	} else {
+		a.log("  [OK] Файл проверен (PE), перезапуск...")
+	}
 	if err := updater.ApplyUpdateAndRestart(dlPath); err != nil {
 		return err
 	}
@@ -964,28 +1094,45 @@ func copySelfExe(src, dst string) error {
 	return patcher.WriteFileAtomicWithRenameFallback(dst, raw)
 }
 
-func sendTrayControl(dataDir string, pacPort int, path string) error {
-	return sendTrayControlTimeout(dataDir, pacPort, path, 2*time.Second)
-}
-
-func sendTrayControlTimeout(dataDir string, pacPort int, path string, timeout time.Duration) error {
+func (a *App) doTrayRequest(dataDir string, pacPort int, method, path string, timeout time.Duration) ([]byte, int, error) {
 	tok := config.ReadControlToken(dataDir)
 	if tok == "" {
-		return fmt.Errorf("missing token")
+		return nil, 0, fmt.Errorf("missing token")
 	}
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", pacPort, path), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", pacPort, path), nil)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	req.Header.Set("X-GravProxy-Token", tok)
-	c := &http.Client{Timeout: timeout}
+	c := a.trayClient
+	if c == nil {
+		c = newTrayClient()
+	}
 	resp, err := c.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+func (a *App) sendTrayControl(dataDir string, pacPort int, path string) error {
+	return a.sendTrayControlTimeout(dataDir, pacPort, path, 2*time.Second)
+}
+
+func (a *App) sendTrayControlTimeout(dataDir string, pacPort int, path string, timeout time.Duration) error {
+	_, status, err := a.doTrayRequest(dataDir, pacPort, http.MethodPost, path, timeout)
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("tray control %s returned HTTP %d", path, resp.StatusCode)
+	if status >= 400 {
+		return fmt.Errorf("tray control %s returned HTTP %d", path, status)
 	}
 	return nil
 }
@@ -1016,19 +1163,39 @@ type trayLogsResp struct {
 }
 
 func (a *App) GetLiveStatus() LiveStatus {
+	a.markUIReady()
 	cfg, dataDir, _ := config.Load()
-	pOpen := isLoopbackOpen(cfg.ProxyPort, 150*time.Millisecond)
-	pacOpen := isLoopbackOpen(cfg.PACPort, 150*time.Millisecond)
+	return a.getLiveStatusWithConfig(&cfg, dataDir)
+}
+
+func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveStatus {
+	var c config.Config
+	if cfg != nil {
+		c = *cfg
+	} else {
+		c, dataDir, _ = config.Load()
+	}
+	if dataDir == "" {
+		dataDir, _ = config.DefaultDataDir()
+	}
+
+	pOpen := isLoopbackOpen(c.ProxyPort, 150*time.Millisecond)
+	pacOpen := isLoopbackOpen(c.PACPort, 150*time.Millisecond)
+
+	a.stateMu.Lock()
+	pendingDel := a.pendingSelfDelete
+	a.stateMu.Unlock()
+
 	ls := LiveStatus{
-		Installed:    isInstalledInDir(dataDir, pOpen, a.pendingSelfDelete),
+		Installed:    isInstalledInDir(dataDir, pOpen, pendingDel),
 		ProxyRunning: pOpen,
 		PACRunning:   pacOpen,
-		Mode:         cfg.Mode,
+		Mode:         c.Mode,
 		PACState:     "off",
 	}
 
 	if pacOpen {
-		if st := queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+		if st := a.queryTrayStatus(dataDir, c.PACPort); st != nil {
 			if s, ok := st["endpoint"].(string); ok {
 				ls.ActiveNode = s
 			}
@@ -1050,15 +1217,15 @@ func (a *App) GetLiveStatus() LiveStatus {
 		}
 	}
 
-	if cfg.Components.BrowserPAC {
-		if cfg.PACMode == "browser" {
+	if c.Components.BrowserPAC {
+		if c.PACMode == "browser" {
 			if pacOpen && patcher.QueryBrowserPACState(dataDir).Active {
 				ls.PACState = "browser"
 			} else {
 				ls.PACState = "missing"
 			}
 		} else {
-			st := pac.QuerySystemPACState(cfg.PACPort)
+			st := pac.QuerySystemPACState(c.PACPort)
 			switch {
 			case st.ExternalProxyActive:
 				ls.PACState = "external"
@@ -1080,11 +1247,11 @@ func (a *App) RepickNode() ActionResult {
 		return ActionResult{OK: false, Message: msg, Issues: 1}
 	}
 	a.log("== Переключение на рабочий узел...")
-	if err := sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/recheck", 35*time.Second); err != nil {
+	if err := a.sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/recheck", 35*time.Second); err != nil {
 		a.log("  [FAIL] " + err.Error())
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
-	if st := queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+	if st := a.queryTrayStatus(dataDir, cfg.PACPort); st != nil {
 		if ep, ok := st["endpoint"].(string); ok && ep != "" {
 			a.log("  [OK] Активен узел: " + ep)
 		}
@@ -1097,30 +1264,51 @@ func (a *App) TogglePause() ActionResult {
 	if !isLoopbackOpen(cfg.PACPort, 200*time.Millisecond) {
 		return ActionResult{OK: false, Message: "Служба трея GravProxy не запущена", Issues: 1}
 	}
-	if err := sendTrayControl(dataDir, cfg.PACPort, "/_ctl/toggle"); err != nil {
+	if err := a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/toggle"); err != nil {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
 	return ActionResult{OK: true}
 }
 
 func (a *App) liveStreamLoop() {
+	if a.uiReady != nil {
+		select {
+		case <-a.uiReady:
+		case <-a.stopLive:
+			return
+		}
+	}
+
 	var lastSeq uint64
+	var lastStatus LiveStatus
+	var hasLastStatus bool
 	emitTick := func() {
 		if a.ctx == nil {
 			return
 		}
 		cfg, dataDir, _ := config.Load()
-		runtime.EventsEmit(a.ctx, "status:live", a.GetLiveStatus())
-		if !isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+		var pacOpen bool
+		if !a.opRunning.Load() {
+			st := a.getLiveStatusWithConfig(&cfg, dataDir)
+			if !hasLastStatus || st != lastStatus {
+				runtime.EventsEmit(a.ctx, "status:live", st)
+				lastStatus = st
+				hasLastStatus = true
+			}
+			pacOpen = st.PACRunning
+		} else {
+			pacOpen = isLoopbackOpen(cfg.PACPort, 150*time.Millisecond)
+		}
+		if !pacOpen {
 			return
 		}
-		res := queryTrayLogs(dataDir, cfg.PACPort, lastSeq)
+		res := a.queryTrayLogs(dataDir, cfg.PACPort, lastSeq)
 		if res == nil {
 			return
 		}
 		if res.Seq < lastSeq {
 			lastSeq = 0
-			res = queryTrayLogs(dataDir, cfg.PACPort, 0)
+			res = a.queryTrayLogs(dataDir, cfg.PACPort, 0)
 			if res == nil {
 				return
 			}
@@ -1144,46 +1332,24 @@ func (a *App) liveStreamLoop() {
 	}
 }
 
-func queryTrayLogs(dataDir string, pacPort int, since uint64) *trayLogsResp {
-	tok := config.ReadControlToken(dataDir)
-	if tok == "" {
+func (a *App) queryTrayLogs(dataDir string, pacPort int, since uint64) *trayLogsResp {
+	body, status, err := a.doTrayRequest(dataDir, pacPort, http.MethodGet, fmt.Sprintf("/_ctl/logs?since=%d", since), 800*time.Millisecond)
+	if err != nil || status >= 400 {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/_ctl/logs?since=%d", pacPort, since), nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("X-GravProxy-Token", tok)
-	c := &http.Client{Timeout: 800 * time.Millisecond}
-	resp, err := c.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
 	var out trayLogsResp
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(body, &out); err != nil {
 		return nil
 	}
 	return &out
 }
 
-func queryTrayStatus(dataDir string, pacPort int) map[string]any {
-	tok := config.ReadControlToken(dataDir)
-	if tok == "" {
+func (a *App) queryTrayStatus(dataDir string, pacPort int) map[string]any {
+	body, status, err := a.doTrayRequest(dataDir, pacPort, http.MethodGet, "/_ctl/status", 800*time.Millisecond)
+	if err != nil || status >= 400 {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/_ctl/status", pacPort), nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("X-GravProxy-Token", tok)
-	c := &http.Client{Timeout: 800 * time.Millisecond}
-	resp, err := c.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
 	var m map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&m)
+	_ = json.Unmarshal(body, &m)
 	return m
 }

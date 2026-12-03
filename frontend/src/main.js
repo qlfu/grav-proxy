@@ -13,21 +13,49 @@ const state = {
   savedEndpointUrl: ''
 };
 
-const MAX_LOG_LINES = 500;
+const MAX_LOG_LINES = 400;
+let logLines = [];
+let logFlushScheduled = false;
 
 const $ = (id) => document.getElementById(id);
 
-function appendLog(line) {
+function flushLog() {
+  logFlushScheduled = false;
   const pre = $('txt-log');
-  const next = (pre.textContent ? pre.textContent.split('\n') : []);
-  next.push(String(line || ''));
-  if (next.length > MAX_LOG_LINES) {
-    next.splice(0, next.length - MAX_LOG_LINES);
-  }
-  pre.textContent = next.join('\n');
+  if (!pre) return;
+  pre.textContent = logLines.join('\n');
   pre.scrollTop = pre.scrollHeight;
-  const clean = String(line || '').trim();
+}
+
+function appendLog(line) {
+  const text = String(line || '');
+  logLines.push(text);
+  if (logLines.length > MAX_LOG_LINES) {
+    logLines.splice(0, logLines.length - MAX_LOG_LINES);
+  }
+  if (!logFlushScheduled) {
+    logFlushScheduled = true;
+    requestAnimationFrame(flushLog);
+  }
+  const clean = text.trim();
   if (clean) $('txt-last-log').textContent = clean;
+}
+
+function clearLog() {
+  logLines = [];
+  logFlushScheduled = false;
+  const pre = $('txt-log');
+  if (pre) pre.textContent = '';
+  $('txt-last-log').textContent = 'Журнал пуст';
+}
+
+function resetStepsAndProgress() {
+  document.querySelectorAll('.step-row').forEach((row) => {
+    row.setAttribute('data-state', 'idle');
+    const stEl = row.querySelector('.step-status');
+    if (stEl) stEl.textContent = '';
+  });
+  $('prog-bar').style.width = '0%';
 }
 
 function formatUptime(sec) {
@@ -41,10 +69,12 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-uninstall', 'btn-detect-happ', 'btn-detect-blook', 'btn-test-sd'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-test-sd', 'btn-repick', 'btn-pause'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
+  const uninstallBtn = $('btn-uninstall');
+  if (uninstallBtn) uninstallBtn.disabled = v || !state.installed;
 }
 
 function applyTheme(theme) {
@@ -170,6 +200,9 @@ function updateStepRow(key, stepState, text) {
 function applyLiveStatus(st) {
   if (!st) return;
   state.installed = !!st.installed;
+  const uninstallBtn = $('btn-uninstall');
+  if (uninstallBtn) uninstallBtn.disabled = state.busy || !state.installed;
+
   const dot = $('dot-install-state');
   const txt = $('txt-install-state');
   if (st.paused) {
@@ -184,6 +217,12 @@ function applyLiveStatus(st) {
   } else {
     dot.className = 'sq-dot';
     txt.textContent = 'Не установлен';
+  }
+
+  const pauseBtn = $('btn-pause');
+  if (pauseBtn) {
+    pauseBtn.classList.toggle('hidden', !st.pacRunning);
+    pauseBtn.textContent = st.paused ? 'Возобновить' : 'Пауза';
   }
 
   const nodeEl = $('txt-active-node');
@@ -289,23 +328,40 @@ async function init() {
   $('btn-tab-log').addEventListener('click', () => selectExecTab('log'));
   $('btn-log-preview').addEventListener('click', () => selectExecTab('log'));
   $('btn-clear-log').addEventListener('click', () => {
-    $('txt-log').textContent = '';
-    $('txt-last-log').textContent = 'Журнал пуст';
+    clearLog();
   });
   $('btn-repick').addEventListener('click', async () => {
-    if (state.busy) return;
-    $('btn-repick').disabled = true;
+    if (state.busy || !app()) return;
+    setBusy(true);
+    $('txt-progress-header').textContent = 'Подбор узла...';
     try {
-      await app()?.RepickNode();
-      const live = await app()?.GetLiveStatus();
+      const res = await app().RepickNode();
+      $('txt-progress-header').textContent = res && res.ok ? 'Готово' : 'Ошибка подбора';
+      const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
-      $('btn-repick').disabled = false;
+      setBusy(false);
+    }
+  });
+  $('btn-pause').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
+    setBusy(true);
+    try {
+      const res = await app().TogglePause();
+      if (res && !res.ok && res.message) appendLog('Ошибка: ' + res.message);
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
     }
   });
   $('btn-copy-log').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText($('txt-log').textContent);
+      await navigator.clipboard.writeText(logLines.join('\n') || $('txt-log').textContent);
       $('btn-copy-log').textContent = 'Скопировано';
       setTimeout(() => { $('btn-copy-log').textContent = 'Копировать'; }, 1400);
     } catch {}
@@ -313,35 +369,52 @@ async function init() {
   $('btn-open-folder').addEventListener('click', () => app()?.OpenDataFolder());
 
   $('btn-detect-happ').addEventListener('click', async () => {
-    const res = await app().DetectHapp();
-    if (res.endpointUrl) {
-      $('txt-vless').value = res.endpointUrl;
-      updateEndpointSummary();
-      setEndpointDisplay('ok', 'Happ', `Найден узел (${res.source})`);
-    } else if (res.subUrl) {
-      $('txt-vless').value = res.subUrl;
-      updateEndpointSummary();
-      const tag = /^blook:\/\//i.test(res.subUrl) ? 'Blook VPN' : 'Happ';
-      setEndpointDisplay('ok', tag, `Найдена подписка (${res.source})`);
-    } else if (res.encryptedOnly) {
-      setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — нажмите Blook или вставьте ключ вручную');
-    } else {
-      setEndpointDisplay('warn', 'Happ', 'Конфигурация Happ не найдена');
+    if (state.busy || !app()) return;
+    setBusy(true);
+    try {
+      const res = await app().DetectHapp();
+      if (res.endpointUrl) {
+        $('txt-vless').value = res.endpointUrl;
+        updateEndpointSummary();
+        setEndpointDisplay('ok', 'Happ', `Найден узел (${res.source})`);
+      } else if (res.subUrl) {
+        $('txt-vless').value = res.subUrl;
+        updateEndpointSummary();
+        const tag = /^blook:\/\//i.test(res.subUrl) ? 'Blook VPN' : 'Happ';
+        setEndpointDisplay('ok', tag, `Найдена подписка (${res.source})`);
+      } else if (res.encryptedOnly) {
+        setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — нажмите Blook или вставьте ключ вручную');
+      } else {
+        setEndpointDisplay('warn', 'Happ', 'Конфигурация Happ не найдена');
+      }
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
     }
   });
 
   $('btn-detect-blook').addEventListener('click', async () => {
-    const res = await app().DetectBlook();
-    if (res && res.subUrl) {
-      $('txt-vless').value = res.subUrl;
-      updateEndpointSummary();
-      setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
-    } else {
-      setEndpointDisplay('warn', 'Blook VPN', 'Конфигурация Blook VPN (sync-keys.json) не найдена');
+    if (state.busy || !app()) return;
+    setBusy(true);
+    try {
+      const res = await app().DetectBlook();
+      if (res && res.subUrl) {
+        $('txt-vless').value = res.subUrl;
+        updateEndpointSummary();
+        setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
+      } else {
+        setEndpointDisplay('warn', 'Blook VPN', 'Конфигурация Blook VPN (sync-keys.json) не найдена');
+      }
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
     }
   });
 
   $('btn-test-sd').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
     setBusy(true);
     selectExecTab('log');
     $('txt-progress-header').textContent = 'Проверка DNS...';
@@ -360,15 +433,18 @@ async function init() {
         setEndpointDisplay('err', 'Ошибка DNS', res.error || 'Не отвечает');
         $('txt-progress-header').textContent = 'Ошибка DNS';
       }
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
       setBusy(false);
     }
   });
 
   $('btn-install').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
     setBusy(true);
-    $('txt-log').textContent = '';
-    $('prog-bar').style.width = '0%';
+    clearLog();
+    resetStepsAndProgress();
     selectExecTab('steps');
     try {
       const res = await app().Install(collectRequest());
@@ -378,12 +454,17 @@ async function init() {
       state.savedSubUrl = st.config.subscriptionUrl || '';
       state.savedEndpointUrl = st.config.endpointUrl || '';
       refreshSidebarState(st);
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
       setBusy(false);
     }
   });
 
   $('btn-repatch').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
     setBusy(true);
     selectExecTab('log');
     try {
@@ -391,25 +472,32 @@ async function init() {
       $('txt-progress-header').textContent = res.ok ? 'Готово' : 'С замечаниями';
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
       setBusy(false);
     }
   });
 
   $('btn-test').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
     setBusy(true);
     selectExecTab('log');
     $('txt-progress-header').textContent = 'Проверка...';
     try {
       await app().RunConnectivityTest();
       $('txt-progress-header').textContent = 'Готово';
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
       setBusy(false);
     }
   });
 
   $('btn-uninstall').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
     setBusy(true);
+    resetStepsAndProgress();
     selectExecTab('log');
     try {
       const res = await app().Uninstall();
@@ -418,6 +506,10 @@ async function init() {
       state.savedSubUrl = st.config.subscriptionUrl || '';
       state.savedEndpointUrl = st.config.endpointUrl || '';
       refreshSidebarState(st);
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
     } finally {
       setBusy(false);
     }

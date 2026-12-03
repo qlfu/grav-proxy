@@ -2,6 +2,29 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.1.0` — Глубокий рефакторинг, сжатие бинарника на 39%, ускорение пробинга и повышение надёжности
+
+- **Уменьшение бинарника на 38.9% (`52.79 MB` → `32.28 MB`, `-346` Go-пакетов)**:
+  - В `internal/engine/engine.go` удалён `sing-box/include` — собран минимальный явный реестр `minimalSingBoxContext` (только `mixed`, `direct`/`vless`/`socks`/`http`, `local`/`udp`/`https`/`tls` DNS без `tun`, `gvisor`, `wintun`, `tor`, `ssh`, `wireguard`, `tailscale`, `quic`, `vmess`, `trojan`, `shadowsocks`).
+  - В `internal/engine/xray.go` удалён `xray-core/infra/conf/serial` и `app/dns` — Xray-конфиг (`XHTTP` / `Reality` / `TLS`) собирается напрямую в protobuf (`BuildXrayConfig`), снят тег сборки `with_quic` (достаточно `-tags "with_utls"`).
+- **Ускорение пробинга и стабильность ядра (`internal/engine`)**:
+  - `Manager.Start`/`Stop` сериализованы через `opMu` с откатом на предыдущий активный узел при ошибке переключения на том же порту.
+  - Параллельный пробинг 4 URL в `probeOneSmartDNS`, конкурентный `waitPortsReady` с `ctx.Done()`, единый `probeNodeBatch` с ранней отменой медленных проб в батче после 3 чистых rank-5 узлов и пропуском лишней Xray-группы.
+  - В `SmartDNSRelay` добавлены `closeOnce` + отмена контекста, защита `dohClientForIP` от утечек после `Close()`, ограниченный кэш (`2048` записей с вытеснением) и фоновое самовосстановление пула SNI-прокси с троттлингом (45 с).
+- **Трей, фейловер и автопоиск (`internal/tray`, `internal/happ`)**:
+  - Исправлен single-instance `CreateMutex` (`ERROR_ALREADY_EXISTS`), `stopOnce`, гонка раннего завершения до создания окна и атомарный `activeService`.
+  - Сериализованы `failoverOrRepick` / `recoverProxy` (`recoverMu` + `TryLock`), добавлен экспоненциальный backoff (`15s → 30s → 60s → 120s`), 5-минутный TTL-бан упавших узлов (без пинг-понга A↔B), rate-limit на `FindHappConfig` (2 мин) и `watchInFlight` на тикер `appwatch`.
+  - В `logbuf.go` сериализована ротация файла (`fileMu`); в `netwatch.go` отключены редиректы и добавлен фолбэк на `generate_204`; в `happ.go` ускорен параллельный опрос локальных портов (с исключением `:28080`) и убран повторный парсинг узлов.
+- **PAC, патчер, апдейтер и конфиг (`internal/pac`, `internal/patcher`, `internal/updater`, `internal/config`)**:
+  - Исправлено предупреждение `go vet` по `unsafe.Pointer` в WinINet PAC (`runtime.Pinner`/`KeepAlive`), кэшируются предсобранные `[]byte` PAC-скрипты, добавлены таймауты на `http.Server`.
+  - Устранены 4 перманентные утечки `syscall.NewCallback` (`enumTopLevelWindows`), объединён снапшот процессов (`enumProcesses`), повреждённые JSON-бэкапы больше не перезатираются.
+  - Исправлена потенциальная nil-паника в `updater.go`, проверка SHA-256 и заголовка `MZ` переведена в потоковый режим; `config.SaveToDir` стал атомарным (`MoveFileEx` с ретраями).
+- **Приложение, CLI и GUI (`app.go`, `main.go`, `frontend/`)**:
+  - Устранена гонка старта `liveStreamLoop` (`uiReady`), дедуплицировано чтение конфига и отправка `status:live`, единый keep-alive `trayClient`, исправлен `SaveTheme` до установки, очистка устаревшего `SubscriptionURL`, `Repatch` при смене `BrowserPAC`, очистка `.old.*` при старте и корректный код возврата `--cli test`.
+  - В интерфейсе добавлена кнопка **«Пауза / Возобновить»** в сайдбаре, `appendLog` переведён на массив + `requestAnimationFrame`, добавлена защита от двойного клика и обработка ошибок на всех кнопках.
+
+---
+
 ## `v2.0.8` — Автоперепатч при обновлении приложений и проксирование GitHub
 
 - **Фоновое отслеживание обновлений и автоперепатч (`internal/tray/appwatch.go`)**:

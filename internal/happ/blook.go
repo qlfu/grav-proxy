@@ -105,10 +105,8 @@ func FindBlookSyncFile(extraRoots ...string) string {
 			addRoot(er)
 		}
 	} else {
-		for _, envName := range []string{"LOCALAPPDATA", "APPDATA"} {
-			if base := os.Getenv(envName); base != "" {
-				addRoot(filepath.Join(base, "studio.oneonefive.blook.vpn"))
-			}
+		for _, base := range appDataDirs() {
+			addRoot(filepath.Join(base, "studio.oneonefive.blook.vpn"))
 		}
 	}
 	for _, p := range candidates {

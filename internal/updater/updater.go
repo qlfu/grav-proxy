@@ -102,6 +102,7 @@ func checkLatestWithURLs(ctx context.Context, repo, currentVersion, apiURL, webU
 
 	fetch := func(targetURL string, followRedirect, useProxy bool) (int, string, []byte, error) {
 		tr := &http.Transport{}
+		defer tr.CloseIdleConnections()
 		if useProxy && localProxyURL != "" {
 			if pu, err := url.Parse(localProxyURL); err == nil {
 				tr.Proxy = http.ProxyURL(pu)
@@ -243,19 +244,27 @@ func DownloadAndVerify(ctx context.Context, info *ReleaseInfo, localProxyURL str
 	finalPath := filepath.Join(os.TempDir(), fmt.Sprintf("GravProxy-update-%s-%s.exe", safeVer, suffix))
 
 	proxyOpen := isProxyOpen(localProxyURL)
+	var actualSHA string
+	var hdr [2]byte
+	var hdrLen int
 	var err error
 	if proxyOpen {
-		err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, progressFn)
+		actualSHA, hdr, hdrLen, err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, nil, progressFn)
 		if err != nil {
 			_ = os.Remove(partPath)
-			err = downloadChunked(ctx, info.DownloadURL, partPath, "", false, progressFn)
+			actualSHA, hdr, hdrLen, err = downloadChunked(ctx, info.DownloadURL, partPath, "", false, nil, progressFn)
 		}
 	} else {
-		err = downloadChunked(ctx, info.DownloadURL, partPath, "", false, progressFn)
+		canSwitch := strings.TrimSpace(localProxyURL) != ""
+		var switchFn func() bool
+		if canSwitch {
+			switchFn = func() bool { return isProxyOpen(localProxyURL) }
+		}
+		actualSHA, hdr, hdrLen, err = downloadChunked(ctx, info.DownloadURL, partPath, "", canSwitch, switchFn, progressFn)
 		if err != nil {
 			_ = os.Remove(partPath)
 			if isProxyOpen(localProxyURL) {
-				err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, progressFn)
+				actualSHA, hdr, hdrLen, err = downloadChunked(ctx, info.DownloadURL, partPath, localProxyURL, false, nil, progressFn)
 			}
 		}
 	}
@@ -264,33 +273,24 @@ func DownloadAndVerify(ctx context.Context, info *ReleaseInfo, localProxyURL str
 		return "", err
 	}
 
+	return finalizeDownloadedPart(partPath, finalPath, info, minSizeBytes, actualSHA, hdr, hdrLen)
+}
+
+func finalizeDownloadedPart(partPath, finalPath string, info *ReleaseInfo, minSizeBytes int64, actualSHA string, hdr [2]byte, hdrLen int) (string, error) {
 	st, err := os.Stat(partPath)
-	if err != nil || st.Size() < minSizeBytes {
+	if err != nil {
+		_ = os.Remove(partPath)
+		return "", fmt.Errorf("не удалось проверить скачанный файл: %w", err)
+	}
+	if st.Size() < minSizeBytes {
 		_ = os.Remove(partPath)
 		return "", fmt.Errorf("скачанный файл повреждён или слишком мал (%d байт)", st.Size())
 	}
 
-	f, err := os.Open(partPath)
-	if err != nil {
-		_ = os.Remove(partPath)
-		return "", err
-	}
-	hdr := make([]byte, 2)
-	_, readErr := io.ReadFull(f, hdr)
-	if readErr != nil || hdr[0] != 'M' || hdr[1] != 'Z' {
-		_ = f.Close()
+	if hdrLen < 2 || hdr[0] != 'M' || hdr[1] != 'Z' {
 		_ = os.Remove(partPath)
 		return "", fmt.Errorf("скачанный файл не является PE/EXE")
 	}
-	_, _ = f.Seek(0, io.SeekStart)
-	h := sha256.New()
-	_, hashErr := io.Copy(h, f)
-	_ = f.Close()
-	if hashErr != nil {
-		_ = os.Remove(partPath)
-		return "", hashErr
-	}
-	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, strings.TrimSpace(info.ExpectedSHA256)) {
 		_ = os.Remove(partPath)
 		return "", fmt.Errorf("несовпадение SHA-256 (%s)", actualSHA)
@@ -303,10 +303,13 @@ func DownloadAndVerify(ctx context.Context, info *ReleaseInfo, localProxyURL str
 	return finalPath, nil
 }
 
-func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, allowSlowSwitch bool, progressFn func(DownloadProgress)) error {
+func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, allowSlowSwitch bool, canSlowSwitch func() bool, progressFn func(DownloadProgress)) (string, [2]byte, int, error) {
+	var hdr [2]byte
+	var hdrLen int
 	routeName := "direct"
 	timeout := 12 * time.Second
 	tr := &http.Transport{ResponseHeaderTimeout: timeout}
+	defer tr.CloseIdleConnections()
 	if proxyURL != "" {
 		routeName = "proxy"
 		timeout = 15 * time.Second
@@ -318,24 +321,27 @@ func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, all
 	client := &http.Client{Transport: tr}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return "", hdr, 0, err
 	}
 	req.Header.Set("User-Agent", "GravProxy-Updater")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return "", hdr, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", hdr, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	out, err := os.Create(destPath)
 	if err != nil {
-		return err
+		return "", hdr, 0, err
 	}
 	defer out.Close()
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(out, hasher)
 
 	total := resp.ContentLength
 	if total < 0 {
@@ -349,15 +355,19 @@ func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, all
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				return wErr
+			for i := 0; i < n && hdrLen < 2; i++ {
+				hdr[hdrLen] = buf[i]
+				hdrLen++
+			}
+			if _, wErr := mw.Write(buf[:n]); wErr != nil {
+				return "", hdr, hdrLen, wErr
 			}
 			readTotal += int64(n)
 			elapsed := time.Since(start)
-			if allowSlowSwitch && elapsed >= 5*time.Second {
+			if allowSlowSwitch && elapsed >= 5*time.Second && (canSlowSwitch == nil || canSlowSwitch()) {
 				kbps := (float64(readTotal) / 1024.0) / elapsed.Seconds()
 				if kbps < 40.0 && (total == 0 || readTotal < total) {
-					return fmt.Errorf("слишком низкая скорость напрямую (%d КБ/с)", int(kbps))
+					return "", hdr, hdrLen, fmt.Errorf("слишком низкая скорость напрямую (%d КБ/с)", int(kbps))
 				}
 			}
 			if progressFn != nil && (lastEmit.IsZero() || time.Since(lastEmit) >= 200*time.Millisecond || rErr == io.EOF) {
@@ -386,10 +396,13 @@ func downloadChunked(ctx context.Context, rawURL, destPath, proxyURL string, all
 			break
 		}
 		if rErr != nil {
-			return rErr
+			return "", hdr, hdrLen, rErr
 		}
 	}
-	return out.Sync()
+	if err := out.Sync(); err != nil {
+		return "", hdr, hdrLen, err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), hdr, hdrLen, nil
 }
 
 func ApplyUpdateAndRestart(downloadedExePath string, forwardArgs ...string) error {

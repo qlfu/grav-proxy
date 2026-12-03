@@ -1,6 +1,7 @@
 package patcher
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -149,4 +150,21 @@ func TestHappTunOnlyLifecycle(t *testing.T) {
 			t.Fatalf("expected systemProxy to remain true, got %q", gotSys)
 		}
 	})
+}
+
+func TestHappCorruptBackupPreservation(t *testing.T) {
+	dataDir := t.TempDir()
+	bakPath := filepath.Join(dataDir, happBackupFile)
+	corrupt := []byte(`{corrupt`)
+	if err := os.WriteFile(bakPath, corrupt, 0644); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := restoreHappSettingsAtKey(`Software\GravProxyNonExistent`, dataDir)
+	if err == nil || restored {
+		t.Fatalf("expected error on corrupt happ backup, got restored=%v err=%v", restored, err)
+	}
+	after, rErr := os.ReadFile(bakPath)
+	if rErr != nil || !bytes.Equal(after, corrupt) {
+		t.Fatalf("corrupt happ-backup.json was removed or modified: err=%v content=%q", rErr, after)
+	}
 }

@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,6 +49,10 @@ func networkFingerprint() string {
 }
 
 func quickProxyCheck(proxyPort int) (bool, int, string) {
+	return quickProxyCheckURLs(proxyPort, "https://cloudcode-pa.googleapis.com", "https://www.google.com/generate_204")
+}
+
+func quickProxyCheckURLs(proxyPort int, primaryURL, fallbackURL string) (bool, int, string) {
 	if proxyPort <= 0 {
 		proxyPort = 28080
 	}
@@ -63,18 +68,44 @@ func quickProxyCheck(proxyPort int) (bool, int, string) {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   6 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	start := time.Now()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://cloudcode-pa.googleapis.com", nil)
+
+	probe := func(target string) (int, int, error) {
+		start := time.Now()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		resp, err := client.Do(req)
+		lat := int(time.Since(start).Milliseconds())
+		if err != nil {
+			return 0, lat, err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return resp.StatusCode, lat, nil
+	}
+
+	code, lat, err := probe(primaryURL)
+	if err == nil && (code == http.StatusOK || code == http.StatusUnauthorized || code == http.StatusNotFound) {
+		return true, lat, fmt.Sprintf("HTTP %d", code)
+	}
+	primaryDetail := ""
 	if err != nil {
-		return false, 0, err.Error()
+		primaryDetail = err.Error()
+	} else {
+		primaryDetail = fmt.Sprintf("HTTP %d", code)
 	}
-	resp, err := client.Do(req)
-	lat := int(time.Since(start).Milliseconds())
-	if err != nil {
-		return false, lat, err.Error()
+
+	fbCode, fbLat, fbErr := probe(fallbackURL)
+	if fbErr == nil && fbCode == http.StatusNoContent {
+		return true, fbLat, fmt.Sprintf("HTTP %d (fallback)", fbCode)
 	}
-	_ = resp.Body.Close()
-	ok := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound
-	return ok, lat, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	if fbErr == nil {
+		return false, fbLat, fmt.Sprintf("%s; fallback HTTP %d", primaryDetail, fbCode)
+	}
+	return false, lat, primaryDetail
 }

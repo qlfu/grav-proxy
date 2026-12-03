@@ -110,7 +110,10 @@ func readAntigravityVersion(roots []string) string {
 	return ""
 }
 
-func collectAppShortcutPaths(includeAG, includeOC bool) []string {
+func collectSplitShortcutPaths(includeAG, includeOC bool) (agPaths, ocPaths []string) {
+	if !includeAG && !includeOC {
+		return nil, nil
+	}
 	var dirs []string
 	if up := os.Getenv("USERPROFILE"); up != "" {
 		dirs = append(dirs, filepath.Join(up, "Desktop"))
@@ -118,7 +121,6 @@ func collectAppShortcutPaths(includeAG, includeOC bool) []string {
 	if ad := os.Getenv("APPDATA"); ad != "" {
 		dirs = append(dirs, filepath.Join(ad, "Microsoft", "Windows", "Start Menu", "Programs"))
 	}
-	var out []string
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
@@ -129,12 +131,37 @@ func collectAppShortcutPaths(includeAG, includeOC bool) []string {
 				continue
 			}
 			low := strings.ToLower(ent.Name())
-			if (includeAG && strings.Contains(low, "antigravity")) || (includeOC && strings.Contains(low, "opencode")) {
-				out = append(out, filepath.Join(d, ent.Name()))
+			full := filepath.Join(d, ent.Name())
+			if includeAG && strings.Contains(low, "antigravity") {
+				agPaths = append(agPaths, full)
+			}
+			if includeOC && strings.Contains(low, "opencode") {
+				ocPaths = append(ocPaths, full)
 			}
 		}
 	}
-	return out
+	return agPaths, ocPaths
+}
+
+func stampKey(prefix, path string) string {
+	return prefix + strings.ToLower(filepath.Clean(path))
+}
+
+func (w *appWatcher) recordStamps(prefix string, paths []string) {
+	for _, p := range paths {
+		if st, ok := statFileStamp(p); ok {
+			key := stampKey(prefix, p)
+			w.state.Files[key] = st
+			delete(w.pending, key)
+		}
+	}
+}
+
+func (w *appWatcher) applyStamps(stamps map[string]fileStamp) {
+	for key, st := range stamps {
+		w.state.Files[key] = st
+		delete(w.pending, key)
+	}
 }
 
 func (w *appWatcher) Tick(cfg config.Config, logf func(level, format string, args ...any), balloonFn func(title, text string)) {
@@ -145,14 +172,15 @@ func (w *appWatcher) Tick(cfg config.Config, logf func(level, format string, arg
 	w.initialized = true
 
 	dirtyState := false
+	agShortcuts, ocShortcuts := collectSplitShortcutPaths(cfg.Components.Antigravity, cfg.Components.OpenCode)
 
 	if cfg.Components.Antigravity {
-		if w.checkAntigravity(immediate, logf, balloonFn) {
+		if w.checkAntigravity(immediate, agShortcuts, logf, balloonFn) {
 			dirtyState = true
 		}
 	}
 	if cfg.Components.OpenCode {
-		if w.checkOpenCode(cfg, immediate, logf) {
+		if w.checkOpenCode(cfg, immediate, ocShortcuts, logf) {
 			dirtyState = true
 		}
 	}
@@ -183,7 +211,7 @@ func (w *appWatcher) isStableChange(key string, cur fileStamp, immediate bool) (
 	return false, true
 }
 
-func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format string, args ...any), balloonFn func(title, text string)) bool {
+func (w *appWatcher) checkAntigravity(immediate bool, agShortcuts []string, logf func(level, format string, args ...any), balloonFn func(title, text string)) bool {
 	roots := w.findAGRootsFn()
 	if len(roots) == 0 {
 		return false
@@ -193,16 +221,20 @@ func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format st
 	verChanged := curVer != "" && w.state.AntigravityVersion != "" && curVer != w.state.AntigravityVersion
 
 	targets := patcher.CollectAntigravityTargets(roots)
-	agShortcuts := collectAppShortcutPaths(true, false)
 
 	binNeedsCheck := false
 	scNeedsCheck := false
 	anyBinPending := false
 
+	verStamps := make(map[string]fileStamp, len(roots))
+	binStamps := make(map[string]fileStamp, len(targets))
+	lnkStamps := make(map[string]fileStamp, len(agShortcuts))
+
 	for _, r := range roots {
 		vp := filepath.Join(r, "version")
 		if st, ok := statFileStamp(vp); ok {
-			key := "ag-ver:" + strings.ToLower(filepath.Clean(vp))
+			key := stampKey("ag-ver:", vp)
+			verStamps[key] = st
 			ready, pend := w.isStableChange(key, st, immediate)
 			if pend {
 				anyBinPending = true
@@ -222,7 +254,8 @@ func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format st
 		if !ok {
 			continue
 		}
-		key := "ag-bin:" + strings.ToLower(filepath.Clean(p))
+		key := stampKey("ag-bin:", p)
+		binStamps[key] = st
 		ready, pend := w.isStableChange(key, st, immediate)
 		if pend {
 			anyBinPending = true
@@ -235,7 +268,8 @@ func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format st
 		if !ok {
 			continue
 		}
-		key := "ag-lnk:" + strings.ToLower(filepath.Clean(p))
+		key := stampKey("ag-lnk:", p)
+		lnkStamps[key] = st
 		if ready, _ := w.isStableChange(key, st, immediate); ready {
 			scNeedsCheck = true
 		}
@@ -273,28 +307,17 @@ func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format st
 	}
 
 	if !hadBinErr {
-		for _, r := range roots {
-			vp := filepath.Join(r, "version")
-			if st, ok := statFileStamp(vp); ok {
-				key := "ag-ver:" + strings.ToLower(filepath.Clean(vp))
-				w.state.Files[key] = st
-				delete(w.pending, key)
-			}
-		}
-		for _, p := range targets {
-			if st, ok := statFileStamp(p); ok {
-				key := "ag-bin:" + strings.ToLower(filepath.Clean(p))
-				w.state.Files[key] = st
-				delete(w.pending, key)
-			}
+		w.applyStamps(verStamps)
+		if patchedBins > 0 {
+			w.recordStamps("ag-bin:", targets)
+		} else {
+			w.applyStamps(binStamps)
 		}
 	}
-	for _, p := range agShortcuts {
-		if st, ok := statFileStamp(p); ok {
-			key := "ag-lnk:" + strings.ToLower(filepath.Clean(p))
-			w.state.Files[key] = st
-			delete(w.pending, key)
-		}
+	if patchedSC > 0 {
+		w.recordStamps("ag-lnk:", agShortcuts)
+	} else {
+		w.applyStamps(lnkStamps)
 	}
 	prevVer := w.state.AntigravityVersion
 	if curVer != "" && !hadBinErr {
@@ -324,27 +347,32 @@ func (w *appWatcher) checkAntigravity(immediate bool, logf func(level, format st
 	return true
 }
 
-func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, logf func(level, format string, args ...any)) bool {
+func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcuts []string, logf func(level, format string, args ...any)) bool {
 	guiExe := ""
 	if w.findOCGUIFn != nil {
 		guiExe = w.findOCGUIFn()
 	}
-	ocShortcuts := collectAppShortcutPaths(false, true)
 	if guiExe == "" && len(ocShortcuts) == 0 {
 		return false
 	}
 
 	changed := false
+	binStamps := make(map[string]fileStamp, 1)
+	lnkStamps := make(map[string]fileStamp, len(ocShortcuts))
 	if guiExe != "" {
 		if st, ok := statFileStamp(guiExe); ok {
-			if ready, _ := w.isStableChange("oc-bin:"+strings.ToLower(filepath.Clean(guiExe)), st, immediate); ready {
+			key := stampKey("oc-bin:", guiExe)
+			binStamps[key] = st
+			if ready, _ := w.isStableChange(key, st, immediate); ready {
 				changed = true
 			}
 		}
 	}
 	for _, p := range ocShortcuts {
 		if st, ok := statFileStamp(p); ok {
-			if ready, _ := w.isStableChange("oc-lnk:"+strings.ToLower(filepath.Clean(p)), st, immediate); ready {
+			key := stampKey("oc-lnk:", p)
+			lnkStamps[key] = st
+			if ready, _ := w.isStableChange(key, st, immediate); ready {
 				changed = true
 			}
 		}
@@ -353,29 +381,22 @@ func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, logf func(
 		return false
 	}
 
+	patchedSC := 0
 	if w.selfExe != "" {
 		_, _ = patcher.ConfigureOpenCode(w.dataDir, w.selfExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort))
 		if w.patchSCFn != nil {
-			cnt := w.patchSCFn(w.dataDir, w.selfExe, false, true)
-			if cnt > 0 && logf != nil {
-				logf("PATCH", "OpenCode обновлён — ярлыки (%d) и CLI-обёртки восстановлены", cnt)
+			patchedSC = w.patchSCFn(w.dataDir, w.selfExe, false, true)
+			if patchedSC > 0 && logf != nil {
+				logf("PATCH", "OpenCode обновлён — ярлыки (%d) и CLI-обёртки восстановлены", patchedSC)
 			}
 		}
 	}
 
-	if guiExe != "" {
-		if st, ok := statFileStamp(guiExe); ok {
-			key := "oc-bin:" + strings.ToLower(filepath.Clean(guiExe))
-			w.state.Files[key] = st
-			delete(w.pending, key)
-		}
-	}
-	for _, p := range ocShortcuts {
-		if st, ok := statFileStamp(p); ok {
-			key := "oc-lnk:" + strings.ToLower(filepath.Clean(p))
-			w.state.Files[key] = st
-			delete(w.pending, key)
-		}
+	w.applyStamps(binStamps)
+	if patchedSC > 0 {
+		w.recordStamps("oc-lnk:", ocShortcuts)
+	} else {
+		w.applyStamps(lnkStamps)
 	}
 	return true
 }
@@ -385,9 +406,12 @@ func (w *appWatcher) checkBrowserPAC(cfg config.Config, immediate bool, logf fun
 	tracked := patcher.BrowserPACTrackedShortcuts(w.dataDir)
 	needReapply := patcher.BrowserPACNeedsReapply(w.dataDir, pacURL)
 
+	lnkStamps := make(map[string]fileStamp, len(tracked))
 	for _, p := range tracked {
 		if st, ok := statFileStamp(p); ok {
-			if ready, _ := w.isStableChange("bpac-lnk:"+strings.ToLower(filepath.Clean(p)), st, immediate); ready {
+			key := stampKey("bpac-lnk:", p)
+			lnkStamps[key] = st
+			if ready, _ := w.isStableChange(key, st, immediate); ready {
 				needReapply = true
 			}
 		}
@@ -395,19 +419,19 @@ func (w *appWatcher) checkBrowserPAC(cfg config.Config, immediate bool, logf fun
 	if !needReapply {
 		return false
 	}
+	patched := false
 	if w.applyBPACFn != nil {
 		if sum, err := w.applyBPACFn(w.dataDir, pacURL); err == nil && sum.Active {
+			patched = true
 			if logf != nil {
 				logf("PATCH", "Флаги Browser PAC восстановлены (ярлыков=%d, URL=%d, автозапуск=%d)", sum.Shortcuts, sum.Handlers, sum.RunEntries)
 			}
 		}
 	}
-	for _, p := range patcher.BrowserPACTrackedShortcuts(w.dataDir) {
-		if st, ok := statFileStamp(p); ok {
-			key := "bpac-lnk:" + strings.ToLower(filepath.Clean(p))
-			w.state.Files[key] = st
-			delete(w.pending, key)
-		}
+	if patched {
+		w.recordStamps("bpac-lnk:", patcher.BrowserPACTrackedShortcuts(w.dataDir))
+	} else {
+		w.applyStamps(lnkStamps)
 	}
 	return true
 }

@@ -65,6 +65,9 @@ const (
 	idCheckUpd   = 110
 	idApplyUpd   = 111
 	idExit       = 112
+
+	failedNodeTTL    = 5 * time.Minute
+	happScanCooldown = 2 * time.Minute
 )
 
 var (
@@ -140,30 +143,38 @@ type notifyIconDataW struct {
 }
 
 type Service struct {
-	dataDir      string
-	selfExe      string
-	token        string
-	cfg          config.Config
-	mgr          *engine.Manager
-	pacSrv       *pac.Server
-	logs         *LogBuffer
-	watcher      *appWatcher
-	startedAt    time.Time
-	hwnd         atomic.Uintptr
-	hIcon        uintptr
-	iconRemoved  atomic.Bool
-	paused       atomic.Bool
-	mu           sync.Mutex
-	recoverMu    sync.Mutex
-	activeInfo   string
-	lastPACState string
-	lastCheckAt  string
-	lastCheckOk  bool
-	availUpd     *updater.ReleaseInfo
-	stopCh       chan struct{}
+	dataDir         string
+	selfExe         string
+	token           string
+	cfg             config.Config
+	mgr             *engine.Manager
+	pacSrv          *pac.Server
+	logs            *LogBuffer
+	watcher         *appWatcher
+	startedAt       time.Time
+	hwnd            atomic.Uintptr
+	hIcon           uintptr
+	iconRemoved     atomic.Bool
+	paused          atomic.Bool
+	watchInFlight   atomic.Bool
+	mu              sync.Mutex
+	recoverMu       sync.Mutex
+	activeInfo      string
+	lastPACState    string
+	lastCheckAt     string
+	lastCheckOk     bool
+	availUpd        *updater.ReleaseInfo
+	failedNodes     map[string]time.Time
+	recoverFailures int
+	lastRecoverFail time.Time
+	lastHappScanAt  time.Time
+	stopCh          chan struct{}
+	stopOnce        sync.Once
+	probeVlessFn    func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
+	findHappFn      func(...string) happ.HappDiscovery
 }
 
-var activeService *Service
+var activeService atomic.Pointer[Service]
 
 func Run(selfExe string) error {
 	runtime.LockOSThread()
@@ -171,11 +182,11 @@ func Run(selfExe string) error {
 
 	mutName, _ := windows.UTF16PtrFromString(`Local\GravProxyTrayMutex`)
 	hMut, err := windows.CreateMutex(nil, false, mutName)
-	if err == nil {
+	if hMut != 0 {
 		defer windows.CloseHandle(hMut)
-		if windows.GetLastError() == windows.ERROR_ALREADY_EXISTS {
-			return nil
-		}
+	}
+	if err == windows.ERROR_ALREADY_EXISTS {
+		return nil
 	}
 
 	if patcher.StopLegacyAgProxyProcesses() > 0 {
@@ -198,17 +209,19 @@ func Run(selfExe string) error {
 	}
 
 	svc := &Service{
-		dataDir:   dataDir,
-		selfExe:   selfExe,
-		token:     tok,
-		cfg:       cfg,
-		mgr:       engine.NewManager(),
-		logs:      NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
-		watcher:   newAppWatcher(dataDir, selfExe),
-		startedAt: time.Now(),
-		stopCh:    make(chan struct{}),
+		dataDir:     dataDir,
+		selfExe:     selfExe,
+		token:       tok,
+		cfg:         cfg,
+		mgr:         engine.NewManager(),
+		logs:        NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
+		watcher:     newAppWatcher(dataDir, selfExe),
+		startedAt:   time.Now(),
+		failedNodes: make(map[string]time.Time),
+		stopCh:      make(chan struct{}),
 	}
-	activeService = svc
+	activeService.Store(svc)
+	defer activeService.Store(nil)
 
 	if err := svc.startProxyFromConfig(); err != nil {
 		svc.setActiveInfo("Ошибка старта: " + err.Error())
@@ -265,6 +278,9 @@ func Run(selfExe string) error {
 			c, _, _ := config.Load()
 			svc.mu.Lock()
 			svc.cfg = c
+			svc.failedNodes = make(map[string]time.Time)
+			svc.recoverFailures = 0
+			svc.lastRecoverFail = time.Time{}
 			svc.mu.Unlock()
 			if err := svc.startProxyFromConfig(); err != nil {
 				svc.logf("ERR", "Ошибка перезагрузки: %v", err)
@@ -332,9 +348,97 @@ func (s *Service) startProxyFromConfig() error {
 	return nil
 }
 
+func (s *Service) probeVless(ctx context.Context, nodes []happ.Endpoint) ([]engine.VlessProbeResult, error) {
+	if s.probeVlessFn != nil {
+		return s.probeVlessFn(ctx, nodes)
+	}
+	return engine.ProbeVlessNodes(ctx, nodes)
+}
+
+func (s *Service) findHapp() happ.HappDiscovery {
+	if s.findHappFn != nil {
+		return s.findHappFn()
+	}
+	return happ.FindHappConfig()
+}
+
+func (s *Service) pruneFailedNodesLocked(now time.Time) {
+	for k, ts := range s.failedNodes {
+		if now.Sub(ts) >= failedNodeTTL {
+			delete(s.failedNodes, k)
+		}
+	}
+}
+
+func (s *Service) markNodeFailed(raw string) {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.failedNodes == nil {
+		s.failedNodes = make(map[string]time.Time)
+	}
+	s.pruneFailedNodesLocked(now)
+	s.failedNodes[key] = now
+	s.mu.Unlock()
+}
+
+func (s *Service) activeFailedNodes() map[string]bool {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.failedNodes) == 0 {
+		return nil
+	}
+	s.pruneFailedNodesLocked(now)
+	if len(s.failedNodes) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(s.failedNodes))
+	for k := range s.failedNodes {
+		out[k] = true
+	}
+	return out
+}
+
+func (s *Service) resetRecoverBackoff() {
+	s.mu.Lock()
+	s.recoverFailures = 0
+	s.lastRecoverFail = time.Time{}
+	s.mu.Unlock()
+}
+
+func recoverBackoff(failures int) time.Duration {
+	if failures <= 0 {
+		return 0
+	}
+	d := 15 * time.Second
+	for i := 1; i < failures && d < 120*time.Second; i++ {
+		d *= 2
+	}
+	if d > 120*time.Second {
+		d = 120 * time.Second
+	}
+	return d
+}
+
 func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (happ.Endpoint, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	failed := s.activeFailedNodes()
+	isExcluded := func(raw string) bool {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			return false
+		}
+		if exclude != "" && r == exclude {
+			return true
+		}
+		return failed[r]
+	}
 
 	switch c.Mode {
 	case "smartdns":
@@ -362,30 +466,27 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 
 	default:
 		if exclude == "" && strings.TrimSpace(c.EndpointURL) != "" {
-			if ep, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok {
+			if ep, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok && !failed[ep.Raw] {
 				return ep, nil
 			}
 		}
 		if strings.TrimSpace(c.SubscriptionURL) != "" {
 			sub := happ.FetchSubscriptionDetailed(ctx, c.SubscriptionURL)
 			if len(sub.Nodes) > 0 {
-				probes, err := engine.ProbeVlessNodes(ctx, sub.Nodes)
+				probes, err := s.probeVless(ctx, sub.Nodes)
 				if err == nil && len(probes) > 0 {
 					var chosen *engine.VlessProbeResult
 					for i := range probes {
 						if !probes[i].Reachable {
 							continue
 						}
-						if exclude == "" || probes[i].Endpoint.Raw != exclude {
+						if !isExcluded(probes[i].Endpoint.Raw) {
 							chosen = &probes[i]
 							break
 						}
 					}
-					if chosen == nil && probes[0].Reachable {
-						chosen = &probes[0]
-					}
 					if chosen != nil {
-						if exclude != "" && chosen.Endpoint.Raw != c.EndpointURL {
+						if (exclude != "" || failed[c.EndpointURL]) && chosen.Endpoint.Raw != c.EndpointURL {
 							c.EndpointURL = chosen.Endpoint.Raw
 							_ = config.SaveToDir(s.dataDir, c)
 							s.mu.Lock()
@@ -397,21 +498,20 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 				}
 			}
 		}
-		if exclude != "" && strings.TrimSpace(c.EndpointURL) != "" {
-			if ep, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok {
-				return ep, nil
-			}
-		}
-		disc := happ.FindHappConfig()
+		disc := s.findHapp()
 		if disc.EndpointURL != "" {
-			if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok {
+			if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok && !isExcluded(ep.Raw) {
 				return ep, nil
 			}
 		} else if disc.SubURL != "" {
 			sub := happ.FetchSubscriptionDetailed(ctx, disc.SubURL)
 			if len(sub.Nodes) > 0 {
-				if probes, err := engine.ProbeVlessNodes(ctx, sub.Nodes); err == nil && len(probes) > 0 && probes[0].Reachable {
-					return probes[0].Endpoint, nil
+				if probes, err := s.probeVless(ctx, sub.Nodes); err == nil && len(probes) > 0 {
+					for i := range probes {
+						if probes[i].Reachable && !isExcluded(probes[i].Endpoint.Raw) {
+							return probes[i].Endpoint, nil
+						}
+					}
 				}
 			}
 		}
@@ -420,8 +520,21 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 }
 
 func (s *Service) failoverOrRepick() error {
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+	err := s.failoverOrRepickLocked()
+	if err == nil {
+		s.resetRecoverBackoff()
+	}
+	return err
+}
+
+func (s *Service) failoverOrRepickLocked() error {
 	ep, _, _, _ := s.mgr.Active()
 	exclude := ep.Raw
+	if exclude != "" {
+		s.markNodeFailed(exclude)
+	}
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
@@ -432,6 +545,7 @@ func (s *Service) failoverOrRepick() error {
 		return err
 	}
 	if err := s.mgr.Start(nextEp, c.ProxyPort); err != nil {
+		s.markNodeFailed(nextEp.Raw)
 		s.logf("ERR", "Ошибка запуска узла %s: %v", nextEp.Summary(), err)
 		return err
 	}
@@ -508,7 +622,9 @@ func (s *Service) ensureBrowserPAC() bool {
 }
 
 func (s *Service) recoverProxy(reason string) {
-	s.recoverMu.Lock()
+	if !s.recoverMu.TryLock() {
+		return
+	}
 	defer s.recoverMu.Unlock()
 
 	if s.paused.Load() || !s.mgr.Running() {
@@ -516,7 +632,13 @@ func (s *Service) recoverProxy(reason string) {
 	}
 	s.mu.Lock()
 	c := s.cfg
+	fails := s.recoverFailures
+	lastFail := s.lastRecoverFail
 	s.mu.Unlock()
+
+	if backoff := recoverBackoff(fails); backoff > 0 && !lastFail.IsZero() && time.Since(lastFail) < backoff {
+		return
+	}
 
 	s.logf("NET", "%s: проверка подключения через 127.0.0.1:%d...", reason, c.ProxyPort)
 	ok, lat, detail := quickProxyCheck(c.ProxyPort)
@@ -525,27 +647,48 @@ func (s *Service) recoverProxy(reason string) {
 	s.lastCheckOk = ok
 	s.mu.Unlock()
 	if ok {
+		s.resetRecoverBackoff()
 		s.logf("OK", "%s: маршрут работает (%s, %d ms)", reason, detail, lat)
 		return
 	}
 
+	ep, _, _, _ := s.mgr.Active()
+	if ep.Raw != "" {
+		s.markNodeFailed(ep.Raw)
+	} else if strings.TrimSpace(c.EndpointURL) != "" {
+		if parsed, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok {
+			s.markNodeFailed(parsed.Raw)
+		}
+	}
+
 	s.logf("WARN", "%s: сбой подключения (%s) — переподключаю...", reason, detail)
 	if c.Mode == "vless" && strings.TrimSpace(c.SubscriptionURL) == "" {
-		if disc := happ.FindHappConfig(); disc.SubURL != "" {
-			c.SubscriptionURL = disc.SubURL
-			_ = config.SaveToDir(s.dataDir, c)
-			s.mu.Lock()
-			s.cfg = c
-			s.mu.Unlock()
-			s.logf("NET", "Подписка автоматически подхвачена из %s", disc.Source)
+		s.mu.Lock()
+		canScanHapp := s.lastHappScanAt.IsZero() || time.Since(s.lastHappScanAt) >= happScanCooldown
+		if canScanHapp {
+			s.lastHappScanAt = time.Now()
+		}
+		s.mu.Unlock()
+		if canScanHapp {
+			if disc := s.findHapp(); disc.SubURL != "" {
+				c.SubscriptionURL = disc.SubURL
+				_ = config.SaveToDir(s.dataDir, c)
+				s.mu.Lock()
+				s.cfg = c
+				s.mu.Unlock()
+				s.logf("NET", "Подписка автоматически подхвачена из %s", disc.Source)
+			}
 		}
 	}
-	if err := s.failoverOrRepick(); err != nil {
-		s.logf("WARN", "Повторный перезапуск текущего прокси...")
-		if sErr := s.startProxyFromConfig(); sErr != nil {
-			s.logf("ERR", "Восстановление не удалось: %v", sErr)
-		}
+	if err := s.failoverOrRepickLocked(); err != nil {
+		s.mu.Lock()
+		s.recoverFailures++
+		s.lastRecoverFail = time.Now()
+		s.mu.Unlock()
+		s.logf("ERR", "Восстановление не удалось: %v", err)
+		return
 	}
+	s.resetRecoverBackoff()
 }
 
 func (s *Service) backgroundLoop() {
@@ -558,18 +701,26 @@ func (s *Service) backgroundLoop() {
 	defer watchTicker.Stop()
 	defer healthTicker.Stop()
 
+	runWatchTick := func() {
+		if s.watcher == nil || !s.watchInFlight.CompareAndSwap(false, true) {
+			return
+		}
+		s.mu.Lock()
+		c := s.cfg
+		s.mu.Unlock()
+		go func(cfg config.Config) {
+			defer s.watchInFlight.Store(false)
+			s.watcher.Tick(cfg, s.logf, s.showBalloon)
+		}(c)
+	}
+
 	time.AfterFunc(6*time.Second, func() {
 		select {
 		case <-s.stopCh:
 			return
 		default:
 		}
-		if s.watcher != nil {
-			s.mu.Lock()
-			c := s.cfg
-			s.mu.Unlock()
-			s.watcher.Tick(c, s.logf, s.showBalloon)
-		}
+		runWatchTick()
 	})
 
 	lastNetFP := networkFingerprint()
@@ -583,12 +734,7 @@ func (s *Service) backgroundLoop() {
 			s.checkUpdates(false)
 			updTimer.Reset(6 * time.Hour)
 		case <-watchTicker.C:
-			if s.watcher != nil {
-				s.mu.Lock()
-				c := s.cfg
-				s.mu.Unlock()
-				go s.watcher.Tick(c, s.logf, s.showBalloon)
-			}
+			runWatchTick()
 		case <-pacTicker.C:
 			s.ensureBrowserPAC()
 			now := time.Now()
@@ -600,6 +746,9 @@ func (s *Service) backgroundLoop() {
 				lastNetFP = curFP
 			}
 			if (slept || netChanged) && !s.paused.Load() && s.mgr.Running() {
+				if netChanged {
+					s.resetRecoverBackoff()
+				}
 				why := "Смена сети"
 				if slept {
 					why = "Выход из сна"
@@ -626,7 +775,10 @@ func (s *Service) backgroundLoop() {
 func (s *Service) checkUpdates(interactive bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", s.cfg.ProxyPort)
+	s.mu.Lock()
+	port := s.cfg.ProxyPort
+	s.mu.Unlock()
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	info, err := updater.CheckLatest(ctx, config.GitHubRepo, config.AppVersion, proxyURL)
 	if err != nil {
 		if interactive {
@@ -647,6 +799,7 @@ func (s *Service) checkUpdates(interactive bool) {
 func (s *Service) runAndInstallUpdate() {
 	s.mu.Lock()
 	info := s.availUpd
+	port := s.cfg.ProxyPort
 	s.mu.Unlock()
 	if info == nil {
 		s.checkUpdates(true)
@@ -655,7 +808,7 @@ func (s *Service) runAndInstallUpdate() {
 	s.showBalloon("Обновление GravProxy", "Скачивание "+info.Tag+"...")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", s.cfg.ProxyPort)
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	dlPath, err := updater.DownloadAndVerify(ctx, info, proxyURL, 1048576, nil)
 	if err != nil {
 		s.showBalloon("Ошибка обновления", err.Error())
@@ -704,6 +857,11 @@ func (s *Service) runMessageLoop(icoPath string) error {
 		return err
 	}
 	s.hwnd.Store(hwnd)
+	select {
+	case <-s.stopCh:
+		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	default:
+	}
 	s.addTrayIcon("GravProxy v" + config.AppVersion)
 	defer s.removeTrayIcon()
 
@@ -720,7 +878,7 @@ func (s *Service) runMessageLoop(icoPath string) error {
 }
 
 func trayWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
-	s := activeService
+	s := activeService.Load()
 	switch umsg {
 	case wmAppTray:
 		switch uint32(lParam) {
@@ -901,10 +1059,10 @@ func (s *Service) removeTrayIcon() {
 }
 
 func (s *Service) shutdown() {
-	select {
-	case <-s.stopCh:
-	default:
-		close(s.stopCh)
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
 	}
 	if h := s.hwnd.Load(); h != 0 {
 		_, _, _ = procPostMessageW.Call(h, wmClose, 0, 0)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -164,5 +165,54 @@ func TestUpdaterPrefersLocalProxyAndFallsBackToDirect(t *testing.T) {
 	_ = os.Remove(outPath2)
 	if lastRoute != "direct" {
 		t.Fatalf("expected direct fallback route, got %q", lastRoute)
+	}
+}
+
+func TestStreamingSHA256BoundaryAndStatErrorNoPanic(t *testing.T) {
+	// Split MZ header across 1-byte + remaining-byte chunks to verify streaming header capture and SHA-256.
+	payload := append([]byte{'M', 'Z'}, bytes.Repeat([]byte{0xCC}, 4096)...)
+	sum := sha256.Sum256(payload)
+	hexSHA := hex.EncodeToString(sum[:])
+
+	var badMagic atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data := payload
+		if badMagic.Load() {
+			data = append([]byte{'N', 'O'}, bytes.Repeat([]byte{0xCC}, 4096)...)
+		}
+		_, _ = w.Write(data[:1])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = w.Write(data[1:])
+	}))
+	defer srv.Close()
+
+	info := &ReleaseInfo{
+		Version:        "2.0.9-test",
+		DownloadURL:    srv.URL + "/GravProxy.exe",
+		ExpectedSHA256: hexSHA,
+	}
+	outPath, err := DownloadAndVerify(context.Background(), info, "", 1024, nil)
+	if err != nil {
+		t.Fatalf("DownloadAndVerify streaming SHA-256 failed: %v", err)
+	}
+	_ = os.Remove(outPath)
+
+	badMagic.Store(true)
+	infoNoSHA := &ReleaseInfo{
+		Version:     "2.0.9-badmagic",
+		DownloadURL: srv.URL + "/GravProxy.exe",
+	}
+	if _, err := DownloadAndVerify(context.Background(), infoNoSHA, "", 1024, nil); err == nil {
+		t.Fatal("expected non-MZ payload error")
+	}
+	badMagic.Store(false)
+
+	// Missing partPath must return an error without panicking on nil FileInfo.
+	missingPart := filepath.Join(t.TempDir(), "nonexistent.exe.part")
+	finalPath := filepath.Join(t.TempDir(), "final.exe")
+	if _, err := finalizeDownloadedPart(missingPart, finalPath, info, 1024, hexSHA, [2]byte{'M', 'Z'}, 2); err == nil {
+		t.Fatal("expected os.Stat error when part file is missing")
 	}
 }

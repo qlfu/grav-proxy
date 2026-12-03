@@ -2,16 +2,19 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	xraycore "github.com/xtls/xray-core/core"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
 )
@@ -29,17 +32,15 @@ func TestBuildAndParseXrayConfigs(t *testing.T) {
 		if !NeedsXray(ep) {
 			t.Fatalf("expected NeedsXray=true for %s", raw)
 		}
-		cfgBytes, err := BuildXrayConfigJSON(ep, 28950, "error")
+		pbCfg, err := BuildXrayConfig(ep, 28950, "error")
 		if err != nil {
-			t.Fatalf("BuildXrayConfigJSON failed: %v", err)
+			t.Fatalf("BuildXrayConfig failed: %v", err)
 		}
-		if _, err := ParseXrayConfig(cfgBytes); err != nil {
-			t.Fatalf("ParseXrayConfig failed: %v\nconfig:\n%s", err, string(cfgBytes))
+		inst, err := xraycore.New(pbCfg)
+		if err != nil {
+			t.Fatalf("xraycore.New failed: %v", err)
 		}
-		var doc map[string]any
-		if err := json.Unmarshal(cfgBytes, &doc); err != nil {
-			t.Fatal(err)
-		}
+		_ = inst.Close()
 	}
 }
 
@@ -68,8 +69,28 @@ func TestManagerStartXrayAndSwitchOnSamePort(t *testing.T) {
 	if !mgr.Running() {
 		t.Fatal("expected Running()=true after xray start")
 	}
-	if err := waitPortsReady([]int{port}, 2*time.Second); err != nil {
+	if err := waitPortsReady(context.Background(), []int{port}, 2*time.Second); err != nil {
 		t.Fatalf("xray port not listening: %v", err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	}))
+	defer ts.Close()
+
+	tr, err := newProxyTransport(fmt.Sprintf("http://127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	resp, err := cli.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("HTTP proxy request through xray mixed inbound failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 through xray mixed inbound, got %d", resp.StatusCode)
 	}
 
 	if err := mgr.Start(sbEp, port); err != nil {
@@ -173,6 +194,106 @@ func TestSmartDNSRelayNoDirectLeakOnUpstreamFailure(t *testing.T) {
 	gotIP := ans.Answer[0].(*dns.A).A.String()
 	if gotIP != "203.0.113.10" {
 		t.Fatalf("leaked non-proxy IP %s instead of verified SNI-proxy 203.0.113.10", gotIP)
+	}
+}
+
+func TestManagerConcurrentStartStopAndRollback(t *testing.T) {
+	ports, err := ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ports[0]
+
+	sbEp, ok := happ.ParseProxyEndpointURL(`socks5://127.0.0.1:10808`)
+	if !ok {
+		t.Fatal("failed to parse socks5 url")
+	}
+	badEp := happ.Endpoint{Kind: happ.KindSmartDNS, IsAuto: true}
+
+	mgr := NewManager()
+	defer mgr.Stop()
+
+	if err := mgr.Start(sbEp, port); err != nil {
+		t.Fatalf("initial Start failed: %v", err)
+	}
+	if err := mgr.Start(badEp, port); err == nil {
+		t.Fatal("expected error for unresolved smartdns://auto")
+	}
+	ep, gotPort, running, _ := mgr.Active()
+	if !running || gotPort != port || ep.Raw != sbEp.Raw {
+		t.Fatalf("expected active endpoint preserved after failed Start, got running=%v port=%d ep=%q", running, gotPort, ep.Raw)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				_ = mgr.Start(sbEp, port)
+			} else {
+				mgr.Stop()
+			}
+		}(i)
+	}
+	wg.Wait()
+	mgr.Stop()
+	if mgr.Running() {
+		t.Fatal("expected Running()=false after final Stop")
+	}
+}
+
+func TestSmartDNSRelayPostCloseSafetyAndBoundedCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &SmartDNSRelay{
+		ep:         happ.Endpoint{Kind: happ.KindSmartDNS, Server: "dns.example.com", Port: 443, DNSType: "https"},
+		ctx:        ctx,
+		cancel:     cancel,
+		closed:     make(chan struct{}),
+		deadIPs:    make(map[string]struct{}),
+		cache:      make(map[string]dnsCacheEntry),
+		dohClients: make(map[string]*http.Client),
+	}
+
+	sampleIP := []net.IP{net.ParseIP("203.0.113.10").To4()}
+	for i := 0; i < maxRelayCacheEntries+50; i++ {
+		r.putCache(fmt.Sprintf("d%d.example.com", i), sampleIP)
+	}
+	r.mu.RLock()
+	cacheLen := len(r.cache)
+	r.mu.RUnlock()
+	if cacheLen > maxRelayCacheEntries {
+		t.Fatalf("expected cache bounded at %d, got %d", maxRelayCacheEntries, cacheLen)
+	}
+
+	_ = r.Close()
+	_ = r.Close()
+
+	if c := r.dohClientForIP("203.0.113.10"); c != nil {
+		t.Fatal("expected nil DoH client after Close")
+	}
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	if _, err := r.queryDoH(context.Background(), "203.0.113.10", q); err == nil {
+		t.Fatal("expected error from queryDoH after Close")
+	}
+}
+
+func TestWaitPortsReadyContextCancel(t *testing.T) {
+	ports, err := ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err = waitPortsReady(ctx, ports, 3*time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("waitPortsReady took too long on cancelled ctx: %v", time.Since(start))
 	}
 }
 

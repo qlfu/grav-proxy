@@ -5,15 +5,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
+var (
+	saveMu  sync.Mutex
+	saveSeq atomic.Uint64
+)
+
 const (
-	AppVersion      = "2.0.8"
+	AppVersion      = "2.1.0"
 	GitHubRepo      = "qlfu/grav-proxy"
 	DefaultProxy    = "http://127.0.0.1:28080"
 	DefaultProxyPt  = 28080
@@ -97,7 +107,20 @@ func Load() (Config, string, error) {
 func LoadFromDir(dir string) (Config, error) {
 	cfg := Default()
 	path := filepath.Join(dir, ConfigFileName)
-	data, err := os.ReadFile(path)
+	var data []byte
+	var err error
+	for i := 0; i < 5; i++ {
+		data, err = os.ReadFile(path)
+		if err == nil {
+			break
+		}
+		var errno windows.Errno
+		if errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED) {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		break
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			cfg.applyLegacyEnvMigration()
@@ -197,6 +220,9 @@ func ReadLegacyUserEnv() (endpoint, subURL string) {
 }
 
 func SaveToDir(dir string, cfg Config) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+
 	cfg.normalize()
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -206,11 +232,36 @@ func SaveToDir(dir string, cfg Config) error {
 		return err
 	}
 	path := filepath.Join(dir, ConfigFileName)
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano()+int64(saveSeq.Add(1)))
 	if err := os.WriteFile(tmp, append(data, '\n'), 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPtr, err := windows.UTF16PtrFromString(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	dstPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	flags := uint32(windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH)
+	var mvErr error
+	for i := 0; i < 5; i++ {
+		mvErr = windows.MoveFileEx(tmpPtr, dstPtr, flags)
+		if mvErr == nil {
+			return nil
+		}
+		var errno windows.Errno
+		if errors.As(mvErr, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED) {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	_ = os.Remove(tmp)
+	return mvErr
 }
 
 func EnsureControlToken(dir string) (string, error) {

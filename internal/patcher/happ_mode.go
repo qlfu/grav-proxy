@@ -2,6 +2,7 @@ package patcher
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,63 +164,59 @@ func restoreHappSettingsAtKey(advKeyPath, dataDir string) (bool, error) {
 	bakPath := filepath.Join(dataDir, happBackupFile)
 	raw, err := os.ReadFile(bakPath)
 	if err != nil {
-		return false, nil
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
 	var bak happModeBackup
 	if err := json.Unmarshal(raw, &bak); err != nil {
-		_ = os.Remove(bakPath)
 		return false, err
 	}
 
 	ak, err := registry.OpenKey(registry.CURRENT_USER, advKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
-		_ = os.Remove(bakPath)
-		return false, nil
+		return false, err
 	}
 	defer ak.Close()
 
 	if bak.HadSystemProxy {
-		_ = ak.SetStringValue("systemProxy", bak.SystemProxy)
+		if err := ak.SetStringValue("systemProxy", bak.SystemProxy); err != nil {
+			return false, err
+		}
 	} else {
-		_ = ak.DeleteValue("systemProxy")
+		if err := ak.DeleteValue("systemProxy"); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return false, err
+		}
 	}
 	if bak.HadTun {
-		_ = ak.SetStringValue("tun", bak.Tun)
+		if err := ak.SetStringValue("tun", bak.Tun); err != nil {
+			return false, err
+		}
 	} else {
-		_ = ak.DeleteValue("tun")
+		if err := ak.DeleteValue("tun"); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return false, err
+		}
 	}
 
-	_ = os.Remove(bakPath)
+	if err := os.Remove(bakPath); err != nil && !os.IsNotExist(err) {
+		return true, err
+	}
 	return true, nil
 }
 
 func findRunningHappExe() (string, []uint32) {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return "", nil
-	}
-	defer windows.CloseHandle(snap)
-
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if err := windows.Process32First(snap, &pe); err != nil {
-		return "", nil
-	}
-
 	var exePath string
 	var pids []uint32
-	for {
-		name := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
-		if name == "happ.exe" && pe.ProcessID != 0 {
+	enumProcesses(func(pid, _ uint32, name string) bool {
+		if name == "happ.exe" && pid != 0 {
 			if exePath == "" {
-				exePath = queryProcessImagePath(pe.ProcessID)
+				exePath = queryProcessImagePath(pid)
 			}
-			pids = append(pids, pe.ProcessID)
+			pids = append(pids, pid)
 		}
-		if err := windows.Process32Next(snap, &pe); err != nil {
-			break
-		}
-	}
+		return true
+	})
 	return exePath, pids
 }
 
@@ -232,21 +229,24 @@ func stopHappGUI(pids []uint32) {
 		pidSet[p] = struct{}{}
 	}
 	var hwnds []uintptr
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	enumTopLevelWindows(func(hwnd uintptr) bool {
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 		if _, ok := pidSet[pid]; ok {
 			hwnds = append(hwnds, hwnd)
 		}
-		return 1
+		return true
 	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
 	for _, h := range hwnds {
 		_, _, _ = procPostMessageW.Call(h, happWMClose, 0, 0)
 	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
 	for _, pid := range pids {
-		if !waitProcessExit(pid, 1500*time.Millisecond) {
-			_ = terminatePID(pid)
+		rem := time.Until(deadline)
+		if rem > 0 && waitProcessExit(pid, rem) {
+			continue
+		}
+		if terminatePID(pid) {
 			_ = waitProcessExit(pid, 1000*time.Millisecond)
 		}
 	}

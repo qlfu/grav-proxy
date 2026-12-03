@@ -1,17 +1,17 @@
 package patcher
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unsafe"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
-	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -217,14 +217,23 @@ func collectBrowserShortcuts(extraDirs ...string) []string {
 	return out
 }
 
-func loadBrowserPACBackup(dataDir string) browserPACBackup {
+func loadBrowserPACBackup(dataDir string) (browserPACBackup, error) {
 	var b browserPACBackup
 	raw, err := os.ReadFile(filepath.Join(dataDir, browserPACBackupFile))
 	if err != nil {
-		return b
+		if os.IsNotExist(err) {
+			return b, nil
+		}
+		return b, err
 	}
-	_ = json.Unmarshal(raw, &b)
-	return b
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
+	if len(raw) == 0 {
+		return b, nil
+	}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return browserPACBackup{}, err
+	}
+	return b, nil
 }
 
 func saveBrowserPACBackup(dataDir string, b browserPACBackup) error {
@@ -247,7 +256,10 @@ func applyBrowserPACFlagsIn(dataDir, pacURL string, touchRegistry bool, extraSho
 		return BrowserPACSummary{}, fmt.Errorf("pacURL is empty")
 	}
 
-	bak := loadBrowserPACBackup(dataDir)
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil {
+		return BrowserPACSummary{}, err
+	}
 	bak.PACURL = pacURL
 
 	scMap := make(map[string]BrowserPACShortcutBackup, len(bak.Shortcuts))
@@ -394,55 +406,107 @@ func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 	if _, err := os.Stat(bakPath); os.IsNotExist(err) {
 		return BrowserPACSummary{}, nil
 	}
-	bak := loadBrowserPACBackup(dataDir)
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil {
+		return BrowserPACSummary{}, err
+	}
 	var sum BrowserPACSummary
+	var firstErr error
+	recordErr := func(e error) {
+		if e != nil && firstErr == nil {
+			firstErr = e
+		}
+	}
 
+	var remShortcuts []BrowserPACShortcutBackup
 	if len(bak.Shortcuts) > 0 {
-		_ = withWScriptShell(func(wshell *ole.IDispatch) error {
-			for _, s := range bak.Shortcuts {
+		restoredIdx := make(map[int]bool, len(bak.Shortcuts))
+		wErr := withWScriptShell(func(wshell *ole.IDispatch) error {
+			for i, s := range bak.Shortcuts {
+				if _, statErr := os.Stat(s.ShortcutPath); os.IsNotExist(statErr) {
+					restoredIdx[i] = true
+					continue
+				}
 				if !isFileWritable(s.ShortcutPath) {
+					recordErr(fmt.Errorf("shortcut not writable: %s", s.ShortcutPath))
 					continue
 				}
 				scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", s.ShortcutPath)
 				if err != nil {
+					recordErr(err)
 					continue
 				}
 				sc := scVar.ToIDispatch()
 				_, _ = oleutil.PutProperty(sc, "Arguments", s.Arguments)
-				if _, saveErr := oleutil.CallMethod(sc, "Save"); saveErr == nil {
-					sum.Shortcuts++
-				}
+				_, saveErr := oleutil.CallMethod(sc, "Save")
 				sc.Release()
+				if saveErr != nil {
+					recordErr(saveErr)
+					continue
+				}
+				restoredIdx[i] = true
+				sum.Shortcuts++
 			}
 			return nil
 		})
+		recordErr(wErr)
+		for i, s := range bak.Shortcuts {
+			if !restoredIdx[i] {
+				remShortcuts = append(remShortcuts, s)
+			}
+		}
 	}
 
+	var remHandlers []BrowserPACHandlerBackup
 	for _, h := range bak.Handlers {
 		if h.HadHKCU {
-			if writeHKCUProgIDCommand(h.ProgID, h.OrigCmd) == nil {
+			if err := writeHKCUProgIDCommand(h.ProgID, h.OrigCmd); err == nil {
 				sum.Handlers++
+			} else {
+				recordErr(err)
+				remHandlers = append(remHandlers, h)
 			}
 		} else {
-			if deleteHKCUProgIDCommand(h.ProgID) {
+			if err := deleteHKCUProgIDCommand(h.ProgID); err == nil {
 				sum.Handlers++
+			} else {
+				recordErr(err)
+				remHandlers = append(remHandlers, h)
 			}
 		}
 	}
 
+	var remRuns []BrowserPACRunBackup
 	if len(bak.RunEntries) > 0 {
-		if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE); err == nil {
-			defer k.Close()
+		k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+		if err != nil {
+			recordErr(err)
+			remRuns = append(remRuns, bak.RunEntries...)
+		} else {
 			for _, r := range bak.RunEntries {
-				if k.SetStringValue(r.ValueName, r.OrigCmd) == nil {
+				if err := k.SetStringValue(r.ValueName, r.OrigCmd); err == nil {
 					sum.RunEntries++
+				} else {
+					recordErr(err)
+					remRuns = append(remRuns, r)
 				}
 			}
+			_ = k.Close()
 		}
 	}
 
-	_ = os.Remove(bakPath)
-	return sum, nil
+	if len(remShortcuts) == 0 && len(remHandlers) == 0 && len(remRuns) == 0 {
+		_ = os.Remove(bakPath)
+		return sum, nil
+	}
+
+	bak.Shortcuts = remShortcuts
+	bak.Handlers = remHandlers
+	bak.RunEntries = remRuns
+	if saveErr := saveBrowserPACBackup(dataDir, bak); saveErr != nil {
+		recordErr(saveErr)
+	}
+	return sum, firstErr
 }
 
 func QueryBrowserPACState(dataDir string) BrowserPACSummary {
@@ -452,7 +516,10 @@ func QueryBrowserPACState(dataDir string) BrowserPACSummary {
 	if _, err := os.Stat(filepath.Join(dataDir, browserPACBackupFile)); err != nil {
 		return BrowserPACSummary{}
 	}
-	bak := loadBrowserPACBackup(dataDir)
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil {
+		return BrowserPACSummary{}
+	}
 	return BrowserPACSummary{
 		Shortcuts:  len(bak.Shortcuts),
 		Handlers:   len(bak.Handlers),
@@ -518,20 +585,20 @@ func writeHKCUProgIDCommand(progID, cmd string) error {
 	return k.SetStringValue("", cmd)
 }
 
-func deleteHKCUProgIDCommand(progID string) bool {
+func deleteHKCUProgIDCommand(progID string) error {
 	base := fmt.Sprintf(`Software\Classes\%s`, progID)
-	deleted := false
+	cmdSub := base + `\shell\open\command`
+	if err := registry.DeleteKey(registry.CURRENT_USER, cmdSub); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
 	for _, sub := range []string{
-		base + `\shell\open\command`,
 		base + `\shell\open`,
 		base + `\shell`,
 		base,
 	} {
-		if err := registry.DeleteKey(registry.CURRENT_USER, sub); err == nil {
-			deleted = true
-		}
+		_ = registry.DeleteKey(registry.CURRENT_USER, sub)
 	}
-	return deleted
+	return nil
 }
 
 func IsAnyProcessRunning(names ...string) bool {
@@ -542,27 +609,15 @@ func IsAnyProcessRunning(names ...string) bool {
 	for _, n := range names {
 		want[strings.ToLower(strings.TrimSpace(n))] = true
 	}
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(snap)
-
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if err := windows.Process32First(snap, &pe); err != nil {
-		return false
-	}
-	for {
-		exe := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+	found := false
+	enumProcesses(func(_, _ uint32, exe string) bool {
 		if want[exe] {
-			return true
+			found = true
+			return false
 		}
-		if err := windows.Process32Next(snap, &pe); err != nil {
-			break
-		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func IsAnyChromiumBrowserRunning() bool {
@@ -570,7 +625,10 @@ func IsAnyChromiumBrowserRunning() bool {
 }
 
 func BrowserPACTrackedShortcuts(dataDir string) []string {
-	bak := loadBrowserPACBackup(dataDir)
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil {
+		return nil
+	}
 	out := make([]string, 0, len(bak.Shortcuts))
 	for _, s := range bak.Shortcuts {
 		if strings.TrimSpace(s.ShortcutPath) != "" {
@@ -584,8 +642,8 @@ func BrowserPACNeedsReapply(dataDir, pacURL string) bool {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(pacURL) == "" {
 		return false
 	}
-	bak := loadBrowserPACBackup(dataDir)
-	if len(bak.Shortcuts) == 0 && len(bak.RunEntries) == 0 {
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil || (len(bak.Shortcuts) == 0 && len(bak.RunEntries) == 0) {
 		return false
 	}
 	if len(bak.RunEntries) > 0 {

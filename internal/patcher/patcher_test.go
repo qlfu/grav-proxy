@@ -287,3 +287,82 @@ func TestGUIPidFileLifecycle(t *testing.T) {
 		t.Fatalf("expected pid file to be removed, err=%v", err)
 	}
 }
+
+func TestEnumTopLevelWindowsReuse(t *testing.T) {
+	cbBefore := enumWindowsCB
+	for i := 0; i < 3; i++ {
+		seen := 0
+		enumTopLevelWindows(func(hwnd uintptr) bool {
+			seen++
+			return seen < 2
+		})
+	}
+	if enumWindowsCB != cbBefore {
+		t.Fatal("enumWindowsCB changed across calls")
+	}
+	if enumWindowsHandler != nil {
+		t.Fatal("enumWindowsHandler must be cleared after enumTopLevelWindows returns")
+	}
+}
+
+func TestRemoveClaudeDesktopProxyCustomPort(t *testing.T) {
+	tmp := t.TempDir()
+	localApp := filepath.Join(tmp, "Local")
+	dataDir := filepath.Join(tmp, "Data")
+	_ = os.MkdirAll(localApp, 0755)
+
+	if _, err := ConfigureClaudeDesktop(dataDir, localApp, ClaudeOptions{
+		ProxyURL: "http://127.0.0.1:38080",
+	}); err != nil {
+		t.Fatalf("ConfigureClaudeDesktop custom port failed: %v", err)
+	}
+
+	removed, err := RemoveClaudeDesktopProxy(localApp)
+	if err != nil || removed != 1 {
+		t.Fatalf("expected 1 removed custom-port profile, got %d err=%v", removed, err)
+	}
+
+	// Non-loopback external proxy must not be removed.
+	if _, err := ConfigureClaudeDesktop(dataDir, localApp, ClaudeOptions{
+		ProxyURL: "https://corp.example.com:8443",
+	}); err != nil {
+		t.Fatalf("ConfigureClaudeDesktop external proxy failed: %v", err)
+	}
+	removedExt, err := RemoveClaudeDesktopProxy(localApp)
+	if err != nil || removedExt != 0 {
+		t.Fatalf("expected 0 removed for external proxy, got %d err=%v", removedExt, err)
+	}
+}
+
+func TestCorruptBackupManifestAndUnreadableOrigBak(t *testing.T) {
+	dataDir := t.TempDir()
+	backupsDir := filepath.Join(dataDir, "backups")
+	if err := os.MkdirAll(backupsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(backupsDir, "manifest.json")
+	corrupt := []byte("{bad json")
+	if err := os.WriteFile(manifestPath, corrupt, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	appDir := t.TempDir()
+	exePath := filepath.Join(appDir, "language_server.exe")
+	_ = os.WriteFile(exePath, []byte("ineligible"), 0644)
+
+	patched, _, errs := PatchAntigravityBinaries(dataDir, []string{appDir})
+	if patched != 0 || len(errs) == 0 {
+		t.Fatalf("expected manifest error without patching, got patched=%d errs=%v", patched, errs)
+	}
+	after, _ := os.ReadFile(manifestPath)
+	if !bytes.Equal(after, corrupt) {
+		t.Fatalf("corrupt manifest.json was overwritten: %q", after)
+	}
+
+	// Valid manifest pointing to missing .orig.bak must report an error on restore.
+	_ = os.WriteFile(manifestPath, []byte(`[{"OriginalPath":"`+strings.ReplaceAll(exePath, `\`, `\\`)+`","BackupFile":"missing.orig.bak","OriginalSha256":"abc"}]`), 0644)
+	restored, rErrs := RestoreAntigravityBinaries(dataDir)
+	if restored != 0 || len(rErrs) == 0 {
+		t.Fatalf("expected restore error for missing .orig.bak, got restored=%d errs=%v", restored, rErrs)
+	}
+}

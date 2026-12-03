@@ -2,6 +2,29 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.1.0` — Deep Refactoring, 39% Smaller Binary, Faster Probing & Reliability Hardening
+
+- **38.9% smaller single binary (`52.79 MB` → `32.28 MB`, `-346` Go packages)**:
+  - Replaced `sing-box/include` in `internal/engine/engine.go` with a minimal explicit `minimalSingBoxContext` registry (only `mixed`, `direct`/`vless`/`socks`/`http`, and `local`/`udp`/`https`/`tls` DNS — dropping `tun`, `gvisor`, `wintun`, `tor`, `ssh`, `wireguard`, `tailscale`, `quic`, `vmess`, `trojan`, and `shadowsocks`).
+  - Removed `xray-core/infra/conf/serial` and `app/dns` in `internal/engine/xray.go`, constructing Xray `XHTTP` / `Reality` / `TLS` configs directly via protobuf (`BuildXrayConfig`), and dropped the `with_quic` build tag (only `-tags "with_utls"` is needed).
+- **Faster node probing & core engine resilience (`internal/engine`)**:
+  - Serialized `Manager.Start`/`Stop` via `opMu` with automatic rollback to the previous active endpoint if switching on the same port fails.
+  - Parallelized 4-URL probes in `probeOneSmartDNS`, made `waitPortsReady` concurrent and context-aware, and unified batch probing (`probeNodeBatch`) with early cancellation of slow probes once 3 rank-5 clean nodes are found.
+  - Hardened `SmartDNSRelay` with `closeOnce` + context cancellation, post-`Close()` DoH client creation guards, bounded cache (`2048` entries with eviction), and throttled (45s) background SNI-proxy pool refresh on upstream failures.
+- **Tray, failover & discovery hardening (`internal/tray`, `internal/happ`)**:
+  - Fixed single-instance `CreateMutex` check (`ERROR_ALREADY_EXISTS`), `stopOnce`, early-shutdown wakeup race, and switched `activeService` to `atomic.Pointer`.
+  - Serialized `failoverOrRepick` / `recoverProxy` (`recoverMu` + `TryLock`), added exponential failure backoff (`15s → 30s → 60s → 120s`), 5-minute TTL blacklist for failed nodes (eliminating A↔B ping-pong), 2-minute rate limiting on `FindHappConfig`, and `watchInFlight` guard for `appwatch`.
+  - Serialized log file rotation (`fileMu`), disabled redirects with `generate_204` fallback in `quickProxyCheck`, and sped up `happ.go` with concurrent local port probing (excluding `:28080`) and parsed-node caching.
+- **PAC, patcher, updater & atomic config (`internal/pac`, `internal/patcher`, `internal/updater`, `internal/config`)**:
+  - Fixed the `go vet` `unsafe.Pointer` warning in WinINet PAC (`runtime.Pinner`/`KeepAlive`), cached pre-built `[]byte` PAC scripts, and added explicit `http.Server` timeouts.
+  - Eliminated 4 permanent `syscall.NewCallback` handle leaks via shared `enumTopLevelWindows`, unified process snapshotting (`enumProcesses`), and propagated JSON backup parse errors so corrupt backups are never silently overwritten.
+  - Fixed a potential nil-pointer panic in `updater.go` and switched SHA-256 + `MZ` header checks to streaming `io.MultiWriter`; made `config.SaveToDir` atomic via temp file + `MoveFileEx` with sharing-violation retries.
+- **App controller, CLI & frontend UI (`app.go`, `main.go`, `frontend/`)**:
+  - Fixed `liveStreamLoop` startup race (`uiReady`), deduplicated config loads and `status:live` emissions, reused a single keep-alive `trayClient`, fixed `SaveTheme` creating `config.json` before install, cleared stale `SubscriptionURL` on mode switches, reloaded tray when `BrowserPAC` changes in `Repatch`, added `.old.*` startup cleanup, and fixed `--cli test` exit codes and `--cli repatch` component flags.
+  - Added inline **Pause / Resume** button in the GUI sidebar, upgraded `appendLog` to array + `requestAnimationFrame` coalescing, and guarded all async buttons against double-clicks and unhandled errors.
+
+---
+
 ## `v2.0.8` — Automatic App-Update Repatching & GitHub Proxy Routing
 
 - **Background update watcher & auto-repatch (`internal/tray/appwatch.go`)**:

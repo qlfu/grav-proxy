@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParseVlessRealityGRPC(t *testing.T) {
@@ -126,5 +128,55 @@ func TestFetchSubscriptionCookieRedirect(t *testing.T) {
 			t.Fatalf("live subscription fetch failed: %+v", liveRes)
 		}
 		t.Logf("live subscription via=%s nodes=%d", liveRes.Via, len(liveRes.Nodes))
+	}
+}
+
+func TestSharedHelpersFormatHostParsePortAndAppDataDirs(t *testing.T) {
+	if got := formatHostURI("de.example.com"); got != "de.example.com" {
+		t.Fatalf("formatHostURI domain = %q", got)
+	}
+	if got := formatHostURI("2001:db8::1"); got != "[2001:db8::1]" {
+		t.Fatalf("formatHostURI ipv6 = %q", got)
+	}
+	if got := formatHostURI("[2001:db8::1]"); got != "[2001:db8::1]" {
+		t.Fatalf("formatHostURI bracketed ipv6 = %q", got)
+	}
+
+	if p, ok := parsePort("", 443); !ok || p != 443 {
+		t.Fatalf("parsePort empty default = (%d, %v)", p, ok)
+	}
+	if _, ok := parsePort("", 0); ok {
+		t.Fatal("parsePort empty with invalid default must fail")
+	}
+	if p, ok := parsePort("8443", 443); !ok || p != 8443 {
+		t.Fatalf("parsePort explicit = (%d, %v)", p, ok)
+	}
+	if _, ok := parsePort("70000", 443); ok {
+		t.Fatal("parsePort out of range must fail")
+	}
+
+	d1 := filepath.Join(t.TempDir(), "Local")
+	t.Setenv("LOCALAPPDATA", d1)
+	t.Setenv("APPDATA", d1)
+	dirs := appDataDirs()
+	if len(dirs) != 1 || dirs[0] != d1 {
+		t.Fatalf("expected deduplicated appDataDirs [%q], got %v", d1, dirs)
+	}
+}
+
+func TestFetchSubscriptionDetailedSingleNodeFast(t *testing.T) {
+	raw := "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?security=tls#SingleNode"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(raw))
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	res := FetchSubscriptionDetailed(context.Background(), srv.URL)
+	if res.Error != "" || len(res.Nodes) != 1 || res.Nodes[0].Server != "de.example.com" {
+		t.Fatalf("unexpected single-node subscription result: %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected concurrent port probing + fast fetch <2s, took %v", elapsed)
 	}
 }

@@ -187,3 +187,42 @@ func TestClassifySystemPACState(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedPACScriptAndSetCustomDomains(t *testing.T) {
+	active := true
+	s := NewServer(0, "127.0.0.1", 28080, "tok", func() bool { return active }, ControlHooks{})
+	h := s.Handler()
+
+	fetchPAC := func() string {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/proxy.pac", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /proxy.pac status = %d", w.Code)
+		}
+		return w.Body.String()
+	}
+
+	initial := fetchPAC()
+	if strings.Contains(initial, "custom-ai.example") {
+		t.Fatal("unexpected custom domain before SetCustomDomains")
+	}
+
+	s.SetCustomDomains([]string{"custom-ai.example"})
+	updated := fetchPAC()
+	if !strings.Contains(updated, "custom-ai.example") {
+		t.Fatalf("expected cached PAC script to include custom domain after SetCustomDomains")
+	}
+
+	active = false
+	inactive := fetchPAC()
+	if strings.Contains(inactive, "custom-ai.example") || strings.Contains(inactive, "28080") {
+		t.Fatalf("expected inactive cached PAC script to return DIRECT only, got %q", inactive)
+	}
+
+	s.SetCustomDomains([]string{"second-ai.example"})
+	active = true
+	updated2 := fetchPAC()
+	if strings.Contains(updated2, "custom-ai.example") || !strings.Contains(updated2, "second-ai.example") {
+		t.Fatalf("expected cache invalidation on SetCustomDomains, got %q", updated2)
+	}
+}

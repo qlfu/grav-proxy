@@ -1,6 +1,8 @@
 package patcher
 
 import (
+	"bytes"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -135,5 +137,35 @@ func TestBrowserPACShortcutRoundTrip(t *testing.T) {
 	}
 	if stAfter := QueryBrowserPACState(dataDir); stAfter.Active {
 		t.Fatalf("expected inactive after restore, got %+v", stAfter)
+	}
+}
+
+func TestBrowserPACCorruptJSONPreservation(t *testing.T) {
+	dataDir := t.TempDir()
+	lnkDir := t.TempDir()
+	bakPath := filepath.Join(dataDir, browserPACBackupFile)
+	corrupt := []byte(`{"pacUrl": "broken`)
+	if err := os.WriteFile(bakPath, corrupt, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := loadBrowserPACBackup(dataDir); err == nil {
+		t.Fatal("expected loadBrowserPACBackup to fail on corrupt JSON")
+	}
+
+	if _, err := applyBrowserPACFlagsIn(dataDir, "http://127.0.0.1:28081/proxy.pac?v=2", false, []string{lnkDir}); err == nil {
+		t.Fatal("expected applyBrowserPACFlagsIn to fail on corrupt backup JSON")
+	}
+	afterApply, err := os.ReadFile(bakPath)
+	if err != nil || !bytes.Equal(afterApply, corrupt) {
+		t.Fatalf("corrupt backup was overwritten during apply: err=%v content=%q", err, afterApply)
+	}
+
+	if _, err := RestoreBrowserPACFlags(dataDir); err == nil {
+		t.Fatal("expected RestoreBrowserPACFlags to fail on corrupt backup JSON")
+	}
+	afterRestore, err := os.ReadFile(bakPath)
+	if err != nil || !bytes.Equal(afterRestore, corrupt) {
+		t.Fatalf("corrupt backup was removed or modified during restore: err=%v content=%q", err, afterRestore)
 	}
 }

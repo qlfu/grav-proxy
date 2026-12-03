@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,6 +34,7 @@ var (
 
 	uuidRe                       = regexp.MustCompile(`^[a-f0-9-]{36}$`)
 	targetExeRe                  = regexp.MustCompile(`(?i)^(agy|agy-.+|language_server.*)\.exe$`)
+	localProxyURLRe              = regexp.MustCompile(`(?i)^(?:http://)?127\.0\.0\.1:(\d{1,5})/?$`)
 	user32DLL                    = windows.NewLazySystemDLL("user32.dll")
 	procSendMsgTO                = user32DLL.NewProc("SendMessageTimeoutW")
 	procEnumWindows              = user32DLL.NewProc("EnumWindows")
@@ -41,7 +43,48 @@ var (
 	procGetWindowTextW           = user32DLL.NewProc("GetWindowTextW")
 	procIsWindowVisible          = user32DLL.NewProc("IsWindowVisible")
 	procPostMessageW             = user32DLL.NewProc("PostMessageW")
+
+	enumWindowsMu      sync.Mutex
+	enumWindowsHandler func(hwnd uintptr) bool
+	enumWindowsCB      = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if enumWindowsHandler != nil && !enumWindowsHandler(hwnd) {
+			return 0
+		}
+		return 1
+	})
 )
+
+func enumTopLevelWindows(fn func(hwnd uintptr) bool) {
+	enumWindowsMu.Lock()
+	defer enumWindowsMu.Unlock()
+	enumWindowsHandler = fn
+	defer func() { enumWindowsHandler = nil }()
+	_, _, _ = procEnumWindows.Call(enumWindowsCB, 0)
+}
+
+func enumProcesses(fn func(pid, parentPID uint32, exeLower string) bool) bool {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return false
+	}
+	for {
+		exeLower := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+		if !fn(pe.ProcessID, pe.ParentProcessID, exeLower) {
+			break
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return true
+}
 
 const (
 	hwndBroadcast = 0xffff
@@ -193,7 +236,11 @@ func PatchAntigravityBinaries(dataDir string, roots []string) (patched int, alre
 	backupsDir := filepath.Join(dataDir, "backups")
 	_ = os.MkdirAll(backupsDir, 0755)
 	manifestPath := filepath.Join(backupsDir, "manifest.json")
-	manifest := loadBackupManifest(manifestPath)
+	manifest, err := loadBackupManifest(manifestPath)
+	if err != nil {
+		errList = append(errList, fmt.Sprintf("manifest.json: %v", err))
+		return 0, 0, errList
+	}
 
 	for _, path := range targets {
 		cleanupOldFiles(path)
@@ -212,8 +259,16 @@ func PatchAntigravityBinaries(dataDir string, roots []string) (patched int, alre
 		}
 
 		origSum := sha256Hex(raw)
-		manifest = upsertBackup(backupsDir, manifest, path, raw, origSum)
-		_ = saveBackupManifest(manifestPath, manifest)
+		nextManifest, bakErr := upsertBackup(backupsDir, manifest, path, raw, origSum)
+		if bakErr != nil {
+			errList = append(errList, fmt.Sprintf("%s backup: %v", filepath.Base(path), bakErr))
+			continue
+		}
+		if err := saveBackupManifest(manifestPath, nextManifest); err != nil {
+			errList = append(errList, fmt.Sprintf("manifest.json: %v", err))
+			continue
+		}
+		manifest = nextManifest
 
 		patchedBytes := append([]byte(nil), raw...)
 		patchedBytes = bytes.ReplaceAll(patchedBytes, ineligibleFrom, ineligibleTo)
@@ -230,7 +285,11 @@ func PatchAntigravityBinaries(dataDir string, roots []string) (patched int, alre
 func RestoreAntigravityBinaries(dataDir string) (restored int, errList []string) {
 	backupsDir := filepath.Join(dataDir, "backups")
 	manifestPath := filepath.Join(backupsDir, "manifest.json")
-	manifest := loadBackupManifest(manifestPath)
+	manifest, err := loadBackupManifest(manifestPath)
+	if err != nil {
+		errList = append(errList, fmt.Sprintf("manifest.json: %v", err))
+		return 0, errList
+	}
 	for _, ent := range manifest {
 		if ent.OriginalPath == "" || ent.BackupFile == "" {
 			continue
@@ -238,6 +297,7 @@ func RestoreAntigravityBinaries(dataDir string) (restored int, errList []string)
 		bakPath := filepath.Join(backupsDir, ent.BackupFile)
 		bakBytes, err := os.ReadFile(bakPath)
 		if err != nil {
+			errList = append(errList, fmt.Sprintf("%s backup: %v", filepath.Base(ent.OriginalPath), err))
 			continue
 		}
 		if _, err := os.Stat(ent.OriginalPath); os.IsNotExist(err) {
@@ -252,17 +312,23 @@ func RestoreAntigravityBinaries(dataDir string) (restored int, errList []string)
 	return restored, errList
 }
 
-func loadBackupManifest(path string) []BackupManifestEntry {
+func loadBackupManifest(path string) ([]BackupManifestEntry, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
+	if len(raw) == 0 {
+		return nil, nil
+	}
 	var list []BackupManifestEntry
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil
+		return nil, err
 	}
-	return list
+	return list, nil
 }
 
 func saveBackupManifest(path string, list []BackupManifestEntry) error {
@@ -273,7 +339,7 @@ func saveBackupManifest(path string, list []BackupManifestEntry) error {
 	return WriteFileAtomicWithRenameFallback(path, append(b, '\n'))
 }
 
-func upsertBackup(backupsDir string, list []BackupManifestEntry, origPath string, origBytes []byte, shaHex string) []BackupManifestEntry {
+func upsertBackup(backupsDir string, list []BackupManifestEntry, origPath string, origBytes []byte, shaHex string) ([]BackupManifestEntry, error) {
 	var found *BackupManifestEntry
 	for i := range list {
 		if strings.EqualFold(list[i].OriginalPath, origPath) {
@@ -288,7 +354,9 @@ func upsertBackup(backupsDir string, list []BackupManifestEntry, origPath string
 		bakName = fmt.Sprintf("%s-%s.orig.bak", filepath.Base(origPath), sha256Hex([]byte(strings.ToLower(origPath)))[:10])
 	}
 	bakPath := filepath.Join(backupsDir, bakName)
-	_ = WriteFileAtomicWithRenameFallback(bakPath, origBytes)
+	if err := WriteFileAtomicWithRenameFallback(bakPath, origBytes); err != nil {
+		return list, err
+	}
 	if found != nil {
 		found.OriginalSHA256 = shaHex
 	} else {
@@ -298,7 +366,7 @@ func upsertBackup(backupsDir string, list []BackupManifestEntry, origPath string
 			OriginalSHA256: shaHex,
 		})
 	}
-	return list
+	return list, nil
 }
 
 func ClaudeDesktopDataRoots(localAppData string) []string {
@@ -483,6 +551,15 @@ func ConfigureClaudeDesktop(dataDir, localAppData string, opts ClaudeOptions) (s
 	return fmt.Sprintf("Claude Desktop configured (%s, %s)", opts.ProxyURL, lastProviderSummary), nil
 }
 
+func isLocalProxyURL(v string) bool {
+	m := localProxyURLRe.FindStringSubmatch(strings.TrimSpace(v))
+	if len(m) != 2 {
+		return false
+	}
+	p, err := strconv.Atoi(m[1])
+	return err == nil && p >= 1 && p <= 65535
+}
+
 func RemoveClaudeDesktopProxy(localAppData string) (int, error) {
 	roots := ClaudeDesktopDataRoots(localAppData)
 	removed := 0
@@ -503,7 +580,7 @@ func RemoveClaudeDesktopProxy(localAppData string) (int, error) {
 			continue
 		}
 		pv := strings.TrimSpace(strAny(prof["egressProxyUrl"]))
-		if !strings.EqualFold(pv, "http://127.0.0.1:28080") && pv != "127.0.0.1:28080" {
+		if !isLocalProxyURL(pv) {
 			continue
 		}
 		delete(prof, "egressProxyUrl")
@@ -641,7 +718,10 @@ func PatchShortcutsInRoots(dataDir, selfExe string, roots []string, doAntigravit
 	patched := 0
 	err := withWScriptShell(func(wshell *ole.IDispatch) error {
 		bakPath := filepath.Join(dataDir, "shortcuts-backup.json")
-		backups := loadShortcutBackups(bakPath)
+		backups, err := loadShortcutBackups(bakPath)
+		if err != nil {
+			return err
+		}
 		bakMap := make(map[string]ShortcutBackup)
 		for _, b := range backups {
 			bakMap[strings.ToLower(b.ShortcutPath)] = b
@@ -707,18 +787,20 @@ func PatchShortcutsInRoots(dataDir, selfExe string, roots []string, doAntigravit
 
 func RestoreShortcuts(dataDir string) int {
 	bakPath := filepath.Join(dataDir, "shortcuts-backup.json")
-	backups := loadShortcutBackups(bakPath)
-	if len(backups) == 0 {
+	backups, err := loadShortcutBackups(bakPath)
+	if err != nil || len(backups) == 0 {
 		return 0
 	}
 	restored := 0
-	err := withWScriptShell(func(wshell *ole.IDispatch) error {
+	var remaining []ShortcutBackup
+	err = withWScriptShell(func(wshell *ole.IDispatch) error {
 		for _, b := range backups {
 			if _, err := os.Stat(b.ShortcutPath); os.IsNotExist(err) {
 				continue
 			}
 			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", b.ShortcutPath)
 			if err != nil {
+				remaining = append(remaining, b)
 				continue
 			}
 			sc := scVar.ToIDispatch()
@@ -726,8 +808,12 @@ func RestoreShortcuts(dataDir string) int {
 			_, _ = oleutil.PutProperty(sc, "Arguments", b.Arguments)
 			_, _ = oleutil.PutProperty(sc, "WorkingDirectory", b.WorkingDir)
 			_, _ = oleutil.PutProperty(sc, "IconLocation", b.IconLocation)
-			_, _ = oleutil.CallMethod(sc, "Save")
+			_, saveErr := oleutil.CallMethod(sc, "Save")
 			sc.Release()
+			if saveErr != nil {
+				remaining = append(remaining, b)
+				continue
+			}
 			restored++
 		}
 		return nil
@@ -735,7 +821,11 @@ func RestoreShortcuts(dataDir string) int {
 	if err != nil {
 		return 0
 	}
-	_ = os.Remove(bakPath)
+	if len(remaining) == 0 {
+		_ = os.Remove(bakPath)
+	} else if raw, mErr := json.MarshalIndent(remaining, "", "  "); mErr == nil {
+		_ = WriteFileAtomicWithRenameFallback(bakPath, append(raw, '\n'))
+	}
 	return restored
 }
 
@@ -836,25 +926,12 @@ func StopLegacyAgProxyProcesses() int {
 		return 0
 	}
 	legacyPrefix := strings.ToLower(filepath.Clean(legacyDir)) + `\`
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return 0
-	}
-	defer windows.CloseHandle(snap)
-
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if err := windows.Process32First(snap, &pe); err != nil {
-		return 0
-	}
-
 	selfPID := uint32(os.Getpid())
 	killed := 0
-	for {
-		if pe.ProcessID != 0 && pe.ProcessID != selfPID {
-			exeName := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+	enumProcesses(func(pid, _ uint32, exeName string) bool {
+		if pid != 0 && pid != selfPID {
 			if exeName == "proxy-tray.exe" || exeName == "sing-box-bg.exe" || exeName == "sing-box.exe" {
-				h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, pe.ProcessID)
+				h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, pid)
 				if err == nil {
 					buf := make([]uint16, 1024)
 					n := uint32(len(buf))
@@ -870,10 +947,8 @@ func StopLegacyAgProxyProcesses() int {
 				}
 			}
 		}
-		if err := windows.Process32Next(snap, &pe); err != nil {
-			break
-		}
-	}
+		return true
+	})
 	return killed
 }
 
@@ -906,21 +981,20 @@ func CloseExistingGUIInstances() int {
 
 	trayPIDs := make(map[uint32]struct{})
 	var allMatches []windowMatch
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	enumTopLevelWindows(func(hwnd uintptr) bool {
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 		if pid == 0 || pid == selfPID {
-			return 1
+			return true
 		}
 		cls := getWindowClass(hwnd)
 		if strings.EqualFold(cls, "GravProxyTrayWnd") {
 			trayPIDs[pid] = struct{}{}
-			return 1
+			return true
 		}
 		allMatches = append(allMatches, windowMatch{hwnd: hwnd, pid: pid})
-		return 1
+		return true
 	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
 
 	pids := make(map[uint32]struct{})
 	hwndsByPID := make(map[uint32][]uintptr)
@@ -983,18 +1057,17 @@ func CloseExistingGUIInstances() int {
 func StopGravProxyTrayProcesses(dataDir string) int {
 	selfPID := uint32(os.Getpid())
 	var trayMatches []windowMatch
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	enumTopLevelWindows(func(hwnd uintptr) bool {
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 		if pid == 0 || pid == selfPID {
-			return 1
+			return true
 		}
 		if strings.EqualFold(getWindowClass(hwnd), "GravProxyTrayWnd") {
 			trayMatches = append(trayMatches, windowMatch{hwnd: hwnd, pid: pid})
 		}
-		return 1
+		return true
 	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
 
 	trayPIDs := make(map[uint32]struct{})
 	for _, m := range trayMatches {
@@ -1021,35 +1094,25 @@ func StopGravProxyTrayProcesses(dataDir string) int {
 		targetExe = filepath.Clean(filepath.Join(dataDir, "GravProxy.exe"))
 	}
 
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err == nil {
-		defer windows.CloseHandle(snap)
-		var pe windows.ProcessEntry32
-		pe.Size = uint32(unsafe.Sizeof(pe))
-		if windows.Process32First(snap, &pe) == nil {
-			for {
-				if pe.ProcessID != 0 && pe.ProcessID != selfPID {
-					_, inTray := aliveTray[pe.ProcessID]
-					matchDataExe := false
-					if !inTray && targetExe != "" && strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), "GravProxy.exe") {
-						img := queryProcessImagePath(pe.ProcessID)
-						if img != "" && strings.EqualFold(filepath.Clean(img), targetExe) {
-							matchDataExe = true
-						}
-					}
-					if inTray || matchDataExe {
-						if terminatePID(pe.ProcessID) {
-							_ = waitProcessExit(pe.ProcessID, 500*time.Millisecond)
-							stopped++
-						}
-					}
+	enumProcesses(func(pid, _ uint32, exeLower string) bool {
+		if pid != 0 && pid != selfPID {
+			_, inTray := aliveTray[pid]
+			matchDataExe := false
+			if !inTray && targetExe != "" && exeLower == "gravproxy.exe" {
+				img := queryProcessImagePath(pid)
+				if img != "" && strings.EqualFold(filepath.Clean(img), targetExe) {
+					matchDataExe = true
 				}
-				if windows.Process32Next(snap, &pe) != nil {
-					break
+			}
+			if inTray || matchDataExe {
+				if terminatePID(pid) {
+					_ = waitProcessExit(pid, 500*time.Millisecond)
+					stopped++
 				}
 			}
 		}
-	}
+		return true
+	})
 	return stopped
 }
 
@@ -1226,28 +1289,8 @@ func runHidden(name string, args ...string) error {
 	return cmd.Run()
 }
 
-func ancestorPIDSet() map[uint32]struct{} {
-	selfPID := uint32(os.Getpid())
+func ancestorsFromParentMap(selfPID uint32, parentMap map[uint32]uint32) map[uint32]struct{} {
 	anc := map[uint32]struct{}{selfPID: {}}
-
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return anc
-	}
-	defer windows.CloseHandle(snap)
-
-	parentMap := make(map[uint32]uint32)
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if windows.Process32First(snap, &pe) == nil {
-		for {
-			parentMap[pe.ProcessID] = pe.ParentProcessID
-			if windows.Process32Next(snap, &pe) != nil {
-				break
-			}
-		}
-	}
-
 	cur := selfPID
 	for i := 0; i < 32; i++ {
 		p, ok := parentMap[cur]
@@ -1261,6 +1304,16 @@ func ancestorPIDSet() map[uint32]struct{} {
 		cur = p
 	}
 	return anc
+}
+
+func ancestorPIDSet() map[uint32]struct{} {
+	selfPID := uint32(os.Getpid())
+	parentMap := make(map[uint32]uint32)
+	enumProcesses(func(pid, parentPID uint32, _ string) bool {
+		parentMap[pid] = parentPID
+		return true
+	})
+	return ancestorsFromParentMap(selfPID, parentMap)
 }
 
 func matchTargetApp(exeName string, doAntigravity, doOpenCode, doClaude bool) string {
@@ -1283,51 +1336,50 @@ func StopTargetApps(doAntigravity, doOpenCode, doClaude bool) []string {
 	if !doAntigravity && !doOpenCode && !doClaude {
 		return nil
 	}
-	ancestors := ancestorPIDSet()
-
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return nil
+	type candidate struct {
+		pid   uint32
+		label string
 	}
+	parentMap := make(map[uint32]uint32)
+	var candidates []candidate
+	enumProcesses(func(pid, parentPID uint32, exeLower string) bool {
+		parentMap[pid] = parentPID
+		if pid != 0 {
+			if label := matchTargetApp(exeLower, doAntigravity, doOpenCode, doClaude); label != "" {
+				candidates = append(candidates, candidate{pid: pid, label: label})
+			}
+		}
+		return true
+	})
+
+	ancestors := ancestorsFromParentMap(uint32(os.Getpid()), parentMap)
 	matchedPIDs := make(map[uint32]string)
 	labelOrder := make([]string, 0, 3)
 	labelSeen := make(map[string]struct{})
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if windows.Process32First(snap, &pe) == nil {
-		for {
-			if pe.ProcessID != 0 {
-				if _, isAnc := ancestors[pe.ProcessID]; !isAnc {
-					if label := matchTargetApp(windows.UTF16ToString(pe.ExeFile[:]), doAntigravity, doOpenCode, doClaude); label != "" {
-						matchedPIDs[pe.ProcessID] = label
-						if _, ok := labelSeen[label]; !ok {
-							labelSeen[label] = struct{}{}
-							labelOrder = append(labelOrder, label)
-						}
-					}
-				}
-			}
-			if windows.Process32Next(snap, &pe) != nil {
-				break
-			}
+	for _, c := range candidates {
+		if _, isAnc := ancestors[c.pid]; isAnc {
+			continue
+		}
+		matchedPIDs[c.pid] = c.label
+		if _, ok := labelSeen[c.label]; !ok {
+			labelSeen[c.label] = struct{}{}
+			labelOrder = append(labelOrder, c.label)
 		}
 	}
-	_ = windows.CloseHandle(snap)
 
 	if len(matchedPIDs) == 0 {
 		return nil
 	}
 
 	var hwnds []uintptr
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	enumTopLevelWindows(func(hwnd uintptr) bool {
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 		if _, ok := matchedPIDs[pid]; ok {
 			hwnds = append(hwnds, hwnd)
 		}
-		return 1
+		return true
 	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
 	for _, h := range hwnds {
 		_, _, _ = procPostMessageW.Call(h, wmClose, 0, 0)
 	}
@@ -1389,14 +1441,23 @@ func readEntriesList(v any) []map[string]any {
 	return out
 }
 
-func loadShortcutBackups(path string) []ShortcutBackup {
+func loadShortcutBackups(path string) ([]ShortcutBackup, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
+	if len(raw) == 0 {
+		return nil, nil
 	}
 	var list []ShortcutBackup
-	_ = json.Unmarshal(raw, &list)
-	return list
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 func oleStrProp(d *ole.IDispatch, name string) string {

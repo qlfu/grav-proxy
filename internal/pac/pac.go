@@ -3,12 +3,14 @@ package pac
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,16 +174,18 @@ type ControlHooks struct {
 }
 
 type Server struct {
-	mu           sync.RWMutex
-	port         int
-	proxyHost    string
-	proxyPort    int
-	activeFn     func() bool
-	token        string
-	hooks        ControlHooks
-	ln           net.Listener
-	srv          *http.Server
-	pacCustomDom []string
+	mu                sync.RWMutex
+	port              int
+	proxyHost         string
+	proxyPort         int
+	activeFn          func() bool
+	token             string
+	hooks             ControlHooks
+	ln                net.Listener
+	srv               *http.Server
+	pacCustomDom      []string
+	cachedActivePAC   []byte
+	cachedInactivePAC []byte
 }
 
 func NewServer(port int, proxyHost string, proxyPort int, token string, activeFn func() bool, hooks ControlHooks) *Server {
@@ -194,7 +198,7 @@ func NewServer(port int, proxyHost string, proxyPort int, token string, activeFn
 	if proxyPort <= 0 {
 		proxyPort = 28080
 	}
-	return &Server{
+	s := &Server{
 		port:      port,
 		proxyHost: proxyHost,
 		proxyPort: proxyPort,
@@ -202,11 +206,19 @@ func NewServer(port int, proxyHost string, proxyPort int, token string, activeFn
 		activeFn:  activeFn,
 		hooks:     hooks,
 	}
+	s.rebuildPACCacheLocked()
+	return s
+}
+
+func (s *Server) rebuildPACCacheLocked() {
+	s.cachedActivePAC = []byte(GeneratePACScript(s.proxyHost, s.proxyPort, s.pacCustomDom, true))
+	s.cachedInactivePAC = []byte(GeneratePACScript(s.proxyHost, s.proxyPort, s.pacCustomDom, false))
 }
 
 func (s *Server) SetCustomDomains(domains []string) {
 	s.mu.Lock()
 	s.pacCustomDom = append([]string(nil), domains...)
+	s.rebuildPACCacheLocked()
 	s.mu.Unlock()
 }
 
@@ -230,6 +242,9 @@ func (s *Server) Start() error {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 	s.mu.Lock()
 	s.ln = ln
@@ -261,13 +276,15 @@ func (s *Server) Handler() http.Handler {
 			active = s.activeFn()
 		}
 		s.mu.RLock()
-		custom := append([]string(nil), s.pacCustomDom...)
+		payload := s.cachedInactivePAC
+		if active {
+			payload = s.cachedActivePAC
+		}
 		s.mu.RUnlock()
-		script := GeneratePACScript(s.proxyHost, s.proxyPort, custom, active)
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(script))
+		_, _ = w.Write(payload)
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -480,23 +497,33 @@ func EnsureSystemPAC(pacURL, dataDir string, pacPort int) (bool, error) {
 }
 
 func queryWinINetPAC() (flags uint32, autoURL string, ok bool) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+
 	opts := [2]internetPerConnOption{
 		{dwOption: internetPerConnFlags},
 		{dwOption: internetPerConnAutoConfigURL},
 	}
+	pin.Pin(&opts[0])
 	list := internetPerConnOptionList{
 		dwSize:        uint32(unsafe.Sizeof(internetPerConnOptionList{})),
 		dwOptionCount: 2,
 		pOptions:      uintptr(unsafe.Pointer(&opts[0])),
 	}
+	pin.Pin(&list)
 	bufLen := list.dwSize
+	pin.Pin(&bufLen)
 	r, _, _ := procInternetQueryOption.Call(0, internetOptionPerConnectionOption, uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&bufLen)))
+	runtime.KeepAlive(opts)
+	runtime.KeepAlive(list)
+	runtime.KeepAlive(bufLen)
 	if r == 0 {
 		return 0, "", false
 	}
 	flags = uint32(opts[0].value)
 	if opts[1].value != 0 {
-		autoURL = windows.UTF16PtrToString((*uint16)(unsafe.Pointer(opts[1].value)))
+		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&opts[1].value))
+		autoURL = windows.UTF16PtrToString((*uint16)(ptr))
 		_, _, _ = procGlobalFree.Call(opts[1].value)
 	}
 	if flags&proxyTypeAutoProxyURL == 0 {
@@ -506,10 +533,14 @@ func queryWinINetPAC() (flags uint32, autoURL string, ok bool) {
 }
 
 func applyWinINetPAC(flags uint32, pacURL string) bool {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+
 	var urlPtr uintptr
 	if pacURL != "" {
 		u16, err := windows.UTF16PtrFromString(pacURL)
 		if err == nil {
+			pin.Pin(u16)
 			urlPtr = uintptr(unsafe.Pointer(u16))
 		}
 	}
@@ -517,12 +548,16 @@ func applyWinINetPAC(flags uint32, pacURL string) bool {
 		{dwOption: internetPerConnFlags, value: uintptr(flags)},
 		{dwOption: internetPerConnAutoConfigURL, value: urlPtr},
 	}
+	pin.Pin(&opts[0])
 	list := internetPerConnOptionList{
 		dwSize:        uint32(unsafe.Sizeof(internetPerConnOptionList{})),
 		dwOptionCount: 2,
 		pOptions:      uintptr(unsafe.Pointer(&opts[0])),
 	}
+	pin.Pin(&list)
 	r, _, _ := procInternetSetOption.Call(0, internetOptionPerConnectionOption, uintptr(unsafe.Pointer(&list)), uintptr(list.dwSize))
+	runtime.KeepAlive(opts)
+	runtime.KeepAlive(list)
 	if r != 0 {
 		notifyWinINetRefresh()
 		return true
@@ -580,13 +615,36 @@ func RestoreSystemPAC(dataDir string, pacPort int) error {
 	bakPath := filepath.Join(dataDir, pacBackupFile)
 	if raw, rErr := os.ReadFile(bakPath); rErr == nil {
 		var bak pacBackup
-		if json.Unmarshal(raw, &bak) == nil {
+		if uErr := json.Unmarshal(raw, &bak); uErr == nil {
+			restored := true
+			var restoreErr error
 			if bak.HadAutoConfigURL && bak.AutoConfigURL != "" && !IsOurPACURL(bak.AutoConfigURL, pacPort) {
-				_ = k.SetStringValue("AutoConfigURL", bak.AutoConfigURL)
-				_ = applyWinINetPAC(flags|proxyTypeDirect|proxyTypeAutoProxyURL, bak.AutoConfigURL)
+				if sErr := k.SetStringValue("AutoConfigURL", bak.AutoConfigURL); sErr != nil {
+					restored = false
+					restoreErr = sErr
+				}
+				if !applyWinINetPAC(flags|proxyTypeDirect|proxyTypeAutoProxyURL, bak.AutoConfigURL) {
+					restored = false
+					if restoreErr == nil {
+						restoreErr = fmt.Errorf("applyWinINetPAC failed")
+					}
+				}
 			} else if IsOurPACURL(curReg, pacPort) || IsOurPACURL(curWinINet, pacPort) {
-				_ = k.DeleteValue("AutoConfigURL")
-				_ = applyWinINetPAC((flags&^proxyTypeAutoProxyURL)|proxyTypeDirect, "")
+				if IsOurPACURL(curReg, pacPort) {
+					if dErr := k.DeleteValue("AutoConfigURL"); dErr != nil && !errors.Is(dErr, registry.ErrNotExist) {
+						restored = false
+						restoreErr = dErr
+					}
+				}
+				if !applyWinINetPAC((flags&^proxyTypeAutoProxyURL)|proxyTypeDirect, "") {
+					restored = false
+					if restoreErr == nil {
+						restoreErr = fmt.Errorf("applyWinINetPAC failed")
+					}
+				}
+			}
+			if !restored {
+				return restoreErr
 			}
 			_ = os.Remove(bakPath)
 			return nil

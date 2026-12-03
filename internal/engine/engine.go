@@ -8,17 +8,29 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
-	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/adapter/service"
+	sbdns "github.com/sagernet/sing-box/dns"
+	sbtransport "github.com/sagernet/sing-box/dns/transport"
+	sblocal "github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/option"
+	sbdirect "github.com/sagernet/sing-box/protocol/direct"
+	sbhttp "github.com/sagernet/sing-box/protocol/http"
+	sbmixed "github.com/sagernet/sing-box/protocol/mixed"
+	sbsocks "github.com/sagernet/sing-box/protocol/socks"
+	sbvless "github.com/sagernet/sing-box/protocol/vless"
 	xraycore "github.com/xtls/xray-core/core"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
@@ -178,14 +190,7 @@ func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 		out["flow"] = ep.Flow
 	}
 	if ep.Security == "reality" || ep.Security == "tls" || ep.PBK != "" {
-		sni := ep.SNI
-		if sni == "" {
-			sni = ep.Server
-		}
-		fp := ep.FP
-		if fp == "" {
-			fp = "chrome"
-		}
+		sni, fp := resolveTLSParams(ep)
 		tlsObj := map[string]any{
 			"enabled":     true,
 			"server_name": sni,
@@ -200,16 +205,8 @@ func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 				"public_key": ep.PBK,
 				"short_id":   ep.SID,
 			}
-		} else if ep.ALPN != "" {
-			var alpns []string
-			for _, part := range strings.Split(ep.ALPN, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					alpns = append(alpns, p)
-				}
-			}
-			if len(alpns) > 0 {
-				tlsObj["alpn"] = alpns
-			}
+		} else if alpns := parseALPNList(ep.ALPN); len(alpns) > 0 {
+			tlsObj["alpn"] = alpns
 		}
 		out["tls"] = tlsObj
 	}
@@ -265,8 +262,63 @@ func privateCIDRs() []string {
 	}
 }
 
+func resolveTLSParams(ep happ.Endpoint) (sni, fp string) {
+	sni = ep.SNI
+	if sni == "" {
+		sni = ep.Server
+	}
+	fp = ep.FP
+	if fp == "" {
+		fp = "chrome"
+	}
+	return sni, fp
+}
+
+func parseALPNList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func newProxyTransport(proxyAddr string) (*http.Transport, error) {
+	pURL, err := url.Parse(proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Transport{
+		Proxy:             http.ProxyURL(pURL),
+		DisableKeepAlives: true,
+	}, nil
+}
+
+func minimalSingBoxContext(ctx context.Context) context.Context {
+	inReg := inbound.NewRegistry()
+	sbmixed.RegisterInbound(inReg)
+
+	outReg := outbound.NewRegistry()
+	sbdirect.RegisterOutbound(outReg)
+	sbvless.RegisterOutbound(outReg)
+	sbsocks.RegisterOutbound(outReg)
+	sbhttp.RegisterOutbound(outReg)
+
+	dnsReg := sbdns.NewTransportRegistry()
+	sbtransport.RegisterUDP(dnsReg)
+	sbtransport.RegisterTLS(dnsReg)
+	sbtransport.RegisterHTTPS(dnsReg)
+	sblocal.RegisterTransport(dnsReg)
+
+	return box.Context(ctx, inReg, outReg, endpoint.NewRegistry(), dnsReg, service.NewRegistry(), certificate.NewRegistry())
+}
+
 func ParseSingBoxOptions(cfgJSON []byte) (context.Context, option.Options, error) {
-	ctx := include.Context(context.Background())
+	ctx := minimalSingBoxContext(context.Background())
 	var opts option.Options
 	if err := opts.UnmarshalJSONContext(ctx, cfgJSON); err != nil {
 		return nil, opts, err
@@ -275,6 +327,7 @@ func ParseSingBoxOptions(cfgJSON []byte) (context.Context, option.Options, error
 }
 
 type Manager struct {
+	opMu     sync.Mutex
 	mu       sync.Mutex
 	instance *box.Box
 	xrayInst *xraycore.Instance
@@ -288,66 +341,40 @@ func NewManager() *Manager {
 	return &Manager{port: 28080}
 }
 
-func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
-	if listenPort <= 0 {
-		listenPort = 28080
+func closeEngineResources(b *box.Box, x *xraycore.Instance, r *SmartDNSRelay) {
+	if b != nil {
+		_ = b.Close()
 	}
+	if x != nil {
+		_ = x.Close()
+	}
+	if r != nil {
+		_ = r.Close()
+	}
+}
 
+func (m *Manager) setLastErr(err error) error {
+	m.mu.Lock()
+	if err != nil {
+		m.lastErr = err.Error()
+	} else {
+		m.lastErr = ""
+	}
+	m.mu.Unlock()
+	return err
+}
+
+func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int) (*box.Box, *xraycore.Instance, *SmartDNSRelay, error) {
 	if NeedsXray(ep) {
-		cfgBytes, err := BuildXrayConfigJSON(ep, listenPort, "warning")
+		pbCfg, err := BuildXrayConfig(ep, listenPort, "warning")
 		if err != nil {
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return err
-		}
-		pbCfg, err := ParseXrayConfig(cfgBytes)
-		if err != nil {
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return fmt.Errorf("invalid xray config: %w", err)
+			return nil, nil, nil, fmt.Errorf("invalid xray config: %w", err)
 		}
 		xInst, err := xraycore.New(pbCfg)
 		if err != nil {
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return fmt.Errorf("xray init failed: %w", err)
+			return nil, nil, nil, fmt.Errorf("xray init failed: %w", err)
 		}
-
-		m.stopForSamePort(listenPort)
-
-		if err := xInst.Start(); err != nil {
-			_ = xInst.Close()
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return fmt.Errorf("xray start failed: %w", err)
-		}
-
-		m.mu.Lock()
-		oldBox := m.instance
-		oldXray := m.xrayInst
-		oldRelay := m.relay
-		m.instance = nil
-		m.xrayInst = xInst
-		m.relay = nil
-		m.active = ep
-		m.port = listenPort
-		m.lastErr = ""
-		m.mu.Unlock()
-
-		if oldBox != nil {
-			_ = oldBox.Close()
-		}
-		if oldXray != nil {
-			_ = oldXray.Close()
-		}
-		if oldRelay != nil {
-			_ = oldRelay.Close()
-		}
-		return nil
+		return nil, xInst, nil, nil
 	}
 
 	var newRelay *SmartDNSRelay
@@ -357,10 +384,7 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 		relay, err := StartSmartDNSRelay(rCtx, ep)
 		rCancel()
 		if err != nil {
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			return err
+			return nil, nil, nil, err
 		}
 		newRelay = relay
 		localDNSPort = relay.Port()
@@ -368,117 +392,115 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 
 	cfgBytes, err := BuildConfigJSONWithLocalDNS(ep, listenPort, localDNSPort, "warn")
 	if err != nil {
-		if newRelay != nil {
-			_ = newRelay.Close()
-		}
-		m.mu.Lock()
-		m.lastErr = err.Error()
-		m.mu.Unlock()
-		return err
+		closeEngineResources(nil, nil, newRelay)
+		return nil, nil, nil, err
 	}
 	ctx, opts, err := ParseSingBoxOptions(cfgBytes)
 	if err != nil {
-		if newRelay != nil {
-			_ = newRelay.Close()
-		}
-		m.mu.Lock()
-		m.lastErr = err.Error()
-		m.mu.Unlock()
-		return fmt.Errorf("invalid sing-box config: %w", err)
+		closeEngineResources(nil, nil, newRelay)
+		return nil, nil, nil, fmt.Errorf("invalid sing-box config: %w", err)
 	}
 	inst, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
 	})
 	if err != nil {
-		if newRelay != nil {
-			_ = newRelay.Close()
-		}
-		m.mu.Lock()
-		m.lastErr = err.Error()
-		m.mu.Unlock()
-		return fmt.Errorf("sing-box init failed: %w", err)
+		closeEngineResources(nil, nil, newRelay)
+		return nil, nil, nil, fmt.Errorf("sing-box init failed: %w", err)
 	}
+	return inst, nil, newRelay, nil
+}
 
-	m.stopForSamePort(listenPort)
-
-	if err := inst.Start(); err != nil {
-		_ = inst.Close()
-		if newRelay != nil {
-			_ = newRelay.Close()
+func (m *Manager) startPrepared(b *box.Box, x *xraycore.Instance) error {
+	if x != nil {
+		if err := x.Start(); err != nil {
+			return fmt.Errorf("xray start failed: %w", err)
 		}
-		m.mu.Lock()
-		m.lastErr = err.Error()
-		m.mu.Unlock()
-		return fmt.Errorf("sing-box start failed: %w", err)
+		return nil
+	}
+	if b != nil {
+		if err := b.Start(); err != nil {
+			return fmt.Errorf("sing-box start failed: %w", err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
+	if listenPort <= 0 || listenPort > 65535 {
+		listenPort = 28080
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	newBox, newXray, newRelay, err := m.prepareEngine(ep, listenPort)
+	if err != nil {
+		return m.setLastErr(err)
 	}
 
 	m.mu.Lock()
-	old := m.instance
-	oldXray := m.xrayInst
-	oldRelay := m.relay
-	m.instance = inst
-	m.xrayInst = nil
+	hadSamePort := m.port == listenPort && (m.instance != nil || m.xrayInst != nil)
+	prevActive := m.active
+	prevPort := m.port
+	var oldBox *box.Box
+	var oldXray *xraycore.Instance
+	var oldRelay *SmartDNSRelay
+	if hadSamePort {
+		oldBox, oldXray, oldRelay = m.instance, m.xrayInst, m.relay
+		m.instance, m.xrayInst, m.relay = nil, nil, nil
+	}
+	m.mu.Unlock()
+
+	if hadSamePort {
+		closeEngineResources(oldBox, oldXray, oldRelay)
+	}
+
+	if err := m.startPrepared(newBox, newXray); err != nil {
+		closeEngineResources(newBox, newXray, newRelay)
+		if hadSamePort && prevActive.Kind != "" {
+			rbBox, rbXray, rbRelay, rbErr := m.prepareEngine(prevActive, prevPort)
+			if rbErr == nil && m.startPrepared(rbBox, rbXray) == nil {
+				m.mu.Lock()
+				m.instance, m.xrayInst, m.relay = rbBox, rbXray, rbRelay
+				m.active, m.port = prevActive, prevPort
+				m.lastErr = err.Error()
+				m.mu.Unlock()
+				return err
+			}
+			closeEngineResources(rbBox, rbXray, rbRelay)
+			m.mu.Lock()
+			m.active = happ.Endpoint{}
+			m.lastErr = err.Error()
+			m.mu.Unlock()
+			return err
+		}
+		return m.setLastErr(err)
+	}
+
+	m.mu.Lock()
+	prevBox, prevXray, prevRelay := m.instance, m.xrayInst, m.relay
+	m.instance = newBox
+	m.xrayInst = newXray
 	m.relay = newRelay
 	m.active = ep
 	m.port = listenPort
 	m.lastErr = ""
 	m.mu.Unlock()
 
-	if old != nil {
-		_ = old.Close()
-	}
-	if oldXray != nil {
-		_ = oldXray.Close()
-	}
-	if oldRelay != nil {
-		_ = oldRelay.Close()
-	}
+	closeEngineResources(prevBox, prevXray, prevRelay)
 	return nil
 }
 
-func (m *Manager) stopForSamePort(listenPort int) {
-	m.mu.Lock()
-	if m.port != listenPort || (m.instance == nil && m.xrayInst == nil) {
-		m.mu.Unlock()
-		return
-	}
-	oldBox := m.instance
-	oldXray := m.xrayInst
-	oldRelay := m.relay
-	m.instance = nil
-	m.xrayInst = nil
-	m.relay = nil
-	m.mu.Unlock()
-	if oldBox != nil {
-		_ = oldBox.Close()
-	}
-	if oldXray != nil {
-		_ = oldXray.Close()
-	}
-	if oldRelay != nil {
-		_ = oldRelay.Close()
-	}
-}
-
 func (m *Manager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	inst := m.instance
-	xInst := m.xrayInst
-	relay := m.relay
-	m.instance = nil
-	m.xrayInst = nil
-	m.relay = nil
+	inst, xInst, relay := m.instance, m.xrayInst, m.relay
+	m.instance, m.xrayInst, m.relay = nil, nil, nil
 	m.mu.Unlock()
-	if inst != nil {
-		_ = inst.Close()
-	}
-	if xInst != nil {
-		_ = xInst.Close()
-	}
-	if relay != nil {
-		_ = relay.Close()
-	}
+
+	closeEngineResources(inst, xInst, relay)
 }
 
 func (m *Manager) Running() bool {
@@ -635,7 +657,7 @@ func ProbeSmartDNS(ctx context.Context, candidates []happ.Endpoint) ([]SmartDNSP
 	}
 	defer inst.Close()
 
-	if err := waitPortsReady(ports, 3*time.Second); err != nil {
+	if err := waitPortsReady(ctx, ports, 3*time.Second); err != nil {
 		return nil, err
 	}
 
@@ -652,19 +674,40 @@ func ProbeSmartDNS(ctx context.Context, candidates []happ.Endpoint) ([]SmartDNSP
 }
 
 func probeOneSmartDNS(ctx context.Context, ep happ.Endpoint, port int) SmartDNSProbeResult {
-	pURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	tr, err := newProxyTransport(fmt.Sprintf("http://127.0.0.1:%d", port))
+	if err != nil {
+		return SmartDNSProbeResult{Endpoint: ep, Name: ep.Name, Server: ep.Server, URL: ep.Raw, Error: err.Error()}
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Transport: tr,
 		Timeout:   7 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 
-	nb := probeURL(ctx, client, http.MethodGet, "https://notebook.google.com/", "")
-	gem := probeURL(ctx, client, http.MethodGet, "https://gemini.google.com/", "")
-	ag := probeURL(ctx, client, http.MethodGet, "https://daily-cloudcode-pa.googleapis.com/", "")
-	ant := probeURL(ctx, client, http.MethodPost, "https://api.anthropic.com/v1/messages", "{}")
+	var nb, gem, ag, ant httpProbeOut
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		nb = probeURL(ctx, client, http.MethodGet, "https://notebook.google.com/", "")
+	}()
+	go func() {
+		defer wg.Done()
+		gem = probeURL(ctx, client, http.MethodGet, "https://gemini.google.com/", "")
+	}()
+	go func() {
+		defer wg.Done()
+		ag = probeURL(ctx, client, http.MethodGet, "https://daily-cloudcode-pa.googleapis.com/", "")
+	}()
+	go func() {
+		defer wg.Done()
+		ant = probeURL(ctx, client, http.MethodPost, "https://api.anthropic.com/v1/messages", "{}")
+	}()
+	wg.Wait()
 
 	nbOk := nb.code == 200
 	gemOk := gem.code == 200 && !sorryLocationRe.MatchString(gem.loc)
@@ -765,7 +808,6 @@ type VlessProbeResult struct {
 	GeminiClean bool          `json:"geminiClean"`
 	NotebookOk  bool          `json:"notebookOk"`
 	Country     string        `json:"country"`
-	ExternalIP  string        `json:"externalIp"`
 	LatencyMs   int64         `json:"latencyMs"`
 	Diagnostics string        `json:"diagnostics,omitempty"`
 }
@@ -826,7 +868,7 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 
 	probeGroup := func(group []happ.Endpoint, fn func(context.Context, []happ.Endpoint) ([]VlessProbeResult, error)) error {
 		for start := 0; start < len(group); start += batchSize {
-			if start > 0 && topRankCount(all) >= 3 {
+			if ctx.Err() != nil || topRankCount(all) >= 3 {
 				break
 			}
 			end := start + batchSize
@@ -842,11 +884,17 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 		return nil
 	}
 
-	if err := probeGroup(singboxNodes, probeVlessBatch); err != nil && len(all) == 0 && len(xrayNodes) == 0 {
-		return all, err
+	var firstErr error
+	if err := probeGroup(singboxNodes, probeVlessBatch); err != nil {
+		firstErr = err
 	}
-	if err := probeGroup(xrayNodes, probeXrayBatch); err != nil && len(all) == 0 {
-		return all, err
+	if ctx.Err() == nil && topRankCount(all) < 3 {
+		if err := probeGroup(xrayNodes, probeXrayBatch); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if len(all) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 
 	sort.SliceStable(all, func(i, j int) bool {
@@ -859,78 +907,102 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 	return all, nil
 }
 
-func probeVlessBatch(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
+func probeNodeBatch(ctx context.Context, nodes []happ.Endpoint, startFn func(ports []int) (func(), error)) ([]VlessProbeResult, error) {
 	ports, err := ReserveLoopbackPorts(len(nodes))
 	if err != nil {
 		return nil, err
 	}
-	inbounds := make([]any, 0, len(nodes))
-	outbounds := make([]any, 0, len(nodes)+1)
-	rules := make([]any, 0, len(nodes))
-	for i, n := range nodes {
-		inTag := fmt.Sprintf("in-%d", i)
-		outTag := fmt.Sprintf("out-%d", i)
-		inbounds = append(inbounds, map[string]any{"type": "mixed", "tag": inTag, "listen": "127.0.0.1", "listen_port": ports[i]})
-		outMap := BuildOutboundMap(n, outTag)
-		if outMap != nil {
-			outMap["domain_resolver"] = map[string]any{"server": "local-dns", "strategy": "ipv4_only"}
-		}
-		outbounds = append(outbounds, outMap)
-		rules = append(rules, map[string]any{"inbound": []string{inTag}, "outbound": outTag})
-	}
-	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct-out"})
-	cfgBytes, err := json.Marshal(map[string]any{
-		"log": map[string]any{"level": "error"},
-		"dns": map[string]any{
-			"servers":  []any{map[string]any{"tag": "local-dns", "type": "local"}},
-			"final":    "local-dns",
-			"strategy": "ipv4_only",
-		},
-		"inbounds":  inbounds,
-		"outbounds": outbounds,
-		"route":     map[string]any{"rules": rules, "final": "direct-out"},
-	})
+	stop, err := startFn(ports)
 	if err != nil {
 		return nil, err
 	}
-	sCtx, opts, err := ParseSingBoxOptions(cfgBytes)
-	if err != nil {
-		return nil, err
-	}
-	inst, err := box.New(box.Options{Context: sCtx, Options: opts})
-	if err != nil {
-		return nil, err
-	}
-	if err := inst.Start(); err != nil {
-		_ = inst.Close()
-		return nil, err
-	}
-	defer inst.Close()
-	if err := waitPortsReady(ports, 3*time.Second); err != nil {
+	defer stop()
+
+	if err := waitPortsReady(ctx, ports, 3*time.Second); err != nil {
 		return nil, err
 	}
 
+	batchCtx, batchCancel := context.WithCancel(ctx)
+	defer batchCancel()
+
 	res := make([]VlessProbeResult, len(nodes))
+	var topHits atomic.Int32
 	var wg sync.WaitGroup
 	for i, n := range nodes {
 		wg.Add(1)
 		go func(idx int, ep happ.Endpoint, port int) {
 			defer wg.Done()
-			res[idx] = probeSingleVlessNode(ctx, ep, port)
+			r := probeSingleVlessNode(batchCtx, ep, port)
+			res[idx] = r
+			if vlessProbeRank(r) >= 5 && topHits.Add(1) >= 3 {
+				batchCancel()
+			}
 		}(i, n, ports[i])
 	}
 	wg.Wait()
 	return res, nil
 }
 
+func probeVlessBatch(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
+	return probeNodeBatch(ctx, nodes, func(ports []int) (func(), error) {
+		inbounds := make([]any, 0, len(nodes))
+		outbounds := make([]any, 0, len(nodes)+1)
+		rules := make([]any, 0, len(nodes))
+		for i, n := range nodes {
+			inTag := fmt.Sprintf("in-%d", i)
+			outTag := fmt.Sprintf("out-%d", i)
+			inbounds = append(inbounds, map[string]any{"type": "mixed", "tag": inTag, "listen": "127.0.0.1", "listen_port": ports[i]})
+			outMap := BuildOutboundMap(n, outTag)
+			if outMap != nil {
+				outMap["domain_resolver"] = map[string]any{"server": "local-dns", "strategy": "ipv4_only"}
+			}
+			outbounds = append(outbounds, outMap)
+			rules = append(rules, map[string]any{"inbound": []string{inTag}, "outbound": outTag})
+		}
+		outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct-out"})
+		cfgBytes, err := json.Marshal(map[string]any{
+			"log": map[string]any{"level": "error"},
+			"dns": map[string]any{
+				"servers":  []any{map[string]any{"tag": "local-dns", "type": "local"}},
+				"final":    "local-dns",
+				"strategy": "ipv4_only",
+			},
+			"inbounds":  inbounds,
+			"outbounds": outbounds,
+			"route":     map[string]any{"rules": rules, "final": "direct-out"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		sCtx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			return nil, err
+		}
+		inst, err := box.New(box.Options{Context: sCtx, Options: opts})
+		if err != nil {
+			return nil, err
+		}
+		if err := inst.Start(); err != nil {
+			_ = inst.Close()
+			return nil, err
+		}
+		return func() { _ = inst.Close() }, nil
+	})
+}
+
 func probeSingleVlessNode(ctx context.Context, ep happ.Endpoint, port int) VlessProbeResult {
-	pURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	tr, err := newProxyTransport(fmt.Sprintf("http://127.0.0.1:%d", port))
+	if err != nil {
+		return VlessProbeResult{Endpoint: ep, Diagnostics: err.Error()}
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Transport: tr,
 		Timeout:   8 * time.Second,
 	}
 	noRedirClient := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Transport: tr,
 		Timeout:   6 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -1026,16 +1098,21 @@ func evalGoogleGeo(code int, loc, body string) (allowed bool, country, detail st
 }
 
 func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []ConnectivityCheckItem {
-	pURL, _ := url.Parse(proxyAddr)
+	tr, err := newProxyTransport(proxyAddr)
+	if err != nil {
+		return []ConnectivityCheckItem{{Name: "Proxy URL", OK: false, Detail: err.Error()}}
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Transport: tr,
 		Timeout:   8 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	geoClient := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		Transport: tr,
 		Timeout:   8 * time.Second,
 	}
 	agURL := "https://cloudcode-pa.googleapis.com"
@@ -1156,18 +1233,34 @@ func probeURL(ctx context.Context, client *http.Client, method, targetURL, body 
 	}
 }
 
-func waitPortsReady(ports []int, timeout time.Duration) error {
+func waitPortsReady(ctx context.Context, ports []int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	pending := append([]int(nil), ports...)
+	dialer := &net.Dialer{Timeout: 35 * time.Millisecond}
 	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ready := make([]bool, len(pending))
+		var wg sync.WaitGroup
+		for i, pt := range pending {
+			wg.Add(1)
+			go func(idx, port int) {
+				defer wg.Done()
+				c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+				if err == nil {
+					_ = c.Close()
+					ready[idx] = true
+				}
+			}(i, pt)
+		}
+		wg.Wait()
+
 		var next []int
-		for _, pt := range pending {
-			c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(pt)), 100*time.Millisecond)
-			if err != nil {
+		for i, pt := range pending {
+			if !ready[i] {
 				next = append(next, pt)
-				continue
 			}
-			_ = c.Close()
 		}
 		pending = next
 		if len(pending) == 0 {
@@ -1176,7 +1269,13 @@ func waitPortsReady(ports []int, timeout time.Duration) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for %d probe ports", len(pending))
 		}
-		time.Sleep(50 * time.Millisecond)
+		timer := time.NewTimer(30 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return nil
 }
@@ -1207,6 +1306,3 @@ func parseIPInfoJSON(body string) (ip, country string) {
 	}
 	return strings.TrimSpace(strAny(m["ip"])), strings.TrimSpace(strAny(m["country"]))
 }
-
-// Keep os imported cleanly only if needed later; ensure zero unused import issues.
-var _ = os.PathSeparator

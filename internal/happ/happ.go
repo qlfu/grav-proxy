@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows/registry"
@@ -113,13 +114,9 @@ func ParseVlessURL(raw string) (Endpoint, bool) {
 		uuid = u.User.Username()
 	}
 	server := u.Hostname()
-	port := 443
-	if ps := u.Port(); ps != "" {
-		p, err := strconv.Atoi(ps)
-		if err != nil || p < 1 || p > 65535 {
-			return Endpoint{}, false
-		}
-		port = p
+	port, ok := parsePort(u.Port(), 443)
+	if !ok {
+		return Endpoint{}, false
 	}
 	if strings.TrimSpace(uuid) == "" || strings.TrimSpace(server) == "" {
 		return Endpoint{}, false
@@ -193,16 +190,12 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 		return Endpoint{}, false
 	}
 	portStr := u.Port()
-	port := 0
-	if portStr != "" {
-		port, err = strconv.Atoi(portStr)
-		if err != nil {
-			return Endpoint{}, false
-		}
-	} else if scheme == "http" {
-		port = 80
+	defPort := 0
+	if scheme == "http" {
+		defPort = 80
 	}
-	if port < 1 || port > 65535 {
+	port, ok := parsePort(portStr, defPort)
+	if !ok {
 		return Endpoint{}, false
 	}
 
@@ -236,10 +229,7 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 		normScheme = "http"
 		proto = "http"
 	}
-	hostURI := host
-	if strings.Contains(host, ":") {
-		hostURI = "[" + host + "]"
-	}
+	hostURI := formatHostURI(host)
 	authPart := ""
 	if user != "" || pass != "" {
 		authPart = url.QueryEscape(user) + ":" + url.QueryEscape(pass) + "@"
@@ -297,13 +287,10 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 			return Endpoint{}, false
 		}
 		server = strings.Trim(u.Hostname(), "[]")
-		port = 443
-		if ps := u.Port(); ps != "" {
-			p, err := strconv.Atoi(ps)
-			if err != nil || p < 1 || p > 65535 {
-				return Endpoint{}, false
-			}
-			port = p
+		var ok bool
+		port, ok = parsePort(u.Port(), 443)
+		if !ok {
+			return Endpoint{}, false
 		}
 		path = u.EscapedPath()
 		if path == "" || path == "/" {
@@ -314,10 +301,7 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 		}
 		dnsType = "https"
 		sec = "doh"
-		hostURI := server
-		if strings.Contains(server, ":") {
-			hostURI = "[" + server + "]"
-		}
+		hostURI := formatHostURI(server)
 		portPart := ""
 		if port != 443 {
 			portPart = fmt.Sprintf(":%d", port)
@@ -333,21 +317,14 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 			return Endpoint{}, false
 		}
 		server = strings.Trim(u.Hostname(), "[]")
-		port = 853
-		if ps := u.Port(); ps != "" {
-			p, err := strconv.Atoi(ps)
-			if err != nil || p < 1 || p > 65535 {
-				return Endpoint{}, false
-			}
-			port = p
+		var ok bool
+		port, ok = parsePort(u.Port(), 853)
+		if !ok {
+			return Endpoint{}, false
 		}
 		dnsType = "tls"
 		sec = "dot"
-		hostURI := server
-		if strings.Contains(server, ":") {
-			hostURI = "[" + server + "]"
-		}
-		normRaw = fmt.Sprintf("smartdns://tls://%s:%d", hostURI, port)
+		normRaw = fmt.Sprintf("smartdns://tls://%s:%d", formatHostURI(server), port)
 
 	default:
 		rest := inner
@@ -370,21 +347,14 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 		if !hadUDP && net.ParseIP(server) == nil {
 			return Endpoint{}, false
 		}
-		port = 53
-		if ps := u.Port(); ps != "" {
-			p, err := strconv.Atoi(ps)
-			if err != nil || p < 1 || p > 65535 {
-				return Endpoint{}, false
-			}
-			port = p
+		var ok bool
+		port, ok = parsePort(u.Port(), 53)
+		if !ok {
+			return Endpoint{}, false
 		}
 		dnsType = "udp"
 		sec = "udp"
-		hostURI := server
-		if strings.Contains(server, ":") {
-			hostURI = "[" + server + "]"
-		}
-		normRaw = fmt.Sprintf("smartdns://udp://%s:%d", hostURI, port)
+		normRaw = fmt.Sprintf("smartdns://udp://%s:%d", formatHostURI(server), port)
 	}
 
 	ip := net.ParseIP(server)
@@ -560,8 +530,24 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 		{label: "direct", proxy: nil},
 		{label: "system proxy", proxy: http.ProxyFromEnvironment},
 	}
-	for _, pt := range []int{10809, 10808, 2080, 2081, 7890, 28080} {
-		if isTCPPortOpen("127.0.0.1", pt, 180*time.Millisecond) {
+	ports := []int{10809, 10808, 2080, 2081, 7890}
+	openPorts := make([]bool, len(ports))
+	var wg sync.WaitGroup
+	dialer := net.Dialer{Timeout: 180 * time.Millisecond}
+	for i, pt := range ports {
+		wg.Add(1)
+		go func(idx, port int) {
+			defer wg.Done()
+			c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			if err == nil {
+				_ = c.Close()
+				openPorts[idx] = true
+			}
+		}(i, pt)
+	}
+	wg.Wait()
+	for i, pt := range ports {
+		if openPorts[i] {
 			pURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", pt))
 			specs = append(specs, routeSpec{
 				label: fmt.Sprintf("local proxy :%d", pt),
@@ -572,6 +558,7 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 
 	uas := []string{"v2rayN/6.45", "Happ/2.0"}
 	var bestBody, bestVia, lastErr string
+	var bestNodes []Endpoint
 	bestCount, bestReal := 0, -1
 
 	for _, sp := range specs {
@@ -598,12 +585,13 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 			if len(all) > 0 && (usable > bestReal || (usable == bestReal && len(all) > bestCount)) {
 				bestBody = body
 				bestVia = via
+				bestNodes = all
 				bestCount = len(all)
 				bestReal = usable
 			}
 		}
 		if bestCount > 0 {
-			return SubscriptionResult{Body: bestBody, Via: bestVia, Nodes: ExtractAllVless(bestBody)}
+			return SubscriptionResult{Body: bestBody, Via: bestVia, Nodes: bestNodes}
 		}
 	}
 
@@ -649,11 +637,7 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 	for _, er := range extraRoots {
 		addRoot(er)
 	}
-	for _, envName := range []string{"LOCALAPPDATA", "APPDATA"} {
-		base := os.Getenv(envName)
-		if base == "" {
-			continue
-		}
+	for _, base := range appDataDirs() {
 		for _, sub := range []string{"Happ", "happ-desktop", "com.happ.app", filepath.Join("Programs", "Happ")} {
 			addRoot(filepath.Join(base, sub))
 		}
@@ -804,10 +788,8 @@ func findHappSubscriptionURLs(roots []string) []string {
 		addLog(filepath.Join(r, "subscription_log.txt"))
 		addLog(filepath.Join(r, "logs", "subscription_log.txt"))
 	}
-	for _, envName := range []string{"LOCALAPPDATA", "APPDATA"} {
-		if b := os.Getenv(envName); b != "" {
-			addLog(filepath.Join(b, "Happ", "logs", "subscription_log.txt"))
-		}
+	for _, b := range appDataDirs() {
+		addLog(filepath.Join(b, "Happ", "logs", "subscription_log.txt"))
 	}
 
 	var urls []string
@@ -1100,10 +1082,7 @@ func vlessFromXrayMap(ob map[string]any) string {
 }
 
 func buildVlessURI(uuid, server string, port int, params url.Values) string {
-	hostPart := server
-	if strings.Contains(server, ":") && !strings.HasPrefix(server, "[") {
-		hostPart = "[" + server + "]"
-	}
+	hostPart := formatHostURI(server)
 	q := params.Encode()
 	if q != "" {
 		return fmt.Sprintf("vless://%s@%s:%d?%s", url.PathEscape(uuid), hostPart, port, q)
@@ -1114,9 +1093,10 @@ func buildVlessURI(uuid, server string, port int, params url.Values) string {
 func httpGetText(ctx context.Context, targetURL, ua string, proxyFn func(*http.Request) (*url.URL, error)) (string, error) {
 	jar, _ := cookiejar.New(nil)
 	tr := &http.Transport{Proxy: proxyFn}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   15 * time.Second,
+		Timeout:   7 * time.Second,
 		Jar:       jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -1143,13 +1123,43 @@ func httpGetText(ctx context.Context, targetURL, ua string, proxyFn func(*http.R
 	return string(b), err
 }
 
-func isTCPPortOpen(host string, port int, timeout time.Duration) bool {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
-	if err != nil {
-		return false
+func formatHostURI(host string) string {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.Contains(h, ":") {
+		return "[" + h + "]"
 	}
-	c.Close()
-	return true
+	return h
+}
+
+func parsePort(raw string, def int) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		if def < 1 || def > 65535 {
+			return 0, false
+		}
+		return def, true
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+func appDataDirs() []string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	for _, envName := range []string{"LOCALAPPDATA", "APPDATA"} {
+		if base := strings.TrimSpace(os.Getenv(envName)); base != "" {
+			low := strings.ToLower(filepath.Clean(base))
+			if _, ok := seen[low]; ok {
+				continue
+			}
+			seen[low] = struct{}{}
+			dirs = append(dirs, base)
+		}
+	}
+	return dirs
 }
 
 func strVal(v any) string {

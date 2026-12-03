@@ -20,6 +20,7 @@ type LogEntry struct {
 
 type LogBuffer struct {
 	mu         sync.Mutex
+	fileMu     sync.Mutex
 	maxEntries int
 	filePath   string
 	nextSeq    uint64
@@ -90,6 +91,9 @@ func (b *LogBuffer) Since(since uint64) ([]LogEntry, uint64) {
 }
 
 func (b *LogBuffer) appendFile(fp, ts, lvl, msg string) {
+	b.fileMu.Lock()
+	defer b.fileMu.Unlock()
+
 	_ = os.MkdirAll(filepath.Dir(fp), 0755)
 	if st, err := os.Stat(fp); err == nil && st.Size() > maxLogFileBytes {
 		_ = os.Rename(fp, fp+".prev")
@@ -98,6 +102,6 @@ func (b *LogBuffer) appendFile(fp, ts, lvl, msg string) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
 	_, _ = fmt.Fprintf(f, "[%s] [%s] %s\n", ts, lvl, msg)
+	_ = f.Close()
 }

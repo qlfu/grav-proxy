@@ -62,3 +62,103 @@ func TestUninstallMoveSelfOutDeletesDataDirImmediately(t *testing.T) {
 		t.Fatalf("expected dataDir %s to be deleted", dataDir)
 	}
 }
+
+func TestSaveThemeDoesNotCreateConfigWhenUninstalled(t *testing.T) {
+	localAppData := t.TempDir()
+	t.Setenv("LOCALAPPDATA", localAppData)
+
+	a := NewApp("GravProxy.exe")
+	a.SaveTheme("light")
+
+	dataDir, err := config.DefaultDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, config.ConfigFileName)
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created when uninstalled", cfgPath)
+	}
+
+	if err := config.SaveToDir(dataDir, config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	a.SaveTheme("light")
+	cfg, err := config.LoadFromDir(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Theme != "light" {
+		t.Fatalf("expected theme=light after SaveTheme on installed config, got %q", cfg.Theme)
+	}
+}
+
+func TestLiveStatusEqualityAndApplyEndpointSelection(t *testing.T) {
+	s1 := LiveStatus{
+		Installed:    true,
+		ProxyRunning: true,
+		PACRunning:   true,
+		ActiveNode:   "vless://node1",
+		Mode:         "vless",
+		PACState:     "browser",
+		UptimeSec:    42,
+	}
+	s2 := s1
+	if s1 != s2 {
+		t.Fatal("expected identical LiveStatus values to compare equal")
+	}
+	s2.Paused = true
+	if s1 == s2 {
+		t.Fatal("expected LiveStatus values differing in Paused to compare unequal")
+	}
+
+	cfg := config.Default()
+	cfg.SubscriptionURL = "https://example.com/sub"
+	applyEndpointSelection(&cfg, "vless", "vless://direct", "")
+	if cfg.SubscriptionURL != "" || cfg.EndpointURL != "vless://direct" || cfg.Mode != "vless" {
+		t.Fatalf("unexpected vless direct config: %+v", cfg)
+	}
+
+	cfg.SubscriptionURL = "https://example.com/sub"
+	applyEndpointSelection(&cfg, "upstream", "socks5://127.0.0.1:1080", "")
+	if cfg.SubscriptionURL != "" || cfg.EndpointURL != "socks5://127.0.0.1:1080" || cfg.Mode != "upstream" {
+		t.Fatalf("unexpected upstream config: %+v", cfg)
+	}
+
+	cfg.SubscriptionURL = "https://example.com/sub"
+	applyEndpointSelection(&cfg, "smartdns", "", "smartdns://https://dns.dns-ai.ru/dns-query")
+	if cfg.SubscriptionURL != "" || cfg.SmartDNSURL != "smartdns://https://dns.dns-ai.ru/dns-query" || cfg.Mode != "smartdns" {
+		t.Fatalf("unexpected smartdns config: %+v", cfg)
+	}
+}
+
+func TestCleanupOldUpdateFiles(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "GravProxy.exe")
+	keep := []string{
+		exe,
+		filepath.Join(dir, "config.json"),
+		filepath.Join(dir, "other.exe.old.1"),
+	}
+	remove := []string{
+		exe + ".old.123",
+		exe + ".old.456",
+	}
+	for _, p := range append(keep, remove...) {
+		if err := os.WriteFile(p, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cleanupOldUpdateFiles(exe)
+
+	for _, p := range remove {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed", p)
+		}
+	}
+	for _, p := range keep {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s to remain intact: %v", p, err)
+		}
+	}
+}
