@@ -1229,6 +1229,7 @@ type LiveStatus struct {
 	ActiveNodeKey   string `json:"activeNodeKey,omitempty"`
 	ActiveStability string `json:"activeStability,omitempty"`
 	PinnedNode      bool   `json:"pinnedNode,omitempty"`
+	CanRepick       bool   `json:"canRepick"`
 	Mode            string `json:"mode"`
 	PACState        string `json:"pacState"`
 	YouTubePAC      bool   `json:"youtubePac"`
@@ -1278,6 +1279,7 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 		ProxyRunning: pOpen,
 		PACRunning:   pacOpen,
 		PinnedNode:   c.PinnedNode,
+		CanRepick:    c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
 		Mode:         c.Mode,
 		PACState:     "off",
 		YouTubePAC:   c.Components.YouTubePAC && c.Mode != "smartdns",

@@ -14,7 +14,8 @@ const state = {
   savedEndpointUrl: '',
   selectedNodeRaw: '',
   pinnedNode: false,
-  nodes: []
+  nodes: [],
+  nodesSource: ''
 };
 
 const MAX_LOG_LINES = 400;
@@ -122,7 +123,52 @@ function setSmartDnsPreset(urlVal) {
   updateEndpointSummary();
 }
 
+function isDirectEndpointInput(typed) {
+  const v = (typed || '').trim();
+  if (!v) return false;
+  if (/^(vless|socks5?|smartdns|tls):\/\//i.test(v)) return true;
+  if (/^http:\/\//i.test(v)) {
+    try {
+      const u = new URL(v);
+      return !u.pathname || u.pathname === '/';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isMultiNodeSource(typed) {
+  const v = (typed || '').trim();
+  if (!v || isDirectEndpointInput(v)) return false;
+  return /^blook:\/\/auto$/i.test(v) || /^https?:\/\//i.test(v);
+}
+
+function updateNodePickerVisibility() {
+  const picker = $('panel-node-picker');
+  if (!picker) return;
+  const typed = $('txt-vless').value.trim();
+  const show = state.mode === 'vless' && isMultiNodeSource(typed);
+  picker.classList.toggle('hidden', !show);
+  if (!show) {
+    if (state.nodes.length > 0 || state.pinnedNode || state.selectedNodeRaw) {
+      state.pinnedNode = false;
+      state.selectedNodeRaw = '';
+      state.nodesSource = '';
+      renderNodeOptions([]);
+    }
+    return;
+  }
+  if (state.nodesSource && state.nodesSource !== typed) {
+    state.pinnedNode = false;
+    state.selectedNodeRaw = '';
+    state.nodesSource = '';
+    renderNodeOptions([]);
+  }
+}
+
 function updateEndpointSummary() {
+  updateNodePickerVisibility();
   if (state.mode === 'smartdns') {
     const isCustom = !$('txt-smartdns').classList.contains('hidden');
     const val = isCustom ? $('txt-smartdns').value.trim() : state.sdUrl;
@@ -143,7 +189,7 @@ function updateEndpointSummary() {
   } else if (/^vless:\/\//i.test(typed)) {
     const host = (typed.split('@')[1] || '').split(/[/?#]/)[0];
     setEndpointDisplay('ok', 'VLESS', host ? `Ключ: ${host}` : 'VLESS-ключ указан');
-  } else if (/^(socks5?|http):\/\//i.test(typed)) {
+  } else if (isDirectEndpointInput(typed)) {
     setEndpointDisplay('ok', 'Прокси', typed);
   } else if (/^https?:\/\//i.test(typed)) {
     setEndpointDisplay('ok', 'Подписка', typed);
@@ -239,9 +285,17 @@ function renderNodeOptions(nodes) {
 
 async function refreshNodeList(probeGeo) {
   if (!app()) return;
+  const src = $('txt-vless').value.trim();
+  if (!isMultiNodeSource(src)) {
+    state.nodesSource = '';
+    renderNodeOptions([]);
+    updateNodePickerVisibility();
+    return;
+  }
   try {
-    const list = await app().ListNodes($('txt-vless').value.trim(), !!probeGeo);
+    const list = await app().ListNodes(src, !!probeGeo);
     if (Array.isArray(list) && list.length > 0) {
+      state.nodesSource = src;
       renderNodeOptions(list);
       const stableCnt = list.filter((n) => n.stability === 'stable').length;
       const cutCnt = list.filter((n) => n.stability === 'cut60s').length;
@@ -332,7 +386,8 @@ function applyLiveStatus(st) {
   }
   const repickBtn = $('btn-repick');
   if (repickBtn) {
-    repickBtn.classList.toggle('hidden', !(st.proxyRunning && !st.paused && st.pacRunning));
+    const allowRepick = st.canRepick !== false;
+    repickBtn.classList.toggle('hidden', !(st.proxyRunning && !st.paused && st.pacRunning && allowRepick));
   }
 
   const pacDot = $('dot-pac-state');
@@ -372,6 +427,7 @@ function refreshSidebarState(st) {
     pacRunning: st.pacRunning,
     activeNode: st.activeEndpoint || '',
     mode: st.config?.mode || '',
+    canRepick: st.config?.mode === 'smartdns' || !!st.config?.subscriptionUrl,
     pacState: st.config?.components?.browserPac ? (st.pacRunning ? pacOkState : 'missing') : 'off',
     youtubePac: !!(st.config?.components?.youtubePac && st.config?.mode !== 'smartdns')
   });
@@ -506,8 +562,10 @@ async function init() {
     selectExecTab('log');
     $('txt-progress-header').textContent = 'Тест 68с...';
     try {
-      const list = await app().TestNodesStability($('txt-vless').value.trim());
+      const src = $('txt-vless').value.trim();
+      const list = await app().TestNodesStability(src);
       if (Array.isArray(list) && list.length > 0) {
+        state.nodesSource = src;
         renderNodeOptions(list);
       }
       const live = await app().GetLiveStatus();
@@ -609,7 +667,9 @@ async function init() {
       state.savedEndpointUrl = st.config.endpointUrl || '';
       state.pinnedNode = !!st.config.pinnedNode;
       state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
-      if (st.nodes && st.nodes.length) renderNodeOptions(st.nodes);
+      state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
+      renderNodeOptions(st.nodes || []);
+      updateNodePickerVisibility();
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -664,7 +724,9 @@ async function init() {
       state.savedEndpointUrl = st.config.endpointUrl || '';
       state.pinnedNode = !!st.config.pinnedNode;
       state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
-      if (st.nodes && st.nodes.length) renderNodeOptions(st.nodes);
+      state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
+      renderNodeOptions(st.nodes || []);
+      updateNodePickerVisibility();
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -703,6 +765,7 @@ async function init() {
     else if (st.config.endpointUrl) $('txt-vless').value = st.config.endpointUrl;
     else if (st.happDiscovery?.subUrl) $('txt-vless').value = st.happDiscovery.subUrl;
     else if (st.happDiscovery?.endpointUrl) $('txt-vless').value = st.happDiscovery.endpointUrl;
+    state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
     renderNodeOptions(st.nodes || []);
     if ((!st.nodes || st.nodes.length === 0) && st.config.subscriptionUrl) {
       refreshNodeList(false);
