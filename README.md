@@ -2,11 +2,11 @@
 
 **Русский** · [English](./README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.1.0-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.1.1-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Полностью открытый (**Open Source**) нативный однофайловый установщик локального прокси (`127.0.0.1:28080`) и PAC-маршрутизатора (`127.0.0.1:28081`) на **Go + Wails v2 (WebView2)** со встроенными в процесс ядрами `sing-box` (`v1.14.4`) и `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`) для **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI** и **Claude Desktop** на Windows 10/11 x64 — с поддержкой **VLESS / Happ / Blook VPN (`XHTTP`)** и встроенным **SmartDNS (без VPN)**.
 
-Готовый бинарник `GravProxy.exe` доступен на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.0` SHA-256: `5D5A8885235A68B9AC45E92584A0AF50C4042AC101401B7EB6BDBF0ECE4A543B`, размер `33 849 856` байт).
+Готовый бинарник `GravProxy.exe` доступен на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.1` SHA-256: `B7C5B0210160E5902808FF1BBA774DA741E300A00CD8B297C889C572C9AC8E93`, размер `33 876 992` байт).
 
 > **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4` + `xray-core v1.260327.0`** (zero external `.exe` downloads, zero PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ / Blook VPN (`XHTTP`)** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
 
@@ -24,7 +24,8 @@
   - `There was an unexpected issue setting up your account.` (`Your account is not eligible for Gemini Code Assist for individuals at this time`)
   Установщик автоматически находит подписку/ключ в **Happ**, проверяет **каждый** VLESS-узел через встроенный `sing-box` по **Google GeoIP** (чтение полной 600+ КБ страницы `policies.google.com/terms`), **NotebookLM** и **Gemini** (с фильтрацией `/sorry`), выбирает чистый узел и патчит `agy.exe` / `language_server*.exe` на месте с бэкапом в `%LOCALAPPDATA%\GravProxy\backups\`.
 - **Claude Desktop на Windows без входа или с блокировкой региона**: прописывает `egressProxyUrl = http://127.0.0.1:28080` в `%LOCALAPPDATA%\Claude-3p\configLibrary\` (включая MSIX VFS и `%APPDATA%\Claude-3p`) и при указании API-ключа (`sk-ant-...`, `sk-or-...` / шлюз) включает режим `deploymentMode: "3p"` без прав администратора.
-- **Доступ к Gemini Desktop, NotebookLM, v0.app и OpenCode без торможения остального интернета**: встроенный HTTP PAC-сервер `http://127.0.0.1:28081/proxy.pac` направляет в прокси **только целевые AI-домены** — игры, YouTube и обычные сайты идут `DIRECT`.
+- **Доступ к Gemini Desktop, NotebookLM, v0.app и OpenCode без торможения остального интернета**: встроенный HTTP PAC-сервер `http://127.0.0.1:28081/proxy.pac` направляет в прокси **только целевые AI-домены и GitHub** (опционально можно включить **YouTube в браузере** в режиме VLESS / прокси) — игры и обычные сайты идут `DIRECT`.
+- **Совместимость с активным системным VPN без двойного туннелирования**: при включённом системном VPN с чистым Google GeoIP служба трея автоматически переключается в прямой режим `KindDirect` и возвращает VLESS при отключении VPN.
 
 ---
 
@@ -83,13 +84,15 @@
 # Проверка подключения через локальный прокси 127.0.0.1:28080
 .\GravProxy.exe --cli test
 
-# Автоустановка (по умолчанию VLESS / Happ или с флагами SmartDNS)
+# Автоустановка (по умолчанию VLESS / Happ или с флагами SmartDNS / YouTube PAC)
 .\GravProxy.exe --cli install
+.\GravProxy.exe --cli install --youtube-pac
 .\GravProxy.exe --cli install --smartdns
 .\GravProxy.exe --cli install --smartdns-url=smartdns://https://dns.dns-ai.ru/dns-query
 
 # Повторно перепатчить Antigravity, OpenCode, Claude Desktop и ярлыки
 .\GravProxy.exe --cli repatch
+.\GravProxy.exe --cli repatch --youtube-pac
 
 # Полное удаление, откат патчей/ярлыков/PAC и очистка %LOCALAPPDATA%\GravProxy
 .\GravProxy.exe --cli uninstall

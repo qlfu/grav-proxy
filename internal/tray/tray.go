@@ -167,11 +167,14 @@ type Service struct {
 	failedNodes     map[string]time.Time
 	recoverFailures int
 	lastRecoverFail time.Time
-	lastHappScanAt  time.Time
-	stopCh          chan struct{}
-	stopOnce        sync.Once
-	probeVlessFn    func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
-	findHappFn      func(...string) happ.HappDiscovery
+	lastHappScanAt   time.Time
+	lastVPNProbeAt   time.Time
+	stopCh           chan struct{}
+	stopOnce         sync.Once
+	probeVlessFn     func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
+	findHappFn       func(...string) happ.HappDiscovery
+	detectVPNFn      func() string
+	checkDirectVPNFn func(context.Context) (bool, string)
 }
 
 var activeService atomic.Pointer[Service]
@@ -237,6 +240,7 @@ func Run(selfExe string) error {
 			pacPort := svc.cfg.PACPort
 			pacMode := svc.cfg.PACMode
 			pacEnabled := svc.cfg.Components.BrowserPAC
+			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns"
 			checkAt := svc.lastCheckAt
 			checkOk := svc.lastCheckOk
 			svc.mu.Unlock()
@@ -261,6 +265,7 @@ func Run(selfExe string) error {
 				"uptimeSec":     int64(time.Since(svc.startedAt).Seconds()),
 				"pacMode":       pacMode,
 				"pacActive":     pacActive,
+				"youtubePac":    youtubePAC,
 				"externalProxy": extProxy,
 				"lastCheckAt":   checkAt,
 				"lastCheckOk":   checkOk,
@@ -282,6 +287,9 @@ func Run(selfExe string) error {
 			svc.recoverFailures = 0
 			svc.lastRecoverFail = time.Time{}
 			svc.mu.Unlock()
+			if svc.pacSrv != nil {
+				svc.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(c))
+			}
 			if err := svc.startProxyFromConfig(); err != nil {
 				svc.logf("ERR", "Ошибка перезагрузки: %v", err)
 				return err
@@ -297,6 +305,7 @@ func Run(selfExe string) error {
 			svc.shutdown()
 		},
 	})
+	svc.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(cfg))
 	if err := svc.pacSrv.Start(); err != nil {
 		svc.logf("ERR", "Ошибка PAC-сервера :%d: %v", cfg.PACPort, err)
 	} else {
@@ -322,6 +331,13 @@ func Run(selfExe string) error {
 	return svc.runMessageLoop(icoPath)
 }
 
+func pacCustomDomainsForConfig(c config.Config) []string {
+	if c.Mode == "smartdns" {
+		return nil
+	}
+	return pac.CustomDomainsForConfig(c.Components.YouTubePAC)
+}
+
 func (s *Service) logf(level, format string, args ...any) {
 	if s == nil || s.logs == nil {
 		return
@@ -329,10 +345,57 @@ func (s *Service) logf(level, format string, args ...any) {
 	s.logs.Add(level, fmt.Sprintf(format, args...))
 }
 
+func (s *Service) detectVPN() string {
+	if s.detectVPNFn != nil {
+		return s.detectVPNFn()
+	}
+	return detectExternalVPNTunnel()
+}
+
+func (s *Service) checkDirectVPN(ctx context.Context) (bool, string) {
+	if s.checkDirectVPNFn != nil {
+		return s.checkDirectVPNFn(ctx)
+	}
+	return checkDirectVPNRoute(ctx)
+}
+
+func (s *Service) directVPNEndpoint() (happ.Endpoint, string, bool) {
+	if s.activeFailedNodes()["direct://system-vpn"] {
+		return happ.Endpoint{}, "", false
+	}
+	vpnName := strings.TrimSpace(s.detectVPN())
+	if vpnName == "" {
+		return happ.Endpoint{}, "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	ok, detail := s.checkDirectVPN(ctx)
+	if !ok {
+		return happ.Endpoint{}, detail, false
+	}
+	return happ.Endpoint{
+		Kind: happ.KindDirect,
+		Raw:  "direct://system-vpn",
+		Name: vpnName,
+	}, detail, true
+}
+
 func (s *Service) startProxyFromConfig() error {
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
+
+	if c.Mode == "vless" || c.Mode == "smartdns" {
+		if ep, detail, ok := s.directVPNEndpoint(); ok {
+			if err := s.mgr.Start(ep, c.ProxyPort); err == nil {
+				s.paused.Store(false)
+				s.setActiveInfo(ep.Summary())
+				s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
+				s.logf("NET", "Обнаружен системный VPN (%s, %s) — включён прямой режим без двойного туннеля (127.0.0.1:%d)", ep.Name, detail, c.ProxyPort)
+				return nil
+			}
+		}
+	}
 
 	ep, err := s.resolveEndpointForConfig(c, "")
 	if err != nil {
@@ -634,7 +697,40 @@ func (s *Service) recoverProxy(reason string) {
 	c := s.cfg
 	fails := s.recoverFailures
 	lastFail := s.lastRecoverFail
+	lastVPNProbe := s.lastVPNProbeAt
 	s.mu.Unlock()
+
+	curEp, _, _, _ := s.mgr.Active()
+	vpnName := strings.TrimSpace(s.detectVPN())
+	if curEp.Kind == happ.KindDirect && vpnName == "" {
+		s.logf("NET", "%s: системный VPN отключён — возврат на настроенный маршрут...", reason)
+		if err := s.startProxyFromConfig(); err != nil {
+			if fErr := s.failoverOrRepickLocked(); fErr != nil {
+				s.logf("ERR", "Не удалось вернуться на узел после отключения VPN: %v", fErr)
+				return
+			}
+		}
+		s.resetRecoverBackoff()
+		return
+	}
+	if curEp.Kind != happ.KindDirect && vpnName != "" && (c.Mode == "vless" || c.Mode == "smartdns") {
+		shouldProbeVPN := reason == "Смена сети" || reason == "Стартовая проверка узла" ||
+			lastVPNProbe.IsZero() || time.Since(lastVPNProbe) >= 3*time.Minute
+		if shouldProbeVPN {
+			s.mu.Lock()
+			s.lastVPNProbeAt = time.Now()
+			s.mu.Unlock()
+			if ep, detail, ok := s.directVPNEndpoint(); ok {
+				if err := s.mgr.Start(ep, c.ProxyPort); err == nil {
+					s.setActiveInfo(ep.Summary())
+					s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
+					s.logf("NET", "%s: обнаружен системный VPN (%s, %s) — включён прямой режим без двойного туннеля", reason, ep.Name, detail)
+					s.resetRecoverBackoff()
+					return
+				}
+			}
+		}
+	}
 
 	if backoff := recoverBackoff(fails); backoff > 0 && !lastFail.IsZero() && time.Since(lastFail) < backoff {
 		return
@@ -748,6 +844,9 @@ func (s *Service) backgroundLoop() {
 			if (slept || netChanged) && !s.paused.Load() && s.mgr.Running() {
 				if netChanged {
 					s.resetRecoverBackoff()
+					s.mu.Lock()
+					delete(s.failedNodes, "direct://system-vpn")
+					s.mu.Unlock()
 				}
 				why := "Смена сети"
 				if slept {

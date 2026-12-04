@@ -48,6 +48,39 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 		listenPort = 28080
 	}
 
+	if ep.Kind == happ.KindDirect {
+		cfg := map[string]any{
+			"log": map[string]any{"level": logLevel, "timestamp": true},
+			"dns": map[string]any{
+				"servers":  []any{map[string]any{"tag": "local-dns", "type": "local"}},
+				"final":    "local-dns",
+				"strategy": "ipv4_only",
+			},
+			"inbounds": []any{
+				map[string]any{
+					"type":        "mixed",
+					"tag":         "ag-in",
+					"listen":      "127.0.0.1",
+					"listen_port": listenPort,
+				},
+			},
+			"outbounds": []any{
+				map[string]any{
+					"type":                    "direct",
+					"tag":                     "direct-out",
+					"tcp_keep_alive":          "15s",
+					"tcp_keep_alive_interval": "10s",
+					"domain_resolver":         map[string]any{"server": "local-dns", "strategy": "ipv4_only"},
+				},
+			},
+			"route": map[string]any{
+				"default_domain_resolver": "local-dns",
+				"final":                   "direct-out",
+			},
+		}
+		return json.MarshalIndent(cfg, "", "  ")
+	}
+
 	if ep.Kind == happ.KindSmartDNS {
 		if ep.IsAuto {
 			return nil, fmt.Errorf("smartdns://auto must be resolved before building config")
@@ -101,11 +134,18 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 			},
 			"outbounds": []any{
 				map[string]any{
-					"type":            "direct",
-					"tag":             "vps-out",
-					"domain_resolver": map[string]any{"server": "smartdns", "strategy": "ipv4_only"},
+					"type":                    "direct",
+					"tag":                     "vps-out",
+					"tcp_keep_alive":          "15s",
+					"tcp_keep_alive_interval": "10s",
+					"domain_resolver":         map[string]any{"server": "smartdns", "strategy": "ipv4_only"},
 				},
-				map[string]any{"type": "direct", "tag": "direct-out"},
+				map[string]any{
+					"type":                    "direct",
+					"tag":                     "direct-out",
+					"tcp_keep_alive":          "15s",
+					"tcp_keep_alive_interval": "10s",
+				},
 			},
 			"route": map[string]any{
 				"default_domain_resolver": "smartdns",
@@ -143,7 +183,12 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 		},
 		"outbounds": []any{
 			out,
-			map[string]any{"type": "direct", "tag": "direct-out"},
+			map[string]any{
+				"type":                    "direct",
+				"tag":                     "direct-out",
+				"tcp_keep_alive":          "15s",
+				"tcp_keep_alive_interval": "10s",
+			},
 		},
 		"route": map[string]any{
 			"rules": []any{
@@ -159,10 +204,12 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 	if ep.Kind == happ.KindUpstream {
 		out := map[string]any{
-			"type":        ep.Protocol,
-			"tag":         tag,
-			"server":      ep.Server,
-			"server_port": ep.Port,
+			"type":                    ep.Protocol,
+			"tag":                     tag,
+			"server":                  ep.Server,
+			"server_port":             ep.Port,
+			"tcp_keep_alive":          "15s",
+			"tcp_keep_alive_interval": "10s",
 		}
 		if ep.Protocol == "socks" {
 			out["version"] = "5"
@@ -180,11 +227,13 @@ func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 	}
 
 	out := map[string]any{
-		"type":        "vless",
-		"tag":         tag,
-		"server":      ep.Server,
-		"server_port": ep.Port,
-		"uuid":        ep.UUID,
+		"type":                    "vless",
+		"tag":                     tag,
+		"server":                  ep.Server,
+		"server_port":             ep.Port,
+		"uuid":                    ep.UUID,
+		"tcp_keep_alive":          "15s",
+		"tcp_keep_alive_interval": "10s",
 	}
 	if ep.Flow != "" {
 		out["flow"] = ep.Flow
@@ -216,6 +265,8 @@ func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 		out["transport"] = map[string]any{
 			"type":         "grpc",
 			"service_name": ep.ServiceName,
+			"idle_timeout": "15s",
+			"ping_timeout": "15s",
 		}
 	case "ws":
 		ws := map[string]any{
@@ -237,8 +288,10 @@ func BuildOutboundMap(ep happ.Endpoint, tag string) map[string]any {
 		out["transport"] = hu
 	case "http", "h2":
 		h2 := map[string]any{
-			"type": "http",
-			"path": defaultSlash(ep.Path),
+			"type":         "http",
+			"path":         defaultSlash(ep.Path),
+			"idle_timeout": "15s",
+			"ping_timeout": "15s",
 		}
 		if ep.Host != "" {
 			h2["host"] = []string{ep.Host}
@@ -1069,7 +1122,7 @@ type ConnectivityCheckItem struct {
 	Optional   bool   `json:"optional"`
 }
 
-func evalGoogleGeo(code int, loc, body string) (allowed bool, country, detail string) {
+func EvalGoogleGeo(code int, loc, body string) (allowed bool, country, detail string) {
 	if m := googleRegionMatch.FindStringSubmatch(body); len(m) > 1 {
 		country = strings.TrimSpace(m[1])
 	}
@@ -1095,6 +1148,10 @@ func evalGoogleGeo(code int, loc, body string) (allowed bool, country, detail st
 		return true, "", "region allowed"
 	}
 	return false, "", fmt.Sprintf("HTTP %d", code)
+}
+
+func evalGoogleGeo(code int, loc, body string) (allowed bool, country, detail string) {
+	return EvalGoogleGeo(code, loc, body)
 }
 
 func TestConnectivity(ctx context.Context, proxyAddr string, isSmartDNS bool) []ConnectivityCheckItem {

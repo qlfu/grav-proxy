@@ -226,3 +226,26 @@ func TestCachedPACScriptAndSetCustomDomains(t *testing.T) {
 		t.Fatalf("expected cache invalidation on SetCustomDomains, got %q", updated2)
 	}
 }
+
+func TestYouTubePACOptInDomains(t *testing.T) {
+	if got := CustomDomainsForConfig(false); len(got) != 0 {
+		t.Fatalf("expected no custom domains when YouTube PAC disabled, got %v", got)
+	}
+	base := GeneratePACScript("127.0.0.1", 28080, CustomDomainsForConfig(false), true)
+	for _, host := range []string{"youtube.com", "googlevideo.com", "ytimg.com"} {
+		if strings.Contains(base, host) {
+			t.Fatalf("default PAC script must not include YouTube host %s", host)
+		}
+	}
+
+	ytDomains := CustomDomainsForConfig(true)
+	if len(ytDomains) != len(YouTubeDomains) {
+		t.Fatalf("expected %d YouTube domains, got %d", len(YouTubeDomains), len(ytDomains))
+	}
+	withYT := GeneratePACScript("127.0.0.1", 28080, ytDomains, true)
+	for _, host := range YouTubeDomains {
+		if !strings.Contains(withYT, `"`+host+`":1`) || !strings.Contains(withYT, `".`+host+`"`) {
+			t.Fatalf("YouTube PAC script missing exact/suffix entry for %s", host)
+		}
+	}
+}

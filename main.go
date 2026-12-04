@@ -274,14 +274,20 @@ func runCLI(selfExe string, args []string) int {
 		app := NewApp(selfExe)
 		app.logFn = func(s string) { fmt.Println(s) }
 		pacMode := cfg.PACMode
+		ytPAC := cfg.Components.YouTubePAC
 		for _, a := range args[1:] {
 			if strings.HasPrefix(a, "--pac-mode=") {
 				pacMode = strings.TrimPrefix(a, "--pac-mode=")
+			} else if a == "--youtube-pac" {
+				ytPAC = true
+			} else if a == "--no-youtube-pac" {
+				ytPAC = false
 			}
 		}
 		res := app.Repatch(InstallRequest{
 			Antigravity:   cfg.Components.Antigravity,
 			BrowserPAC:    cfg.Components.BrowserPAC,
+			YouTubePAC:    ytPAC,
 			PACMode:       pacMode,
 			OpenCode:      cfg.Components.OpenCode,
 			ClaudeDesktop: cfg.Components.ClaudeDesktop,
@@ -297,6 +303,7 @@ func runCLI(selfExe string, args []string) int {
 		smart := false
 		sdURL := cfg.SmartDNSURL
 		pacMode := cfg.PACMode
+		ytPAC := cfg.Components.YouTubePAC
 		for _, a := range args[1:] {
 			if a == "--smartdns" {
 				smart = true
@@ -305,6 +312,10 @@ func runCLI(selfExe string, args []string) int {
 				sdURL = strings.TrimPrefix(a, "--smartdns-url=")
 			} else if strings.HasPrefix(a, "--pac-mode=") {
 				pacMode = strings.TrimPrefix(a, "--pac-mode=")
+			} else if a == "--youtube-pac" {
+				ytPAC = true
+			} else if a == "--no-youtube-pac" {
+				ytPAC = false
 			}
 		}
 		app := NewApp(selfExe)
@@ -321,6 +332,7 @@ func runCLI(selfExe string, args []string) int {
 			Tray:            true,
 			Antigravity:     true,
 			BrowserPAC:      true,
+			YouTubePAC:      ytPAC,
 			PACMode:         pacMode,
 			OpenCode:        true,
 			ClaudeDesktop:   cfg.Components.ClaudeDesktop,

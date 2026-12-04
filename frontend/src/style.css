@@ -379,10 +379,51 @@ html, body {
 .pac-mode-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
   margin: 0 6px 5px 26px;
 }
 .seg-tab-sm { padding: 2px 8px; font-size: 10.5px; }
+.pac-sub-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 0 100%;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.pac-sub-check input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.chk-box-sm {
+  width: 13px;
+  height: 13px;
+  margin-top: 0;
+}
+.pac-sub-check input:checked + .chk-box-sm {
+  background: var(--primary-bg);
+  border-color: var(--primary-bg);
+}
+.pac-sub-check input:checked + .chk-box-sm::after {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 1px;
+  width: 3.5px;
+  height: 6.5px;
+  border: solid var(--primary-fg);
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+}
+.pac-sub-check.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .claude-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px; }
 .claude-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
 .claude-status { font-size: 10.5px; color: var(--text-muted); }

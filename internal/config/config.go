@@ -23,7 +23,7 @@ var (
 )
 
 const (
-	AppVersion      = "2.1.0"
+	AppVersion      = "2.1.1"
 	GitHubRepo      = "qlfu/grav-proxy"
 	DefaultProxy    = "http://127.0.0.1:28080"
 	DefaultProxyPt  = 28080
@@ -38,6 +38,7 @@ type Components struct {
 	Tray          bool `json:"tray"`
 	Antigravity   bool `json:"antigravity"`
 	BrowserPAC    bool `json:"browserPac"`
+	YouTubePAC    bool `json:"youtubePac"`
 	OpenCode      bool `json:"openCode"`
 	ClaudeDesktop bool `json:"claudeDesktop"`
 }

@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.1.0-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.1.1-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.0` SHA-256: `5D5A8885235A68B9AC45E92584A0AF50C4042AC101401B7EB6BDBF0ECE4A543B`, `33,849,856` bytes).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.1` SHA-256: `B7C5B0210160E5902808FF1BBA774DA741E300A00CD8B297C889C572C9AC8E93`, `33,876,992` bytes).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 
@@ -24,7 +24,8 @@ Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) b
   - `There was an unexpected issue setting up your account.` (`Your account is not eligible for Gemini Code Assist for individuals at this time`)
   Automatically reads your **Happ** client or subscription URL, tests **every** VLESS node through in-process `sing-box` against **Google GeoIP** (reading the full 600+ KB `policies.google.com/terms` page), **NotebookLM**, and **Gemini** (filtering `/sorry`), picks the best clean node, and patches `agy.exe` / `language_server*.exe` in-place with rollback backups in `%LOCALAPPDATA%\GravProxy\backups\`.
 - **Claude Desktop proxy & API-key mode (`3p`) on Windows**: writes `egressProxyUrl = http://127.0.0.1:28080` across `%LOCALAPPDATA%\Claude-3p\configLibrary\` (including MSIX VFS and `%APPDATA%\Claude-3p`) and optionally configures `deploymentMode: "3p"` (`sk-ant-...`, `sk-or-...`, or custom gateway) without administrator rights.
-- **Unblock Gemini Desktop, NotebookLM, v0.app, and OpenCode without slowing down your internet**: serves a local PAC router at `http://127.0.0.1:28081/proxy.pac` so **only targeted AI domains** go through `:28080` while regular traffic stays `DIRECT`.
+- **Unblock Gemini Desktop, NotebookLM, v0.app, and OpenCode without slowing down your internet**: serves a local PAC router at `http://127.0.0.1:28081/proxy.pac` so **only targeted AI domains and GitHub** (plus opt-in **YouTube in browser** in VLESS / proxy mode) go through `:28080` while regular traffic stays `DIRECT`.
+- **Clean coexistence with active system VPNs**: when an external system VPN tunnel already provides clean Google GeoIP, the tray service automatically switches `:28080` to direct passthrough (`KindDirect`) to avoid double-tunneling and seamlessly restores VLESS when the VPN disconnects.
 
 ---
 
@@ -81,13 +82,15 @@ Key `v2.0.0` capabilities:
 # Run connectivity checks through 127.0.0.1:28080
 .\GravProxy.exe --cli test
 
-# Unattended install (VLESS/Happ or SmartDNS)
+# Unattended install (VLESS/Happ, optional YouTube PAC, or SmartDNS)
 .\GravProxy.exe --cli install
+.\GravProxy.exe --cli install --youtube-pac
 .\GravProxy.exe --cli install --smartdns
 .\GravProxy.exe --cli install --smartdns-url=smartdns://https://dns.dns-ai.ru/dns-query
 
 # Re-patch Antigravity, OpenCode, Claude Desktop, and shortcuts
 .\GravProxy.exe --cli repatch
+.\GravProxy.exe --cli repatch --youtube-pac
 
 # Full uninstall and clean rollback
 .\GravProxy.exe --cli uninstall

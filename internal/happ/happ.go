@@ -28,6 +28,7 @@ const (
 	KindVLESS    Kind = "vless"
 	KindUpstream Kind = "upstream"
 	KindSmartDNS Kind = "smartdns"
+	KindDirect   Kind = "direct"
 )
 
 type Endpoint struct {
@@ -65,6 +66,11 @@ func (e Endpoint) Summary() string {
 			return "SmartDNS (auto)"
 		}
 		return fmt.Sprintf("SmartDNS: %s (%s)", e.Server, strings.ToUpper(e.DNSType))
+	case KindDirect:
+		if e.Name != "" {
+			return fmt.Sprintf("Прямой (VPN: %s)", e.Name)
+		}
+		return "Прямой (системный VPN)"
 	case KindUpstream:
 		proto := e.Protocol
 		if proto == "socks" {

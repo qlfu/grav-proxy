@@ -109,6 +109,26 @@ var DefaultDomains = []string{
 	"github.githubassets.com",
 }
 
+var YouTubeDomains = []string{
+	"youtube.com",
+	"youtu.be",
+	"googlevideo.com",
+	"ytimg.com",
+	"ggpht.com",
+	"youtubei.googleapis.com",
+	"jnn-pa.googleapis.com",
+	"youtube-nocookie.com",
+}
+
+func CustomDomainsForConfig(includeYouTube bool) []string {
+	if !includeYouTube {
+		return nil
+	}
+	out := make([]string, len(YouTubeDomains))
+	copy(out, YouTubeDomains)
+	return out
+}
+
 var domainValidRe = regexp.MustCompile(`^[a-z0-9.-]+$`)
 
 func MatchDomain(host, domain string) bool {

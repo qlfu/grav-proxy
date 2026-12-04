@@ -205,6 +205,7 @@ func buildSplitHTTPConfig(ep happ.Endpoint) (*splithttp.Config, error) {
 		CMaxReuseTimes:   &splithttp.RangeConfig{},
 		HMaxRequestTimes: &splithttp.RangeConfig{From: 600, To: 900},
 		HMaxReusableSecs: &splithttp.RangeConfig{From: 1800, To: 3000},
+		HKeepAlivePeriod: 15,
 	}
 	if ex.Xmux != nil {
 		xmux = &splithttp.XmuxConfig{
@@ -217,6 +218,16 @@ func buildSplitHTTPConfig(ep happ.Endpoint) (*splithttp.Config, error) {
 		}
 		if xmux.MaxConnections.To > 0 && xmux.MaxConcurrency.To > 0 {
 			xmux.MaxConnections = &splithttp.RangeConfig{}
+		}
+		if xmux.MaxConcurrency.To == 0 && xmux.MaxConnections.To > 0 {
+			if xmux.MaxConnections.To < 4 {
+				xmux.MaxConnections = &splithttp.RangeConfig{From: 4, To: 6}
+			} else if xmux.MaxConnections.From < 4 {
+				xmux.MaxConnections.From = 4
+			}
+		}
+		if xmux.HKeepAlivePeriod == 0 {
+			xmux.HKeepAlivePeriod = 15
 		}
 	}
 
@@ -277,7 +288,9 @@ func buildXrayOutbound(ep happ.Endpoint, tag string) (*xraycore.OutboundHandlerC
 	stream := &internet.StreamConfig{
 		ProtocolName: "splithttp",
 		SocketSettings: &internet.SocketConfig{
-			DomainStrategy: internet.DomainStrategy_USE_IP4,
+			DomainStrategy:       internet.DomainStrategy_USE_IP4,
+			TcpKeepAliveIdle:     15,
+			TcpKeepAliveInterval: 10,
 		},
 	}
 
@@ -395,6 +408,21 @@ func xrayLogConfig(logLevel string) *applog.Config {
 	}
 }
 
+func xraySessionPolicy() *policy.Config {
+	return &policy.Config{
+		Level: map[uint32]*policy.Policy{
+			0: {
+				Timeout: &policy.Policy_Timeout{
+					Handshake:      &policy.Second{Value: 60},
+					ConnectionIdle: &policy.Second{Value: 900},
+					UplinkOnly:     &policy.Second{Value: 5},
+					DownlinkOnly:   &policy.Second{Value: 10},
+				},
+			},
+		},
+	}
+}
+
 func BuildXrayConfig(ep happ.Endpoint, listenPort int, logLevel string) (*xraycore.Config, error) {
 	if listenPort <= 0 || listenPort > 65535 {
 		listenPort = 28080
@@ -434,7 +462,7 @@ func BuildXrayConfig(ep happ.Endpoint, listenPort int, logLevel string) (*xrayco
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-			serial.ToTypedMessage(&policy.Config{}),
+			serial.ToTypedMessage(xraySessionPolicy()),
 			serial.ToTypedMessage(routerCfg),
 		},
 		Inbound:  []*xraycore.InboundHandlerConfig{buildXrayMixedInbound("ag-in", listenPort)},

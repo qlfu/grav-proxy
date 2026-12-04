@@ -2,6 +2,21 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.1.1` — Long SSE Stream Stability, External VPN Direct Passthrough & Optional YouTube PAC
+
+- **Fixed long Antigravity SSE stream drops and 10m idle stalls (`internal/engine`)**:
+  - Added explicit Xray session policy `xraySessionPolicy` (`Handshake: 60s`, `ConnectionIdle: 900s`, `UplinkOnly: 5s`, `DownlinkOnly: 10s`), socket-level TCP keepalive (`TcpKeepAliveIdle: 15s`, `TcpKeepAliveInterval: 10s`), and mandatory `xmux.HKeepAlivePeriod = 15s` on XHTTP outbounds.
+  - Added `tcp_keep_alive: "15s"` and `tcp_keep_alive_interval: "10s"` across all `sing-box` outbounds (`vless`, `direct`, `socks`, `http`, `smartdns`), plus `idle_timeout: "15s"` and `ping_timeout: "15s"` on `grpc` and `http`/`h2` transports.
+  - Raised the `xmux.maxConnections` floor to `4-6` when an XHTTP subscription specifies `<4` without `maxConcurrency`, preventing heavy browser downloads/video from starving concurrent SSE streams.
+- **Automatic direct passthrough when an external VPN is active (`KindDirect`, `internal/tray`, `internal/happ`, `internal/engine`)**:
+  - Eliminates double-tunneling (`GravProxy XHTTP` nested inside an active system VPN TUN such as Blook VPN), which caused silent `unexpected EOF` drops and `10m0s` stream timeouts.
+  - Detects active VPN TUN interfaces (`matchVPNTunnelInterface`, excluding `vEthernet`/`WSL`/`Docker`/`Hyper-V`) and verifies direct egress (`checkDirectVPNRoute`: `EvalGoogleGeo` + `daily-cloudcode-pa.googleapis.com` + `api.anthropic.com`). When the external VPN already provides clean GeoIP, `:28080` switches to `Direct (VPN: <name>)` (`KindDirect`) and falls back to VLESS / SmartDNS immediately once the VPN disconnects.
+- **Opt-in YouTube routing in Browser PAC (`youtubePac`, off by default)**:
+  - Added an opt-in **YouTube in browser (VLESS / proxy only)** toggle under Browser PAC (and `--youtube-pac` / `--no-youtube-pac` CLI flags), adding `youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`, `ggpht.com`, `youtubei.googleapis.com`, `jnn-pa.googleapis.com`, and `youtube-nocookie.com` to `/proxy.pac`.
+  - Automatically disabled in `SmartDNS` mode (SNI proxies do not carry `googlevideo.com`); active state shows `+ YT` in the sidebar.
+
+---
+
 ## `v2.1.0` — Deep Refactoring, 39% Smaller Binary, Faster Probing & Reliability Hardening
 
 - **38.9% smaller single binary (`52.79 MB` → `32.28 MB`, `-346` Go packages)**:

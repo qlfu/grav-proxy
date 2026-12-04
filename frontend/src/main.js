@@ -75,6 +75,7 @@ function setBusy(v) {
   });
   const uninstallBtn = $('btn-uninstall');
   if (uninstallBtn) uninstallBtn.disabled = v || !state.installed;
+  updateYouTubePacState();
 }
 
 function applyTheme(theme) {
@@ -100,6 +101,7 @@ function setMode(mode) {
   document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mode));
   $('panel-vless').classList.toggle('hidden', state.mode !== 'vless');
   $('panel-smartdns').classList.toggle('hidden', state.mode !== 'smartdns');
+  updateYouTubePacState();
   updateEndpointSummary();
 }
 
@@ -159,12 +161,28 @@ function setPacMode(mode) {
   document.querySelectorAll('[data-pac-mode]').forEach((b) => b.classList.toggle('active', b.dataset.pacMode === state.pacMode));
 }
 
+function updateYouTubePacState() {
+  const chk = $('chk-youtube-pac');
+  const lbl = $('lbl-youtube-pac');
+  const txt = $('txt-youtube-pac-label');
+  if (!chk || !lbl) return;
+  const blocked = state.mode === 'smartdns' || !$('chk-pac').checked;
+  chk.disabled = blocked || state.busy;
+  lbl.classList.toggle('disabled', blocked);
+  if (txt) {
+    txt.textContent = state.mode === 'smartdns'
+      ? 'YouTube в браузере (недоступно в SmartDNS)'
+      : 'YouTube в браузере (только VLESS / прокси)';
+  }
+}
+
 function updateComponentCounter() {
   const ids = ['chk-tray', 'chk-ag', 'chk-pac', 'chk-oc', 'chk-claude'];
   const cnt = ids.filter((id) => $(id).checked).length;
   $('txt-comp-count').textContent = `${cnt} / 5`;
   $('panel-pac-mode').classList.toggle('hidden', !$('chk-pac').checked);
   $('panel-claude-inputs').classList.toggle('hidden', !$('chk-claude').checked);
+  updateYouTubePacState();
 }
 
 function collectRequest() {
@@ -180,6 +198,7 @@ function collectRequest() {
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
     browserPac: $('chk-pac').checked,
+    youtubePac: $('chk-youtube-pac').checked,
     pacMode: state.pacMode,
     openCode: $('chk-oc').checked,
     claudeDesktop: $('chk-claude').checked,
@@ -242,11 +261,11 @@ function applyLiveStatus(st) {
     switch (st.pacState) {
       case 'browser':
         pacDot.className = 'sq-dot ok';
-        pacTxt.textContent = 'Браузеры (:28081)';
+        pacTxt.textContent = st.youtubePac ? 'Браузеры + YT (:28081)' : 'Браузеры (:28081)';
         break;
       case 'ok':
         pacDot.className = 'sq-dot ok';
-        pacTxt.textContent = 'WinINet (:28081)';
+        pacTxt.textContent = st.youtubePac ? 'WinINet + YT (:28081)' : 'WinINet (:28081)';
         break;
       case 'external':
         pacDot.className = 'sq-dot warn';
@@ -273,7 +292,8 @@ function refreshSidebarState(st) {
     pacRunning: st.pacRunning,
     activeNode: st.activeEndpoint || '',
     mode: st.config?.mode || '',
-    pacState: st.config?.components?.browserPac ? (st.pacRunning ? pacOkState : 'missing') : 'off'
+    pacState: st.config?.components?.browserPac ? (st.pacRunning ? pacOkState : 'missing') : 'off',
+    youtubePac: !!(st.config?.components?.youtubePac && st.config?.mode !== 'smartdns')
   });
   $('txt-target-path').textContent = st.shortDataDir || 'AppData\\Local\\GravProxy';
 }
@@ -554,6 +574,7 @@ async function init() {
     $('chk-tray').checked = st.config.components.tray;
     $('chk-ag').checked = st.config.components.antigravity;
     $('chk-pac').checked = st.config.components.browserPac;
+    $('chk-youtube-pac').checked = !!st.config.components.youtubePac;
     setPacMode(st.config.pacMode || 'browser');
     $('chk-oc').checked = st.config.components.openCode;
     $('chk-claude').checked = st.config.components.claudeDesktop;

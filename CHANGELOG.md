@@ -2,6 +2,21 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.1.1` — Стабильность длинных SSE-стримов, прямой режим при активном VPN и опциональный YouTube в PAC
+
+- **Устранение зависаний и обрывов длинных SSE-стримов Antigravity (`internal/engine`)**:
+  - В `xray-core` (`internal/engine/xray.go`) добавлена явная политика сессий `xraySessionPolicy` (`Handshake: 60s`, `ConnectionIdle: 900s`, `UplinkOnly: 5s`, `DownlinkOnly: 10s`), TCP keepalive на сокете (`TcpKeepAliveIdle: 15s`, `TcpKeepAliveInterval: 10s`) и принудительный `xmux.HKeepAlivePeriod = 15s` для XHTTP-подключений.
+  - В `sing-box` (`internal/engine/engine.go`) добавлены `tcp_keep_alive: "15s"` и `tcp_keep_alive_interval: "10s"` на все исходящие outbound-подключения (`vless`, `direct`, `socks`, `http`, `smartdns`), а также `idle_timeout: "15s"` / `ping_timeout: "15s"` на `grpc` и `http`/`h2` транспортах.
+  - Нижний порог `xmux.maxConnections` для XHTTP повышен до `4-6` (если подписка задаёт `3-3` без `maxConcurrency`), чтобы пиковая нагрузка браузера не душила долгие SSE-стримы IDE.
+- **Автоматический прямой режим при активном системном VPN (`KindDirect`, `internal/tray`, `internal/happ`, `internal/engine`)**:
+  - Устранено двойное туннелирование (`GravProxy XHTTP` поверх активного системного VPN, например Blook VPN TUN), которое вызывало обрывы `unexpected EOF` и `stream idle timeout (10m0s)`.
+  - При обнаружении активного VPN-туннеля (`matchVPNTunnelInterface` — `198.18.0.0/15` и известные TUN-интерфейсы с исключением `vEthernet`/`WSL`/`Docker`/`Hyper-V`) трей проверяет прямой выход (`checkDirectVPNRoute`: `EvalGoogleGeo` + `daily-cloudcode-pa.googleapis.com` + `api.anthropic.com`). Если внешний VPN уже даёт чистый GeoIP, локальный прокси `:28080` автоматически переключается на `Прямой (VPN: <имя>)` (`KindDirect`), а при отключении VPN мгновенно возвращается на VLESS / SmartDNS.
+- **Опциональный YouTube в браузерном PAC (`youtubePac`, по умолчанию выкл.)**:
+  - Под компонентом Browser PAC добавлена настройка **«YouTube в браузере (только VLESS / прокси)»** (`--youtube-pac` / `--no-youtube-pac` в CLI): добавляет в `/proxy.pac` домены `youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`, `ggpht.com`, `youtubei.googleapis.com`, `jnn-pa.googleapis.com`, `youtube-nocookie.com`.
+  - В режиме `SmartDNS` опция автоматически отключается (SNI-прокси не обслуживают видеопоток `googlevideo.com`); статус `+ YT` отображается в сайдбаре.
+
+---
+
 ## `v2.1.0` — Глубокий рефакторинг, сжатие бинарника на 39%, ускорение пробинга и повышение надёжности
 
 - **Уменьшение бинарника на 38.9% (`52.79 MB` → `32.28 MB`, `-346` Go-пакетов)**:

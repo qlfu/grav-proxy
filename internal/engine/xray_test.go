@@ -8,13 +8,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
 	xraycore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
 )
@@ -294,6 +298,100 @@ func TestWaitPortsReadyContextCancel(t *testing.T) {
 	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("waitPortsReady took too long on cancelled ctx: %v", time.Since(start))
+	}
+}
+
+func TestXrayKeepAliveAndPolicyDefaults(t *testing.T) {
+	raw := `vless://11111111-2222-3333-4444-555555555555@de.example.com:443?type=xhttp&security=tls&sni=de.example.com&fp=chrome&alpn=h2%2Chttp%2F1.1&mode=stream-one&path=%2Fx&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A%223-3%22%7D%7D`
+	ep, ok := happ.ParseVlessURL(raw)
+	if !ok {
+		t.Fatal("ParseVlessURL failed")
+	}
+	pbCfg, err := BuildXrayConfig(ep, 28955, "warning")
+	if err != nil {
+		t.Fatalf("BuildXrayConfig failed: %v", err)
+	}
+
+	var foundPolicy bool
+	for _, app := range pbCfg.App {
+		inst, err := app.GetInstance()
+		if err != nil {
+			continue
+		}
+		if pc, ok := inst.(*policy.Config); ok {
+			foundPolicy = true
+			lv := pc.Level[0]
+			if lv == nil || lv.Timeout == nil || lv.Timeout.ConnectionIdle == nil || lv.Timeout.ConnectionIdle.Value < 900 {
+				t.Fatalf("expected ConnectionIdle >= 900s, got %+v", lv)
+			}
+		}
+	}
+	if !foundPolicy {
+		t.Fatal("expected policy.Config in Xray config")
+	}
+
+	scInst, err := pbCfg.Outbound[0].SenderSettings.GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scInst.(*proxyman.SenderConfig)
+	sock := sc.StreamSettings.SocketSettings
+	if sock.TcpKeepAliveIdle != 15 || sock.TcpKeepAliveInterval != 10 {
+		t.Fatalf("expected TCP keepalive 15/10, got %d/%d", sock.TcpKeepAliveIdle, sock.TcpKeepAliveInterval)
+	}
+	shInst, err := sc.StreamSettings.TransportSettings[0].Settings.GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := shInst.(*splithttp.Config)
+	if sh.Xmux == nil || sh.Xmux.HKeepAlivePeriod != 15 {
+		t.Fatalf("expected Xmux HKeepAlivePeriod=15, got %+v", sh.Xmux)
+	}
+	if sh.Xmux.MaxConnections == nil || sh.Xmux.MaxConnections.From != 4 || sh.Xmux.MaxConnections.To != 6 {
+		t.Fatalf("expected Xmux MaxConnections raised from 3-3 to 4-6, got %+v", sh.Xmux.MaxConnections)
+	}
+}
+
+func TestDirectKindSingBoxConfigAndStart(t *testing.T) {
+	ep := happ.Endpoint{Kind: happ.KindDirect, Raw: "direct://system-vpn", Name: "Blook"}
+	cfgJSON, err := BuildConfigJSON(ep, 28960, "error")
+	if err != nil {
+		t.Fatalf("BuildConfigJSON(KindDirect) failed: %v", err)
+	}
+	if !strings.Contains(string(cfgJSON), `"tcp_keep_alive": "15s"`) {
+		t.Fatalf("expected tcp_keep_alive in KindDirect config:\n%s", string(cfgJSON))
+	}
+
+	ports, err := ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager()
+	defer mgr.Stop()
+	if err := mgr.Start(ep, ports[0]); err != nil {
+		t.Fatalf("Manager.Start(KindDirect) failed: %v", err)
+	}
+	if err := waitPortsReady(context.Background(), ports, 2*time.Second); err != nil {
+		t.Fatalf("KindDirect port not ready: %v", err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct-ok"))
+	}))
+	defer ts.Close()
+
+	tr, err := newProxyTransport(fmt.Sprintf("http://127.0.0.1:%d", ports[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr, Timeout: 3 * time.Second}).Get(ts.URL)
+	if err != nil {
+		t.Fatalf("HTTP proxy request through KindDirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", resp.StatusCode)
 	}
 }
 

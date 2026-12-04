@@ -303,6 +303,7 @@ type InstallRequest struct {
 	Tray            bool   `json:"tray"`
 	Antigravity     bool   `json:"antigravity"`
 	BrowserPAC      bool   `json:"browserPac"`
+	YouTubePAC      bool   `json:"youtubePac"`
 	PACMode         string `json:"pacMode"` // "browser" | "system"
 	OpenCode        bool   `json:"openCode"`
 	ClaudeDesktop   bool   `json:"claudeDesktop"`
@@ -371,6 +372,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		Tray:          req.Tray,
 		Antigravity:   req.Antigravity,
 		BrowserPAC:    req.BrowserPAC,
+		YouTubePAC:    req.YouTubePAC,
 		OpenCode:      req.OpenCode,
 		ClaudeDesktop: req.ClaudeDesktop,
 	}
@@ -596,12 +598,20 @@ func (a *App) Install(req InstallRequest) ActionResult {
 
 func (a *App) configurePACMode(dataDir string, cfg config.Config) error {
 	pacURL := pac.DefaultPACURL(cfg.PACPort)
+	ytSuffix := ""
+	if cfg.Components.YouTubePAC {
+		if cfg.Mode == "smartdns" {
+			a.log("  [INFO] YouTube в PAC пропущен в режиме SmartDNS (доступно только в VLESS / прокси)")
+		} else {
+			ytSuffix = " + YouTube"
+		}
+	}
 	if cfg.PACMode == "system" {
 		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
 		if err := pac.EnableSystemPAC(pacURL, dataDir, cfg.PACPort); err != nil {
 			return err
 		}
-		a.log("  [OK] Browser PAC (WinINet) включён: " + pacURL)
+		a.log("  [OK] Browser PAC (WinINet" + ytSuffix + ") включён: " + pacURL)
 		return nil
 	}
 
@@ -610,8 +620,8 @@ func (a *App) configurePACMode(dataDir string, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	a.log(fmt.Sprintf("  [OK] Browser PAC (без WinINet): ярлыков=%d, URL-обработчиков=%d, автозапуск=%d — совместимо с Blook VPN",
-		sum.Shortcuts, sum.Handlers, sum.RunEntries))
+	a.log(fmt.Sprintf("  [OK] Browser PAC (без WinINet%s): ярлыков=%d, URL-обработчиков=%d, автозапуск=%d — совместимо с Blook VPN",
+		ytSuffix, sum.Shortcuts, sum.Handlers, sum.RunEntries))
 	if patcher.IsAnyChromiumBrowserRunning() {
 		a.log("  [INFO] Перезапустите Chrome / Edge / Gemini один раз, чтобы браузер подхватил --proxy-pac-url")
 	}
@@ -761,13 +771,15 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 	cfg, dataDir, _ := config.Load()
 	oldPACMode := cfg.PACMode
 	oldBrowserPAC := cfg.Components.BrowserPAC
+	oldYouTubePAC := cfg.Components.YouTubePAC
 	if strings.EqualFold(strings.TrimSpace(req.PACMode), "system") {
 		cfg.PACMode = "system"
 	} else {
 		cfg.PACMode = "browser"
 	}
 	cfg.Components.BrowserPAC = req.BrowserPAC
-	pacChanged := cfg.PACMode != oldPACMode || cfg.Components.BrowserPAC != oldBrowserPAC
+	cfg.Components.YouTubePAC = req.YouTubePAC
+	pacChanged := cfg.PACMode != oldPACMode || cfg.Components.BrowserPAC != oldBrowserPAC || cfg.Components.YouTubePAC != oldYouTubePAC
 	if pacChanged {
 		_ = config.SaveToDir(dataDir, cfg)
 	}
@@ -1145,6 +1157,7 @@ type LiveStatus struct {
 	ActiveNode   string `json:"activeNode"`
 	Mode         string `json:"mode"`
 	PACState     string `json:"pacState"`
+	YouTubePAC   bool   `json:"youtubePac"`
 	UptimeSec    int64  `json:"uptimeSec"`
 	LastCheckAt  string `json:"lastCheckAt"`
 	LastCheckOk  bool   `json:"lastCheckOk"`
@@ -1192,6 +1205,7 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 		PACRunning:   pacOpen,
 		Mode:         c.Mode,
 		PACState:     "off",
+		YouTubePAC:   c.Components.YouTubePAC && c.Mode != "smartdns",
 	}
 
 	if pacOpen {
@@ -1204,6 +1218,9 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 			}
 			if p, ok := st["paused"].(bool); ok {
 				ls.Paused = p
+			}
+			if yt, ok := st["youtubePac"].(bool); ok {
+				ls.YouTubePAC = yt
 			}
 			if up, ok := st["uptimeSec"].(float64); ok {
 				ls.UptimeSec = int64(up)
