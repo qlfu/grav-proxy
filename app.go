@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,6 +149,22 @@ func (a *App) setStep(key, state, text string) {
 	}
 }
 
+type NodeOption struct {
+	Key         string `json:"key"`
+	Raw         string `json:"raw"`
+	Name        string `json:"name"`
+	Server      string `json:"server"`
+	Port        int    `json:"port"`
+	Country     string `json:"country,omitempty"`
+	LatencyMs   int64  `json:"latencyMs,omitempty"`
+	GoogleClean bool   `json:"googleClean"`
+	Reachable   bool   `json:"reachable"`
+	Probed      bool   `json:"probed"`
+	Stability   string `json:"stability"`
+	HoldMs      int64  `json:"holdMs,omitempty"`
+	Active      bool   `json:"active,omitempty"`
+}
+
 type InitialState struct {
 	Version        string                `json:"version"`
 	DataDir        string                `json:"dataDir"`
@@ -157,6 +175,7 @@ type InitialState struct {
 	ProxyRunning   bool                  `json:"proxyRunning"`
 	PACRunning     bool                  `json:"pacRunning"`
 	ActiveEndpoint string                `json:"activeEndpoint"`
+	Nodes          []NodeOption          `json:"nodes,omitempty"`
 	AntigravityOK  bool                  `json:"antigravityOk"`
 	OpenCodeOK     bool                  `json:"openCodeOk"`
 	BypassWarnings []string              `json:"bypassWarnings"`
@@ -192,16 +211,36 @@ func (a *App) GetInitialState() InitialState {
 	}
 
 	activeSummary := ""
+	activeKey := ""
 	if pacOpen {
 		if st := a.queryTrayStatus(dataDir, cfg.PACPort); st != nil {
 			if s, ok := st["endpoint"].(string); ok {
 				activeSummary = s
 			}
+			if k, ok := st["endpointKey"].(string); ok {
+				activeKey = k
+			}
+		}
+	}
+	if activeKey == "" && cfg.EndpointURL != "" {
+		if ep, ok := happ.ParseProxyEndpointURL(cfg.EndpointURL); ok {
+			activeKey = engine.StabilityKey(ep)
 		}
 	}
 	var disc happ.HappDiscovery
 	if cfg.EndpointURL == "" && cfg.SubscriptionURL == "" {
 		disc = happ.FindHappConfig()
+	}
+
+	var initialNodes []NodeOption
+	subForInit := strings.TrimSpace(cfg.SubscriptionURL)
+	if subForInit == "" {
+		subForInit = strings.TrimSpace(disc.SubURL)
+	}
+	if happ.IsBlookAutoURL(subForInit) {
+		if nodes, _, err := happ.LoadBlookNodes(); err == nil && len(nodes) > 0 {
+			initialNodes = buildNodeOptions(dataDir, nodes, nil, activeKey)
+		}
 	}
 
 	return InitialState{
@@ -214,6 +253,7 @@ func (a *App) GetInitialState() InitialState {
 		ProxyRunning:   pOpen,
 		PACRunning:     pacOpen,
 		ActiveEndpoint: activeSummary,
+		Nodes:          initialNodes,
 		AntigravityOK:  len(patcher.FindAntigravityRoots()) > 0,
 		OpenCodeOK:     patcher.FindOpenCodeCLI() != "" || patcher.FindOpenCodeGUI() != "",
 		BypassWarnings: patcher.DetectConflictingBypass(),
@@ -299,6 +339,8 @@ type InstallRequest struct {
 	Mode            string `json:"mode"` // "vless" | "smartdns" | "upstream"
 	EndpointInput   string `json:"endpointInput"`
 	SubscriptionURL string `json:"subscriptionUrl"`
+	SelectedNodeRaw string `json:"selectedNodeRaw"`
+	PinnedNode      bool   `json:"pinnedNode"`
 	SmartDNSURL     string `json:"smartDnsUrl"`
 	Tray            bool   `json:"tray"`
 	Antigravity     bool   `json:"antigravity"`
@@ -329,6 +371,7 @@ func applyEndpointSelection(cfg *config.Config, mode, endpointURL, smartDNSURL s
 		cfg.SmartDNSURL = smartDNSURL
 	}
 	cfg.SubscriptionURL = ""
+	cfg.PinnedNode = false
 }
 
 func (a *App) Install(req InstallRequest) ActionResult {
@@ -461,47 +504,60 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			}
 			if subIn != "" {
 				cfg.SubscriptionURL = subIn
-				sub := happ.FetchSubscriptionDetailed(ctx, subIn)
-				if len(sub.Nodes) == 0 {
-					msg := "Не удалось получить узлы подписки: " + sub.Error
-					a.log("  [FAIL] " + msg)
-					a.setStep("files", "fail", "ошибка")
-					return ActionResult{OK: false, Message: msg, Issues: 1}
-				}
-				a.setProgress(32, "Проверка узлов подписки...")
-				a.log(fmt.Sprintf("  [INFO] Найдено узлов: %d (%s), проверяю Google GeoIP...", len(sub.Nodes), sub.Via))
-				probes, err := engine.ProbeVlessNodes(ctx, sub.Nodes)
-				if err != nil || len(probes) == 0 {
-					msg := "Не удалось проверить узлы подписки"
-					if err != nil {
-						msg = err.Error()
+				if req.PinnedNode && strings.TrimSpace(req.SelectedNodeRaw) != "" {
+					if selEp, ok := happ.ParseProxyEndpointURL(req.SelectedNodeRaw); ok {
+						cfg.EndpointURL = selEp.Raw
+						cfg.PinnedNode = true
+						a.log("  [OK] Выбран узел вручную: " + selEp.Summary())
+					} else {
+						cfg.PinnedNode = false
 					}
-					a.log("  [FAIL] " + msg)
-					a.setStep("files", "fail", "ошибка")
-					return ActionResult{OK: false, Message: msg, Issues: 1}
+				} else {
+					cfg.PinnedNode = false
 				}
-				a.setProgress(38, "Сохранение конфигурации...")
-				chosen := probes[0]
-				if !chosen.Reachable {
-					msg := fmt.Sprintf("Не удалось подключиться ни к одному из %d VLESS-узлов подписки (%s)", len(sub.Nodes), chosen.Diagnostics)
-					a.log("  [FAIL] " + msg)
-					a.setStep("files", "fail", "ошибка")
-					return ActionResult{OK: false, Message: msg, Issues: 1}
-				}
-				cleanCnt, gemCnt := 0, 0
-				for _, p := range probes {
-					if p.GoogleClean {
-						cleanCnt++
+				if !cfg.PinnedNode {
+					sub := happ.FetchSubscriptionDetailed(ctx, subIn)
+					if len(sub.Nodes) == 0 {
+						msg := "Не удалось получить узлы подписки: " + sub.Error
+						a.log("  [FAIL] " + msg)
+						a.setStep("files", "fail", "ошибка")
+						return ActionResult{OK: false, Message: msg, Issues: 1}
 					}
-					if p.GeminiClean {
-						gemCnt++
+					a.setProgress(32, "Проверка узлов подписки...")
+					a.log(fmt.Sprintf("  [INFO] Найдено узлов: %d (%s), проверяю Google GeoIP и стабильность...", len(sub.Nodes), sub.Via))
+					probes, err := engine.ProbeVlessNodesCached(ctx, dataDir, sub.Nodes, false)
+					if err != nil || len(probes) == 0 {
+						msg := "Не удалось проверить узлы подписки"
+						if err != nil {
+							msg = err.Error()
+						}
+						a.log("  [FAIL] " + msg)
+						a.setStep("files", "fail", "ошибка")
+						return ActionResult{OK: false, Message: msg, Issues: 1}
 					}
-				}
-				cfg.EndpointURL = chosen.Endpoint.Raw
-				a.log(fmt.Sprintf("  [OK] Выбран узел: %s (%s, %d ms, clean=%v, gemini=%v, nb=%v; чистых=%d, Gemini=%d)",
-					chosen.Endpoint.Summary(), chosen.Country, chosen.LatencyMs, chosen.GoogleClean, chosen.GeminiClean, chosen.NotebookOk, cleanCnt, gemCnt))
-				if cleanCnt == 0 {
-					a.log("  [WARN] Ни один узел не прошёл Google GeoIP (чистых=0) — Antigravity и NotebookLM могут вернуть 400/unsupported")
+					a.setProgress(38, "Сохранение конфигурации...")
+					chosen := probes[0]
+					if !chosen.Reachable {
+						msg := fmt.Sprintf("Не удалось подключиться ни к одному из %d VLESS-узлов подписки (%s)", len(sub.Nodes), chosen.Diagnostics)
+						a.log("  [FAIL] " + msg)
+						a.setStep("files", "fail", "ошибка")
+						return ActionResult{OK: false, Message: msg, Issues: 1}
+					}
+					cleanCnt, gemCnt := 0, 0
+					for _, p := range probes {
+						if p.GoogleClean {
+							cleanCnt++
+						}
+						if p.GeminiClean {
+							gemCnt++
+						}
+					}
+					cfg.EndpointURL = chosen.Endpoint.Raw
+					a.log(fmt.Sprintf("  [OK] Выбран узел: %s (%s, %d ms, stability=%s, clean=%v, gemini=%v, nb=%v; чистых=%d, Gemini=%d)",
+						chosen.Endpoint.Summary(), chosen.Country, chosen.LatencyMs, chosen.Stability, chosen.GoogleClean, chosen.GeminiClean, chosen.NotebookOk, cleanCnt, gemCnt))
+					if cleanCnt == 0 {
+						a.log("  [WARN] Ни один узел не прошёл Google GeoIP (чистых=0) — Antigravity и NotebookLM могут вернуть 400/unsupported")
+					}
 				}
 			}
 		}
@@ -1107,17 +1163,32 @@ func copySelfExe(src, dst string) error {
 }
 
 func (a *App) doTrayRequest(dataDir string, pacPort int, method, path string, timeout time.Duration) ([]byte, int, error) {
+	return a.doTrayJSONRequest(dataDir, pacPort, method, path, nil, timeout)
+}
+
+func (a *App) doTrayJSONRequest(dataDir string, pacPort int, method, path string, payload any, timeout time.Duration) ([]byte, int, error) {
 	tok := config.ReadControlToken(dataDir)
 	if tok == "" {
 		return nil, 0, fmt.Errorf("missing token")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", pacPort, path), nil)
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", pacPort, path), bodyReader)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("X-GravProxy-Token", tok)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	c := a.trayClient
 	if c == nil {
 		c = newTrayClient()
@@ -1150,17 +1221,20 @@ func (a *App) sendTrayControlTimeout(dataDir string, pacPort int, path string, t
 }
 
 type LiveStatus struct {
-	Installed    bool   `json:"installed"`
-	ProxyRunning bool   `json:"proxyRunning"`
-	PACRunning   bool   `json:"pacRunning"`
-	Paused       bool   `json:"paused"`
-	ActiveNode   string `json:"activeNode"`
-	Mode         string `json:"mode"`
-	PACState     string `json:"pacState"`
-	YouTubePAC   bool   `json:"youtubePac"`
-	UptimeSec    int64  `json:"uptimeSec"`
-	LastCheckAt  string `json:"lastCheckAt"`
-	LastCheckOk  bool   `json:"lastCheckOk"`
+	Installed       bool   `json:"installed"`
+	ProxyRunning    bool   `json:"proxyRunning"`
+	PACRunning      bool   `json:"pacRunning"`
+	Paused          bool   `json:"paused"`
+	ActiveNode      string `json:"activeNode"`
+	ActiveNodeKey   string `json:"activeNodeKey,omitempty"`
+	ActiveStability string `json:"activeStability,omitempty"`
+	PinnedNode      bool   `json:"pinnedNode,omitempty"`
+	Mode            string `json:"mode"`
+	PACState        string `json:"pacState"`
+	YouTubePAC      bool   `json:"youtubePac"`
+	UptimeSec       int64  `json:"uptimeSec"`
+	LastCheckAt     string `json:"lastCheckAt"`
+	LastCheckOk     bool   `json:"lastCheckOk"`
 }
 
 type trayLogEntry struct {
@@ -1203,6 +1277,7 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 		Installed:    isInstalledInDir(dataDir, pOpen, pendingDel),
 		ProxyRunning: pOpen,
 		PACRunning:   pacOpen,
+		PinnedNode:   c.PinnedNode,
 		Mode:         c.Mode,
 		PACState:     "off",
 		YouTubePAC:   c.Components.YouTubePAC && c.Mode != "smartdns",
@@ -1212,6 +1287,15 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 		if st := a.queryTrayStatus(dataDir, c.PACPort); st != nil {
 			if s, ok := st["endpoint"].(string); ok {
 				ls.ActiveNode = s
+			}
+			if k, ok := st["endpointKey"].(string); ok {
+				ls.ActiveNodeKey = k
+			}
+			if sb, ok := st["stability"].(string); ok {
+				ls.ActiveStability = sb
+			}
+			if pn, ok := st["pinnedNode"].(bool); ok {
+				ls.PinnedNode = pn
 			}
 			if m, ok := st["mode"].(string); ok && m != "" {
 				ls.Mode = m
@@ -1285,6 +1369,415 @@ func (a *App) TogglePause() ActionResult {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
 	return ActionResult{OK: true}
+}
+
+func (a *App) resolveNodesForInput(ctx context.Context, cfg config.Config, sourceInput string) ([]happ.Endpoint, string, error) {
+	in := strings.TrimSpace(sourceInput)
+	if ep, ok := happ.ParseProxyEndpointURL(in); ok {
+		return []happ.Endpoint{ep}, "ручной ключ", nil
+	}
+	subURL := ""
+	if strings.HasPrefix(strings.ToLower(in), "http") || happ.IsBlookAutoURL(in) {
+		subURL = in
+	}
+	if subURL == "" {
+		subURL = strings.TrimSpace(cfg.SubscriptionURL)
+	}
+	if subURL == "" {
+		disc := happ.FindHappConfig()
+		if disc.SubURL != "" {
+			subURL = disc.SubURL
+		} else if disc.EndpointURL != "" {
+			if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok {
+				return []happ.Endpoint{ep}, disc.Source, nil
+			}
+		}
+	}
+	if subURL == "" {
+		if cfg.EndpointURL != "" {
+			if ep, ok := happ.ParseProxyEndpointURL(cfg.EndpointURL); ok {
+				return []happ.Endpoint{ep}, "config.json", nil
+			}
+		}
+		return nil, "", fmt.Errorf("подписка или Blook VPN не заданы")
+	}
+	sub := happ.FetchSubscriptionDetailed(ctx, subURL)
+	if len(sub.Nodes) == 0 {
+		return nil, sub.Via, fmt.Errorf("не удалось загрузить узлы: %s", sub.Error)
+	}
+	return sub.Nodes, sub.Via, nil
+}
+
+func dedupeUsableNodes(nodes []happ.Endpoint) []happ.Endpoint {
+	var out []happ.Endpoint
+	seen := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if !happ.IsUsableNode(n) {
+			continue
+		}
+		k := engine.StabilityKey(n)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, n)
+	}
+	return out
+}
+
+func nodeOptionStabRank(st string) int {
+	switch engine.NodeStabilityState(st) {
+	case engine.StabilityStable:
+		return 2
+	case engine.StabilityCut60s:
+		return 0
+	default:
+		return 1
+	}
+}
+
+func buildNodeOptions(dataDir string, nodes []happ.Endpoint, probes []engine.VlessProbeResult, activeKey string) []NodeOption {
+	cache := engine.LoadStabilityCache(dataDir)
+	probeMap := make(map[string]engine.VlessProbeResult, len(probes))
+	for _, p := range probes {
+		probeMap[engine.StabilityKey(p.Endpoint)] = p
+	}
+
+	unique := dedupeUsableNodes(nodes)
+	opts := make([]NodeOption, 0, len(unique))
+	for _, n := range unique {
+		key := engine.StabilityKey(n)
+		opt := NodeOption{
+			Key:       key,
+			Raw:       n.Raw,
+			Name:      n.Name,
+			Server:    n.Server,
+			Port:      n.Port,
+			Stability: string(engine.StabilityUnknown),
+			Active:    activeKey != "" && key == activeKey,
+		}
+		if opt.Name == "" {
+			opt.Name = n.Server
+		}
+		if rec, ok := cache[key]; ok {
+			if rec.State != "" {
+				opt.Stability = string(rec.State)
+			}
+			opt.HoldMs = rec.HoldMs
+			if rec.Country != "" {
+				opt.Country = rec.Country
+			}
+			if rec.LatencyMs > 0 {
+				opt.LatencyMs = rec.LatencyMs
+				opt.GoogleClean = rec.GoogleClean
+				opt.Reachable = true
+				opt.Probed = true
+			}
+		}
+		if p, ok := probeMap[key]; ok {
+			opt.Probed = true
+			opt.Reachable = p.Reachable
+			opt.GoogleClean = p.GoogleClean
+			if p.Country != "" {
+				opt.Country = p.Country
+			}
+			if p.LatencyMs > 0 {
+				opt.LatencyMs = p.LatencyMs
+			}
+			if p.Stability != "" {
+				opt.Stability = string(p.Stability)
+			}
+			if p.HoldMs > 0 {
+				opt.HoldMs = p.HoldMs
+			}
+		}
+		opts = append(opts, opt)
+	}
+
+	sort.SliceStable(opts, func(i, j int) bool {
+		tier := func(o NodeOption) int {
+			if o.Probed {
+				if o.GoogleClean {
+					return 3
+				}
+				if o.Reachable {
+					return 1
+				}
+				return 0
+			}
+			return 2
+		}
+		ti, tj := tier(opts[i]), tier(opts[j])
+		si, sj := nodeOptionStabRank(opts[i].Stability), nodeOptionStabRank(opts[j].Stability)
+		if (ti >= 2) != (tj >= 2) {
+			return ti >= 2
+		}
+		if si != sj {
+			return si > sj
+		}
+		if ti != tj {
+			return ti > tj
+		}
+		li, lj := opts[i].LatencyMs, opts[j].LatencyMs
+		if li > 0 && lj > 0 && li != lj {
+			return li < lj
+		}
+		if (li > 0) != (lj > 0) {
+			return li > 0
+		}
+		return false
+	})
+	return opts
+}
+
+func (a *App) activeKeyForUI(cfg config.Config, dataDir string) string {
+	if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+		if st := a.queryTrayStatus(dataDir, cfg.PACPort); st != nil {
+			if k, ok := st["endpointKey"].(string); ok && k != "" {
+				return k
+			}
+		}
+	}
+	if cfg.EndpointURL != "" {
+		if ep, ok := happ.ParseProxyEndpointURL(cfg.EndpointURL); ok {
+			return engine.StabilityKey(ep)
+		}
+	}
+	return ""
+}
+
+func (a *App) ListNodes(sourceInput string, probeGeo bool) []NodeOption {
+	cfg, dataDir, _ := config.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	nodes, via, err := a.resolveNodesForInput(ctx, cfg, sourceInput)
+	if err != nil {
+		if probeGeo {
+			a.log("  [WARN] Список узлов: " + err.Error())
+		}
+		return nil
+	}
+	activeKey := a.activeKeyForUI(cfg, dataDir)
+	if !probeGeo {
+		return buildNodeOptions(dataDir, nodes, nil, activeKey)
+	}
+
+	unique := dedupeUsableNodes(nodes)
+	toProbe := unique
+	if len(toProbe) > 20 {
+		toProbe = toProbe[:20]
+	}
+	a.log(fmt.Sprintf("== Проверка узлов (%d из %d, источник: %s)", len(toProbe), len(unique), via))
+	a.setProgress(25, "Проверка узлов...")
+	probes, err := engine.ProbeVlessNodesCached(ctx, dataDir, toProbe, true)
+	if err != nil {
+		a.log("  [FAIL] Проверка узлов: " + err.Error())
+		a.setProgress(100, "Ошибка")
+		return buildNodeOptions(dataDir, unique, nil, activeKey)
+	}
+	opts := buildNodeOptions(dataDir, unique, probes, activeKey)
+	cleanCnt, stableCnt, cutCnt := 0, 0, 0
+	for _, o := range opts {
+		if o.GoogleClean {
+			cleanCnt++
+		}
+		switch engine.NodeStabilityState(o.Stability) {
+		case engine.StabilityStable:
+			stableCnt++
+		case engine.StabilityCut60s:
+			cutCnt++
+		}
+	}
+	a.log(fmt.Sprintf("  [OK] Проверено: чистых=%d, стабильных (>65с)=%d, обрыв 60с=%d", cleanCnt, stableCnt, cutCnt))
+	a.setProgress(100, "Готово")
+	return opts
+}
+
+func (a *App) TestNodesStability(sourceInput string) []NodeOption {
+	a.opRunning.Store(true)
+	defer a.opRunning.Store(false)
+
+	cfg, dataDir, _ := config.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	nodes, via, err := a.resolveNodesForInput(ctx, cfg, sourceInput)
+	if err != nil {
+		a.log("  [FAIL] Тест стабильности: " + err.Error())
+		return nil
+	}
+	unique := dedupeUsableNodes(nodes)
+	if len(unique) == 0 {
+		a.log("  [FAIL] Нет пригодных узлов для проверки")
+		return nil
+	}
+
+	a.log(fmt.Sprintf("== Тест стабильности долгих стримов (68с) · %s", via))
+	a.setProgress(10, "Подбор чистых узлов...")
+
+	toGeo := unique
+	if len(toGeo) > 16 {
+		toGeo = toGeo[:16]
+	}
+	geoCtx, geoCancel := context.WithTimeout(ctx, 25*time.Second)
+	probes, _ := engine.ProbeVlessNodesCached(geoCtx, dataDir, toGeo, true)
+	geoCancel()
+
+	var cands []happ.Endpoint
+	seenCand := make(map[string]bool)
+	addCand := func(ep happ.Endpoint) {
+		k := engine.StabilityKey(ep)
+		if seenCand[k] || len(cands) >= 12 {
+			return
+		}
+		seenCand[k] = true
+		cands = append(cands, ep)
+	}
+	if cfg.EndpointURL != "" {
+		if curEp, ok := happ.ParseVlessURL(cfg.EndpointURL); ok {
+			addCand(curEp)
+		}
+	}
+	for _, p := range probes {
+		if p.Reachable && p.GoogleClean {
+			addCand(p.Endpoint)
+		}
+	}
+	for _, n := range toGeo {
+		addCand(n)
+	}
+
+	a.log(fmt.Sprintf("  [NET] Параллельный тест удержания (68с) на %d узлах — ждём ~70 сек...", len(cands)))
+	a.setProgress(20, "Тест 68с (0/68с)...")
+
+	tickDone := make(chan struct{})
+	go func() {
+		start := time.Now()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-tickDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				sec := int(time.Since(start).Seconds())
+				if sec > 68 {
+					sec = 68
+				}
+				pct := 20 + (sec*72)/68
+				a.setProgress(pct, fmt.Sprintf("Тест 68с (%d/68с)...", sec))
+			}
+		}
+	}()
+
+	recs, err := engine.ProbeIdleStability(ctx, cands, engine.DefaultIdleHold, func(done, total int, rec engine.NodeStabilityRecord) {
+		tag := "INFO"
+		switch rec.State {
+		case engine.StabilityStable:
+			tag = "OK"
+		case engine.StabilityCut60s:
+			tag = "WARN"
+		}
+		a.log(fmt.Sprintf("  [%s] %-32s %s (%d/%d)", tag, rec.Key, rec.Detail, done, total))
+	})
+	close(tickDone)
+	if err != nil {
+		a.log("  [FAIL] Тест стабильности: " + err.Error())
+		a.setProgress(100, "Ошибка")
+		return buildNodeOptions(dataDir, unique, probes, a.activeKeyForUI(cfg, dataDir))
+	}
+	_, _ = engine.MergeStabilityCache(dataDir, recs)
+
+	activeKey := a.activeKeyForUI(cfg, dataDir)
+	opts := buildNodeOptions(dataDir, unique, probes, activeKey)
+	stableCnt, cutCnt := 0, 0
+	for _, r := range recs {
+		switch r.State {
+		case engine.StabilityStable:
+			stableCnt++
+		case engine.StabilityCut60s:
+			cutCnt++
+		}
+	}
+	a.log(fmt.Sprintf("  [OK] Итог теста 68с: стабильных=%d, с обрывом 60с=%d", stableCnt, cutCnt))
+
+	if !cfg.PinnedNode && len(opts) > 0 && opts[0].Stability == string(engine.StabilityStable) && opts[0].Key != activeKey {
+		if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+			for _, r := range recs {
+				if r.Key == activeKey && r.State == engine.StabilityCut60s {
+					a.log("  [INFO] Текущий узел режет соединения — переключаю на лучший стабильный: " + opts[0].Name)
+					_ = a.SelectNode("", false)
+					opts = buildNodeOptions(dataDir, unique, probes, a.activeKeyForUI(cfg, dataDir))
+					break
+				}
+			}
+		}
+	}
+	a.setProgress(100, "Готово")
+	return opts
+}
+
+func (a *App) SelectNode(endpointRaw string, pinned bool) ActionResult {
+	cfg, dataDir, err := config.Load()
+	if err != nil {
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	raw := strings.TrimSpace(endpointRaw)
+	if pinned && raw != "" {
+		ep, ok := happ.ParseProxyEndpointURL(raw)
+		if !ok {
+			return ActionResult{OK: false, Message: "Некорректный адрес узла", Issues: 1}
+		}
+		cfg.EndpointURL = ep.Raw
+		cfg.PinnedNode = true
+		if ep.Kind == happ.KindUpstream {
+			cfg.Mode = "upstream"
+		} else {
+			cfg.Mode = "vless"
+		}
+	} else {
+		pinned = false
+		raw = ""
+		cfg.PinnedNode = false
+	}
+
+	if isLoopbackOpen(cfg.PACPort, 200*time.Millisecond) {
+		payload := map[string]any{"endpointUrl": raw, "pinned": pinned}
+		body, status, err := a.doTrayJSONRequest(dataDir, cfg.PACPort, http.MethodPost, "/_ctl/switch", payload, 35*time.Second)
+		if err != nil {
+			a.log("  [FAIL] Переключение узла: " + err.Error())
+			return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+		}
+		if status >= 400 {
+			msg := strings.TrimSpace(string(body))
+			if msg == "" {
+				msg = fmt.Sprintf("HTTP %d", status)
+			}
+			a.log("  [FAIL] Переключение узла: " + msg)
+			return ActionResult{OK: false, Message: msg, Issues: 1}
+		}
+		var resp struct {
+			Endpoint string `json:"endpoint"`
+		}
+		_ = json.Unmarshal(body, &resp)
+		if resp.Endpoint != "" {
+			if pinned {
+				a.log("  [OK] Активен выбранный узел: " + resp.Endpoint)
+			} else {
+				a.log("  [OK] Автовыбор стабильного узла: " + resp.Endpoint)
+			}
+			return ActionResult{OK: true, Message: resp.Endpoint}
+		}
+		return ActionResult{OK: true, Message: "Узел переключён"}
+	}
+
+	if _, statErr := os.Stat(filepath.Join(dataDir, config.ConfigFileName)); statErr == nil {
+		_ = config.SaveToDir(dataDir, cfg)
+	}
+	return ActionResult{OK: true, Message: "Узел выбран для установки"}
 }
 
 func (a *App) liveStreamLoop() {

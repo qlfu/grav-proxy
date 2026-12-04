@@ -2,6 +2,19 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.1.2` — GUI Node Selector, 68s Idle-Survival Probing & Stable-First Ranking
+
+- **Interactive node picker & live switching (`frontend/`, `app.go`, `internal/pac`, `internal/tray`)**:
+  - Added a compact node selector right under the VLESS / subscription input with **★ Auto (best stable)**, manual node pinning (`pinnedNode`), **Узлы** (GeoIP + ping scan across subscription nodes), and **Тест 65с** (parallel 68-second idle keepalive benchmark).
+  - Added token-protected `/_ctl/switch` in the tray control server so picking a node switches `:28080` live in under a second without reinstalling or restarting the tray; the sidebar active-node display now reflects verified stability (`●` / `✕`).
+- **Stream-stability probing & stable-first sorting (`internal/engine/stability.go`, `internal/tray/tray.go`, `internal/happ/blook.go`)**:
+  - Added a 24h persistent stability cache (`%LOCALAPPDATA%\GravProxy\node-stability.json`) and parallel `ProbeIdleStability` (68s silent TLS hold + reuse probe against `daily-cloudcode-pa.googleapis.com:443`).
+  - `ApplyStabilityAndSort`, `OrderNodesByStability`, and `buildNodeOptions` always place verified `stable` (`>65s`) clean nodes at the very top and push `cut60s` servers (those terminating idle connections at 60s) to the bottom.
+  - 12s after `--tray` starts in auto mode (when the active node is unpinned and not yet verified stable), a non-intrusive background check probes top candidates and automatically promotes `:28080` off any 60s-cut server onto the fastest verified stable clean node.
+  - Updated default Blook zone priority (`waw`, `tll`, `vno`, `rix`, `hel`, `cdg` ahead of `fra`/`ams`/`arn`/`lhr`/`jfk`) and tagged secondary `[pool]` / `[h3]` entries for unambiguous display.
+
+---
+
 ## `v2.1.1` — Long SSE Stream Stability, External VPN Direct Passthrough & Optional YouTube PAC
 
 - **Fixed long Antigravity SSE stream drops and 10m idle stalls (`internal/engine`)**:

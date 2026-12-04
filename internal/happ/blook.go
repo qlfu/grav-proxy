@@ -36,20 +36,21 @@ type blookSyncKey struct {
 }
 
 var blookPreferredZones = map[string]int{
-	"fra": 1,
-	"ams": 2,
-	"zrh": 3,
-	"cdg": 4,
-	"lhr": 5,
-	"waw": 6,
-	"arn": 7,
-	"tll": 8,
-	"vno": 9,
-	"rix": 10,
-	"jfk": 11,
-	"hel": 12,
-	"sin": 13,
-	"nrt": 14,
+	"waw": 1,
+	"tll": 2,
+	"vno": 3,
+	"rix": 4,
+	"hel": 5,
+	"cdg": 6,
+	"ala": 7,
+	"fra": 8,
+	"ams": 9,
+	"arn": 10,
+	"lhr": 11,
+	"jfk": 12,
+	"zrh": 13,
+	"sin": 14,
+	"nrt": 15,
 }
 
 func isBlookBlockedRegion(zone, countryCode string) bool {
@@ -195,6 +196,11 @@ func ParseBlookSyncKeys(data []byte) ([]Endpoint, error) {
 		for i, ep := range zoneEps {
 			if i == primaryIdx {
 				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(ep.ALPN), "h3") {
+				ep.Name = ep.Name + " [h3]"
+			} else if ep.Server != zoneEps[primaryIdx].Server {
+				ep.Name = ep.Name + " [pool]"
 			}
 			seq++
 			secondary = append(secondary, rankedNode{ep: ep, zoneRank: zRank, order: seq})

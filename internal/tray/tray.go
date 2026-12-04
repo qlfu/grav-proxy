@@ -155,26 +155,28 @@ type Service struct {
 	hwnd            atomic.Uintptr
 	hIcon           uintptr
 	iconRemoved     atomic.Bool
-	paused          atomic.Bool
-	watchInFlight   atomic.Bool
-	mu              sync.Mutex
-	recoverMu       sync.Mutex
-	activeInfo      string
-	lastPACState    string
-	lastCheckAt     string
-	lastCheckOk     bool
-	availUpd        *updater.ReleaseInfo
-	failedNodes     map[string]time.Time
-	recoverFailures int
-	lastRecoverFail time.Time
-	lastHappScanAt   time.Time
-	lastVPNProbeAt   time.Time
-	stopCh           chan struct{}
-	stopOnce         sync.Once
-	probeVlessFn     func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
-	findHappFn       func(...string) happ.HappDiscovery
-	detectVPNFn      func() string
-	checkDirectVPNFn func(context.Context) (bool, string)
+	paused            atomic.Bool
+	watchInFlight     atomic.Bool
+	stabilityInFlight atomic.Bool
+	mu                sync.Mutex
+	recoverMu         sync.Mutex
+	activeInfo        string
+	lastPACState      string
+	lastCheckAt       string
+	lastCheckOk       bool
+	availUpd          *updater.ReleaseInfo
+	failedNodes       map[string]time.Time
+	recoverFailures   int
+	lastRecoverFail   time.Time
+	lastHappScanAt    time.Time
+	lastVPNProbeAt    time.Time
+	stopCh            chan struct{}
+	stopOnce          sync.Once
+	probeVlessFn      func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
+	probeStabilityFn  func(context.Context, []happ.Endpoint, time.Duration) ([]engine.NodeStabilityRecord, error)
+	findHappFn        func(...string) happ.HappDiscovery
+	detectVPNFn       func() string
+	checkDirectVPNFn  func(context.Context) (bool, string)
 }
 
 var activeService atomic.Pointer[Service]
@@ -241,6 +243,7 @@ func Run(selfExe string) error {
 			pacMode := svc.cfg.PACMode
 			pacEnabled := svc.cfg.Components.BrowserPAC
 			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns"
+			pinnedNode := svc.cfg.PinnedNode
 			checkAt := svc.lastCheckAt
 			checkOk := svc.lastCheckOk
 			svc.mu.Unlock()
@@ -253,6 +256,13 @@ func Run(selfExe string) error {
 				pacActive = pacSt.OurPACActive
 				extProxy = pacSt.ExternalProxyActive
 			}
+			epKey := engine.StabilityKey(ep)
+			curStab := string(engine.StabilityUnknown)
+			if ep.Kind == happ.KindVLESS {
+				if rec, ok := engine.LoadStabilityCache(svc.dataDir)[epKey]; ok && rec.State != "" {
+					curStab = string(rec.State)
+				}
+			}
 			return map[string]any{
 				"active":        running && !svc.paused.Load(),
 				"running":       running,
@@ -260,6 +270,10 @@ func Run(selfExe string) error {
 				"port":          pt,
 				"mode":          string(ep.Kind),
 				"endpoint":      ep.Summary(),
+				"endpointKey":   epKey,
+				"endpointRaw":   ep.Raw,
+				"pinnedNode":    pinnedNode,
+				"stability":     curStab,
 				"lastErr":       lastErr,
 				"version":       config.AppVersion,
 				"uptimeSec":     int64(time.Since(svc.startedAt).Seconds()),
@@ -300,6 +314,9 @@ func Run(selfExe string) error {
 		Recheck: func() error {
 			return svc.failoverOrRepick()
 		},
+		Switch: func(endpointURL string, pinned bool) (string, error) {
+			return svc.switchNode(endpointURL, pinned)
+		},
 		Stop: func() {
 			svc.logf("INFO", "Остановка службы трея GravProxy")
 			svc.shutdown()
@@ -324,6 +341,14 @@ func Run(selfExe string) error {
 		if !svc.paused.Load() && svc.mgr.Running() {
 			svc.recoverProxy("Стартовая проверка узла")
 		}
+	})
+	time.AfterFunc(12*time.Second, func() {
+		select {
+		case <-svc.stopCh:
+			return
+		default:
+		}
+		svc.autoVerifyStreamStability()
 	})
 
 	go svc.backgroundLoop()
@@ -415,7 +440,221 @@ func (s *Service) probeVless(ctx context.Context, nodes []happ.Endpoint) ([]engi
 	if s.probeVlessFn != nil {
 		return s.probeVlessFn(ctx, nodes)
 	}
-	return engine.ProbeVlessNodes(ctx, nodes)
+	return engine.ProbeVlessNodesCached(ctx, s.dataDir, nodes, false)
+}
+
+func (s *Service) probeStability(ctx context.Context, nodes []happ.Endpoint, hold time.Duration) ([]engine.NodeStabilityRecord, error) {
+	if s.probeStabilityFn != nil {
+		return s.probeStabilityFn(ctx, nodes, hold)
+	}
+	return engine.ProbeIdleStability(ctx, nodes, hold, nil)
+}
+
+func (s *Service) switchNode(endpointURL string, pinned bool) (string, error) {
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+
+	s.mu.Lock()
+	c := s.cfg
+	s.mu.Unlock()
+
+	var target happ.Endpoint
+	if pinned && strings.TrimSpace(endpointURL) != "" {
+		ep, ok := happ.ParseProxyEndpointURL(endpointURL)
+		if !ok {
+			return "", fmt.Errorf("некорректный URL узла")
+		}
+		target = ep
+		c.PinnedNode = true
+	} else {
+		c.PinnedNode = false
+		s.mu.Lock()
+		s.failedNodes = make(map[string]time.Time)
+		s.mu.Unlock()
+		cLookup := c
+		if strings.TrimSpace(cLookup.SubscriptionURL) != "" {
+			cLookup.EndpointURL = ""
+		}
+		ep, err := s.resolveEndpointForConfig(cLookup, "")
+		if err != nil {
+			return "", err
+		}
+		target = ep
+	}
+
+	if err := s.mgr.Start(target, c.ProxyPort); err != nil {
+		return "", err
+	}
+	s.paused.Store(false)
+	c.EndpointURL = target.Raw
+	if target.Kind == happ.KindUpstream {
+		c.Mode = "upstream"
+	} else if target.Kind == happ.KindVLESS {
+		c.Mode = "vless"
+	}
+	_ = config.SaveToDir(s.dataDir, c)
+	s.mu.Lock()
+	s.cfg = c
+	s.failedNodes = make(map[string]time.Time)
+	s.recoverFailures = 0
+	s.lastRecoverFail = time.Time{}
+	s.mu.Unlock()
+
+	s.setActiveInfo(target.Summary())
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + target.Summary())
+	if c.PinnedNode {
+		s.logf("OK", "Выбран узел: %s", target.Summary())
+	} else {
+		s.logf("OK", "Автовыбор стабильного узла: %s", target.Summary())
+	}
+	return target.Summary(), nil
+}
+
+func (s *Service) autoVerifyStreamStability() {
+	if !s.stabilityInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.stabilityInFlight.Store(false)
+
+	if s.paused.Load() || !s.mgr.Running() {
+		return
+	}
+	s.mu.Lock()
+	c := s.cfg
+	s.mu.Unlock()
+	if c.Mode != "vless" || c.PinnedNode {
+		return
+	}
+	curEp, _, running, _ := s.mgr.Active()
+	if !running || curEp.Kind != happ.KindVLESS {
+		return
+	}
+	cache := engine.LoadStabilityCache(s.dataDir)
+	curKey := engine.StabilityKey(curEp)
+	if rec, ok := cache[curKey]; ok && rec.State == engine.StabilityStable {
+		return
+	}
+
+	cands := []happ.Endpoint{curEp}
+	seen := map[string]bool{curKey: true}
+	if strings.TrimSpace(c.SubscriptionURL) != "" {
+		subCtx, subCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		sub := happ.FetchSubscriptionDetailed(subCtx, c.SubscriptionURL)
+		subCancel()
+		if len(sub.Nodes) > 0 {
+			ordered := engine.OrderNodesByStability(sub.Nodes, cache)
+			for _, n := range ordered {
+				if !happ.IsUsableNode(n) {
+					continue
+				}
+				k := engine.StabilityKey(n)
+				if seen[k] {
+					continue
+				}
+				if rec, ok := cache[k]; ok && rec.State == engine.StabilityCut60s {
+					continue
+				}
+				seen[k] = true
+				cands = append(cands, n)
+				if len(cands) >= 6 {
+					break
+				}
+			}
+		}
+	}
+
+	s.logf("NET", "Фоновая проверка стабильности долгих стримов (68с) для %d узлов...", len(cands))
+	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+	defer cancel()
+	if s.stopCh != nil {
+		go func() {
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	recs, err := s.probeStability(ctx, cands, engine.DefaultIdleHold)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	merged, _ := engine.MergeStabilityCache(s.dataDir, recs)
+
+	recByKey := make(map[string]engine.NodeStabilityRecord, len(recs))
+	for _, r := range recs {
+		recByKey[r.Key] = r
+	}
+	curRec := recByKey[curKey]
+	if curRec.State == engine.StabilityStable {
+		s.logf("OK", "Текущий узел %s стабилен (>68с без обрыва, %d ms)", curEp.Summary(), curRec.RTT2Ms)
+		return
+	}
+
+	var stableCands []happ.Endpoint
+	for _, ep := range cands {
+		k := engine.StabilityKey(ep)
+		if k == curKey {
+			continue
+		}
+		if r, ok := recByKey[k]; ok && r.State == engine.StabilityStable {
+			stableCands = append(stableCands, ep)
+		}
+	}
+	if len(stableCands) == 0 {
+		if curRec.State == engine.StabilityCut60s {
+			s.logf("WARN", "Узел %s обрывает тихие соединения (%s); альтернатив без 60с-обрыва в выборке не найдено", curEp.Summary(), curRec.Detail)
+		}
+		return
+	}
+
+	geoCtx, geoCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	probes, pErr := s.probeVless(geoCtx, stableCands)
+	geoCancel()
+	var best happ.Endpoint
+	if pErr == nil && len(probes) > 0 {
+		engine.ApplyStabilityAndSort(probes, merged)
+		for _, p := range probes {
+			if p.Reachable && p.GoogleClean {
+				best = p.Endpoint
+				break
+			}
+		}
+	}
+	if best.Raw == "" {
+		return
+	}
+
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+	if s.paused.Load() || !s.mgr.Running() {
+		return
+	}
+	s.mu.Lock()
+	curCfg := s.cfg
+	s.mu.Unlock()
+	if curCfg.PinnedNode || curCfg.Mode != "vless" {
+		return
+	}
+	nowEp, _, _, _ := s.mgr.Active()
+	if engine.StabilityKey(nowEp) != curKey {
+		return
+	}
+
+	if err := s.mgr.Start(best, curCfg.ProxyPort); err != nil {
+		s.logf("WARN", "Не удалось перейти на стабильный узел %s: %v", best.Summary(), err)
+		return
+	}
+	curCfg.EndpointURL = best.Raw
+	_ = config.SaveToDir(s.dataDir, curCfg)
+	s.mu.Lock()
+	s.cfg = curCfg
+	s.mu.Unlock()
+	s.setActiveInfo(best.Summary())
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + best.Summary())
+	s.showBalloon("Выбран стабильный узел", best.Summary())
+	s.logf("OK", "Автопереключение на стабильный узел без 60с-обрыва: %s (вместо %s: %s)", best.Summary(), curEp.Summary(), curRec.Detail)
 }
 
 func (s *Service) findHapp() happ.HappDiscovery {
@@ -530,7 +769,11 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 	default:
 		if exclude == "" && strings.TrimSpace(c.EndpointURL) != "" {
 			if ep, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok && !failed[ep.Raw] {
-				return ep, nil
+				skipCut := !c.PinnedNode && strings.TrimSpace(c.SubscriptionURL) != "" &&
+					engine.LoadStabilityCache(s.dataDir)[engine.StabilityKey(ep)].State == engine.StabilityCut60s
+				if !skipCut {
+					return ep, nil
+				}
 			}
 		}
 		if strings.TrimSpace(c.SubscriptionURL) != "" {
@@ -549,7 +792,7 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 						}
 					}
 					if chosen != nil {
-						if (exclude != "" || failed[c.EndpointURL]) && chosen.Endpoint.Raw != c.EndpointURL {
+						if (exclude != "" || failed[c.EndpointURL] || chosen.Endpoint.Raw != c.EndpointURL) && !c.PinnedNode {
 							c.EndpointURL = chosen.Endpoint.Raw
 							_ = config.SaveToDir(s.dataDir, c)
 							s.mu.Lock()
@@ -600,6 +843,8 @@ func (s *Service) failoverOrRepickLocked() error {
 	}
 	s.mu.Lock()
 	c := s.cfg
+	c.PinnedNode = false
+	s.cfg = c
 	s.mu.Unlock()
 	s.logf("INFO", "Подбор рабочего узла...")
 	nextEp, err := s.resolveEndpointForConfig(c, exclude)

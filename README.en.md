@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.1.1-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.1.2-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.1` SHA-256: `B7C5B0210160E5902808FF1BBA774DA741E300A00CD8B297C889C572C9AC8E93`, `33,876,992` bytes).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.2` SHA-256: `40F2FB3732732AEBE38FC00AC65962EE1F19551C421373377448788E7893D6E9`, `33,994,240` bytes).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 
@@ -63,7 +63,7 @@ Key `v2.0.0` capabilities:
 
 1. Download `GravProxy.exe` from [Releases](https://github.com/qlfu/grav-proxy/releases/latest) and run it.
 2. Choose a mode:
-   - **VLESS / Happ / Blook**: leave the input blank for auto-detection (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), click **Happ** or **Blook** (`blook://auto`), or paste a `vless://...` key (including `type=xhttp`), `https://...` subscription URL, or `socks5://127.0.0.1:10808`.
+   - **VLESS / Happ / Blook**: leave the input blank for auto-detection (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), click **Happ** or **Blook** (`blook://auto`), or paste a `vless://...` key (including `type=xhttp`), `https://...` subscription URL, or `socks5://127.0.0.1:10808`. Use the node selector below to stay on **★ Auto (best stable)** or pin a specific server live; **Тест 65с** runs a parallel 68s idle-survival check and moves verified stable nodes to the top.
    - **SmartDNS (без VPN)**: pick **Авто** (*Auto*), **`DNS-AI`**, **`GeoHide EU`**, or a custom DoH/DoT/IPv4 resolver and click **«Проверить DNS»** (*Test DNS*) for live diagnostics.
 3. Select desired components (`Tray & Autostart`, `Antigravity 2.0`, `v0.app / Gemini Desktop / NotebookLM (PAC)`, `OpenCode Desktop & CLI`, `Claude Desktop`).
 4. Click **«Установить»** (*Install*) — running target apps are cleanly closed, `GravProxy.exe --tray` starts on `:28080` / `:28081`, binaries and shortcuts are patched, and all 9 connectivity checks run immediately.

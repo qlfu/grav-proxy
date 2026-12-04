@@ -249,3 +249,30 @@ func TestYouTubePACOptInDomains(t *testing.T) {
 		}
 	}
 }
+
+func TestControlSwitchEndpoint(t *testing.T) {
+	var gotURL string
+	var gotPinned bool
+	s := NewServer(0, "127.0.0.1", 28080, "tok-switch", func() bool { return true }, ControlHooks{
+		Switch: func(endpointURL string, pinned bool) (string, error) {
+			gotURL = endpointURL
+			gotPinned = pinned
+			return "pl-waw-1:443 (tls/xhttp)", nil
+		},
+	})
+	h := s.Handler()
+
+	wUnauth := httptest.NewRecorder()
+	h.ServeHTTP(wUnauth, httptest.NewRequest(http.MethodPost, "/_ctl/switch", strings.NewReader(`{"endpointUrl":"vless://u@pl:443","pinned":true}`)))
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", wUnauth.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/_ctl/switch", strings.NewReader(`{"endpointUrl":"vless://u@pl:443","pinned":true}`))
+	req.Header.Set("X-GravProxy-Token", "tok-switch")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !gotPinned || gotURL != "vless://u@pl:443" || !strings.Contains(w.Body.String(), "pl-waw-1") {
+		t.Fatalf("unexpected /_ctl/switch result: code=%d pinned=%v url=%q body=%s", w.Code, gotPinned, gotURL, w.Body.String())
+	}
+}

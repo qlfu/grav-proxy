@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -190,6 +191,7 @@ type ControlHooks struct {
 	Toggle  func() (bool, error)
 	Reload  func() error
 	Recheck func() error
+	Switch  func(endpointURL string, pinned bool) (string, error)
 	Stop    func()
 }
 
@@ -388,6 +390,28 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/_ctl/switch", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		if s.hooks.Switch == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "switch unsupported"})
+			return
+		}
+		var body struct {
+			EndpointURL string `json:"endpointUrl"`
+			Pinned      bool   `json:"pinned"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body)
+		}
+		epSummary, err := s.hooks.Switch(body.EndpointURL, body.Pinned)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoint": epSummary})
 	})
 	mux.HandleFunc("/_ctl/stop", func(w http.ResponseWriter, r *http.Request) {
 		if !requireAuth(w, r) {

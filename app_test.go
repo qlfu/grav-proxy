@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/qlfu/grav-proxy/internal/config"
+	"github.com/qlfu/grav-proxy/internal/engine"
+	"github.com/qlfu/grav-proxy/internal/happ"
 )
 
 func TestInstalledStateIgnoresOrphanExeWithoutConfig(t *testing.T) {
@@ -160,5 +163,33 @@ func TestCleanupOldUpdateFiles(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("expected %s to remain intact: %v", p, err)
 		}
+	}
+}
+
+func TestBuildNodeOptionsStabilityPriority(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Unix()
+
+	nCut := happ.Endpoint{Kind: happ.KindVLESS, Name: "Blook DE (fra)", Server: "de-fra.example", Port: 443, Raw: "vless://u@de-fra.example:443"}
+	nUnk := happ.Endpoint{Kind: happ.KindVLESS, Name: "Blook FR (cdg)", Server: "fr-cdg.example", Port: 443, Raw: "vless://u@fr-cdg.example:443"}
+	nStable := happ.Endpoint{Kind: happ.KindVLESS, Name: "Blook PL (waw)", Server: "pl-waw.example", Port: 443, Raw: "vless://u@pl-waw.example:443"}
+
+	_, err := engine.MergeStabilityCache(dir, []engine.NodeStabilityRecord{
+		{Key: engine.StabilityKey(nCut), State: engine.StabilityCut60s, HoldMs: 64950, CheckedAt: now, GoogleClean: true, LatencyMs: 45},
+		{Key: engine.StabilityKey(nStable), State: engine.StabilityStable, HoldMs: 70100, RTT2Ms: 54, CheckedAt: now, GoogleClean: true, LatencyMs: 90},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := buildNodeOptions(dir, []happ.Endpoint{nCut, nUnk, nStable}, nil, engine.StabilityKey(nStable))
+	if len(opts) != 3 {
+		t.Fatalf("expected 3 options, got %d", len(opts))
+	}
+	if opts[0].Server != "pl-waw.example" || opts[0].Stability != "stable" || !opts[0].Active {
+		t.Fatalf("expected verified stable node at index 0, got %+v", opts[0])
+	}
+	if opts[1].Server != "fr-cdg.example" || opts[2].Server != "de-fra.example" {
+		t.Fatalf("expected unknown second and cut60s last, got %s then %s", opts[1].Server, opts[2].Server)
 	}
 }

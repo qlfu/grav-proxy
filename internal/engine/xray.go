@@ -470,49 +470,53 @@ func BuildXrayConfig(ep happ.Endpoint, listenPort int, logLevel string) (*xrayco
 	}, nil
 }
 
-func probeXrayBatch(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
-	return probeNodeBatch(ctx, nodes, func(ports []int) (func(), error) {
-		inbounds := make([]*xraycore.InboundHandlerConfig, 0, len(nodes))
-		outbounds := make([]*xraycore.OutboundHandlerConfig, 0, len(nodes))
-		rules := make([]*router.RoutingRule, 0, len(nodes))
-		for i, n := range nodes {
-			inTag := fmt.Sprintf("in-%d", i)
-			outTag := fmt.Sprintf("out-%d", i)
-			ob, err := buildXrayOutbound(n, outTag)
-			if err != nil {
-				return nil, err
-			}
-			inbounds = append(inbounds, buildXrayMixedInbound(inTag, ports[i]))
-			outbounds = append(outbounds, ob)
-			rules = append(rules, &router.RoutingRule{
-				TargetTag:  &router.RoutingRule_Tag{Tag: outTag},
-				InboundTag: []string{inTag},
-			})
-		}
-
-		pbCfg := &xraycore.Config{
-			App: []*serial.TypedMessage{
-				serial.ToTypedMessage(xrayLogConfig("none")),
-				serial.ToTypedMessage(&dispatcher.Config{}),
-				serial.ToTypedMessage(&proxyman.InboundConfig{}),
-				serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-				serial.ToTypedMessage(&policy.Config{}),
-				serial.ToTypedMessage(&router.Config{
-					DomainStrategy: router.Config_AsIs,
-					Rule:           rules,
-				}),
-			},
-			Inbound:  inbounds,
-			Outbound: outbounds,
-		}
-		inst, err := xraycore.New(pbCfg)
+func startXrayBatch(nodes []happ.Endpoint, ports []int) (func(), error) {
+	inbounds := make([]*xraycore.InboundHandlerConfig, 0, len(nodes))
+	outbounds := make([]*xraycore.OutboundHandlerConfig, 0, len(nodes))
+	rules := make([]*router.RoutingRule, 0, len(nodes))
+	for i, n := range nodes {
+		inTag := fmt.Sprintf("in-%d", i)
+		outTag := fmt.Sprintf("out-%d", i)
+		ob, err := buildXrayOutbound(n, outTag)
 		if err != nil {
-			return nil, fmt.Errorf("xray init failed: %w", err)
+			return nil, err
 		}
-		if err := inst.Start(); err != nil {
-			_ = inst.Close()
-			return nil, fmt.Errorf("xray start failed: %w", err)
-		}
-		return func() { _ = inst.Close() }, nil
+		inbounds = append(inbounds, buildXrayMixedInbound(inTag, ports[i]))
+		outbounds = append(outbounds, ob)
+		rules = append(rules, &router.RoutingRule{
+			TargetTag:  &router.RoutingRule_Tag{Tag: outTag},
+			InboundTag: []string{inTag},
+		})
+	}
+
+	pbCfg := &xraycore.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(xrayLogConfig("none")),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(xraySessionPolicy()),
+			serial.ToTypedMessage(&router.Config{
+				DomainStrategy: router.Config_AsIs,
+				Rule:           rules,
+			}),
+		},
+		Inbound:  inbounds,
+		Outbound: outbounds,
+	}
+	inst, err := xraycore.New(pbCfg)
+	if err != nil {
+		return nil, fmt.Errorf("xray init failed: %w", err)
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, fmt.Errorf("xray start failed: %w", err)
+	}
+	return func() { _ = inst.Close() }, nil
+}
+
+func probeXrayBatch(ctx context.Context, nodes []happ.Endpoint, earlyStopTopHits int) ([]VlessProbeResult, error) {
+	return probeNodeBatch(ctx, nodes, earlyStopTopHits, func(ports []int) (func(), error) {
+		return startXrayBatch(nodes, ports)
 	})
 }

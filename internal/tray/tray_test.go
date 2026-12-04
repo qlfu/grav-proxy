@@ -356,3 +356,109 @@ func TestPACCustomDomainsForConfig(t *testing.T) {
 		t.Fatalf("smartdns mode must exclude YouTube PAC domains even if flag is true, got %v", got)
 	}
 }
+
+func TestServiceSwitchNodeAndAutoVerifyStability(t *testing.T) {
+	ports, err := engine.ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+
+	epCutRaw := "vless://11111111-2222-3333-4444-555555555555@de-cut.example.com:443?security=tls&type=tcp"
+	epStableRaw := "vless://11111111-2222-3333-4444-555555555555@pl-stable.example.com:443?security=tls&type=tcp"
+	epCut, _ := happ.ParseVlessURL(epCutRaw)
+	epStable, _ := happ.ParseVlessURL(epStableRaw)
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(epCutRaw + "\n" + epStableRaw + "\n"))
+	}))
+	defer subSrv.Close()
+
+	cfg := config.Default()
+	cfg.Mode = "vless"
+	cfg.ProxyPort = ports[0]
+	cfg.EndpointURL = epCutRaw
+	cfg.SubscriptionURL = subSrv.URL
+
+	svc := &Service{
+		dataDir:     dir,
+		cfg:         cfg,
+		mgr:         engine.NewManager(),
+		logs:        NewLogBuffer("", 64),
+		failedNodes: make(map[string]time.Time),
+		detectVPNFn: func() string { return "" },
+		findHappFn:  func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+		probeVlessFn: func(_ context.Context, nodes []happ.Endpoint) ([]engine.VlessProbeResult, error) {
+			out := make([]engine.VlessProbeResult, 0, len(nodes))
+			for _, n := range nodes {
+				out = append(out, engine.VlessProbeResult{
+					Endpoint:    n,
+					Reachable:   true,
+					GoogleClean: true,
+					GeminiClean: true,
+					NotebookOk:  true,
+					LatencyMs:   60,
+				})
+			}
+			engine.ApplyStabilityAndSort(out, engine.LoadStabilityCache(dir))
+			return out, nil
+		},
+		probeStabilityFn: func(_ context.Context, nodes []happ.Endpoint, _ time.Duration) ([]engine.NodeStabilityRecord, error) {
+			now := time.Now().Unix()
+			var recs []engine.NodeStabilityRecord
+			for _, n := range nodes {
+				st := engine.StabilityCut60s
+				if n.Server == epStable.Server {
+					st = engine.StabilityStable
+				}
+				recs = append(recs, engine.NodeStabilityRecord{
+					Key:       engine.StabilityKey(n),
+					State:     st,
+					HoldMs:    68000,
+					RTT2Ms:    55,
+					CheckedAt: now,
+				})
+			}
+			return recs, nil
+		},
+	}
+	defer svc.mgr.Stop()
+
+	if err := svc.startProxyFromConfig(); err != nil {
+		t.Fatalf("startProxyFromConfig failed: %v", err)
+	}
+	ep, _, _, _ := svc.mgr.Active()
+	if ep.Server != epCut.Server {
+		t.Fatalf("expected initial server %s, got %s", epCut.Server, ep.Server)
+	}
+
+	// Background stability verification should detect de-cut as cut60s and auto-promote pl-stable.
+	svc.autoVerifyStreamStability()
+	ep, _, _, _ = svc.mgr.Active()
+	if ep.Server != epStable.Server {
+		t.Fatalf("expected auto-upgrade to %s, got %s", epStable.Server, ep.Server)
+	}
+
+	// Manual pin back to epCut must persist PinnedNode=true and survive autoVerifyStreamStability.
+	if _, err := svc.switchNode(epCutRaw, true); err != nil {
+		t.Fatalf("switchNode pinned failed: %v", err)
+	}
+	ep, _, _, _ = svc.mgr.Active()
+	if ep.Server != epCut.Server || !svc.cfg.PinnedNode {
+		t.Fatalf("expected pinned %s, got server=%s pinned=%v", epCut.Server, ep.Server, svc.cfg.PinnedNode)
+	}
+	svc.autoVerifyStreamStability()
+	ep, _, _, _ = svc.mgr.Active()
+	if ep.Server != epCut.Server {
+		t.Fatalf("pinned node must not be overridden by background stability check, got %s", ep.Server)
+	}
+
+	// Switching back to Auto (!pinned) must pick pl-stable from stability cache.
+	if _, err := svc.switchNode("", false); err != nil {
+		t.Fatalf("switchNode auto failed: %v", err)
+	}
+	ep, _, _, _ = svc.mgr.Active()
+	if ep.Server != epStable.Server || svc.cfg.PinnedNode {
+		t.Fatalf("expected auto mode to select %s with pinned=false, got server=%s pinned=%v", epStable.Server, ep.Server, svc.cfg.PinnedNode)
+	}
+}

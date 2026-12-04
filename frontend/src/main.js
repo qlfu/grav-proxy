@@ -9,8 +9,12 @@ const state = {
   busy: false,
   availUpdate: null,
   installed: false,
+  pacRunning: false,
   savedSubUrl: '',
-  savedEndpointUrl: ''
+  savedEndpointUrl: '',
+  selectedNodeRaw: '',
+  pinnedNode: false,
+  nodes: []
 };
 
 const MAX_LOG_LINES = 400;
@@ -69,7 +73,7 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-test-sd', 'btn-repick', 'btn-pause'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
@@ -185,6 +189,71 @@ function updateComponentCounter() {
   updateYouTubePacState();
 }
 
+function formatNodeOptionLabel(n) {
+  const icon = n.stability === 'stable' ? '●' : (n.stability === 'cut60s' ? '✕' : '○');
+  const parts = [`${icon} ${n.name || n.server}`];
+  if (n.latencyMs > 0) parts.push(`${n.latencyMs} ms`);
+  if (n.stability === 'stable') parts.push('стабильный >65с');
+  else if (n.stability === 'cut60s') parts.push('обрыв 60с');
+  else if (n.probed && n.googleClean) parts.push('чистый');
+  else if (n.probed && !n.reachable) parts.push('недоступен');
+  if (n.country && !String(n.name || '').toLowerCase().includes(n.country.toLowerCase())) {
+    parts.push(n.country);
+  }
+  return parts.join(' · ');
+}
+
+function renderNodeOptions(nodes) {
+  state.nodes = Array.isArray(nodes) ? nodes : [];
+  const sel = $('sel-node');
+  if (!sel) return;
+  sel.innerHTML = '';
+
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  const bestStable = state.nodes.find((n) => n.stability === 'stable');
+  autoOpt.textContent = bestStable
+    ? `★ Авто (лучший стабильный: ${bestStable.name || bestStable.server})`
+    : '★ Авто (лучший стабильный узел)';
+  sel.appendChild(autoOpt);
+
+  let foundPinned = false;
+  for (const n of state.nodes) {
+    const opt = document.createElement('option');
+    opt.value = n.raw || '';
+    opt.textContent = formatNodeOptionLabel(n);
+    if (state.pinnedNode && state.selectedNodeRaw && n.raw === state.selectedNodeRaw) {
+      foundPinned = true;
+    }
+    sel.appendChild(opt);
+  }
+  if (state.pinnedNode && state.selectedNodeRaw && !foundPinned) {
+    const host = (state.selectedNodeRaw.split('@')[1] || '').split(/[/?#]/)[0] || 'Выбранный узел';
+    const opt = document.createElement('option');
+    opt.value = state.selectedNodeRaw;
+    opt.textContent = `● ${host} (закреплён)`;
+    sel.appendChild(opt);
+  }
+  sel.value = (state.pinnedNode && state.selectedNodeRaw) ? state.selectedNodeRaw : '';
+}
+
+async function refreshNodeList(probeGeo) {
+  if (!app()) return;
+  try {
+    const list = await app().ListNodes($('txt-vless').value.trim(), !!probeGeo);
+    if (Array.isArray(list) && list.length > 0) {
+      renderNodeOptions(list);
+      const stableCnt = list.filter((n) => n.stability === 'stable').length;
+      const cutCnt = list.filter((n) => n.stability === 'cut60s').length;
+      if (probeGeo) {
+        setEndpointDisplay('ok', 'Узлы', `Загружено ${list.length} · стабильных: ${stableCnt}${cutCnt ? `, обрыв 60с: ${cutCnt}` : ''}`);
+      }
+    }
+  } catch (e) {
+    if (probeGeo) appendLog('Ошибка: ' + e);
+  }
+}
+
 function collectRequest() {
   const isCustom = !$('txt-smartdns').classList.contains('hidden');
   const sdUrl = isCustom ? $('txt-smartdns').value.trim() : state.sdUrl;
@@ -194,6 +263,8 @@ function collectRequest() {
     mode: state.mode,
     endpointInput: typed,
     subscriptionUrl: preservedSub,
+    selectedNodeRaw: state.selectedNodeRaw,
+    pinnedNode: state.pinnedNode,
     smartDnsUrl: sdUrl,
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
@@ -219,6 +290,7 @@ function updateStepRow(key, stepState, text) {
 function applyLiveStatus(st) {
   if (!st) return;
   state.installed = !!st.installed;
+  state.pacRunning = !!st.pacRunning;
   const uninstallBtn = $('btn-uninstall');
   if (uninstallBtn) uninstallBtn.disabled = state.busy || !state.installed;
 
@@ -246,9 +318,17 @@ function applyLiveStatus(st) {
 
   const nodeEl = $('txt-active-node');
   if (nodeEl) {
-    const label = st.activeNode || (st.proxyRunning ? (st.mode || 'активен') : '—');
+    let label = st.activeNode || (st.proxyRunning ? (st.mode || 'активен') : '—');
+    let tip = label;
+    if (st.activeStability === 'stable') {
+      label = '● ' + label;
+      tip += ' (стабильный >65с)';
+    } else if (st.activeStability === 'cut60s') {
+      label = '✕ ' + label;
+      tip += ' (обрыв тихих стримов на 60с — выберите стабильный узел)';
+    }
     nodeEl.textContent = label;
-    nodeEl.title = label;
+    nodeEl.title = tip;
   }
   const repickBtn = $('btn-repick');
   if (repickBtn) {
@@ -388,6 +468,58 @@ async function init() {
   });
   $('btn-open-folder').addEventListener('click', () => app()?.OpenDataFolder());
 
+  $('sel-node').addEventListener('change', async () => {
+    const val = $('sel-node').value;
+    state.selectedNodeRaw = val;
+    state.pinnedNode = !!val;
+    if (state.busy || !app() || !state.pacRunning) return;
+    setBusy(true);
+    $('txt-progress-header').textContent = val ? 'Переключение узла...' : 'Подбор стабильного узла...';
+    try {
+      const res = await app().SelectNode(val, !!val);
+      $('txt-progress-header').textContent = res && res.ok ? 'Готово' : 'Ошибка';
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  $('btn-scan-nodes').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
+    setBusy(true);
+    selectExecTab('log');
+    $('txt-progress-header').textContent = 'Проверка узлов...';
+    try {
+      await refreshNodeList(true);
+      $('txt-progress-header').textContent = 'Готово';
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  $('btn-test-stability').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
+    setBusy(true);
+    selectExecTab('log');
+    $('txt-progress-header').textContent = 'Тест 68с...';
+    try {
+      const list = await app().TestNodesStability($('txt-vless').value.trim());
+      if (Array.isArray(list) && list.length > 0) {
+        renderNodeOptions(list);
+      }
+      const live = await app().GetLiveStatus();
+      if (live) applyLiveStatus(live);
+      $('txt-progress-header').textContent = 'Готово';
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
+    }
+  });
+
   $('btn-detect-happ').addEventListener('click', async () => {
     if (state.busy || !app()) return;
     setBusy(true);
@@ -402,6 +534,7 @@ async function init() {
         updateEndpointSummary();
         const tag = /^blook:\/\//i.test(res.subUrl) ? 'Blook VPN' : 'Happ';
         setEndpointDisplay('ok', tag, `Найдена подписка (${res.source})`);
+        await refreshNodeList(false);
       } else if (res.encryptedOnly) {
         setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — нажмите Blook или вставьте ключ вручную');
       } else {
@@ -423,6 +556,7 @@ async function init() {
         $('txt-vless').value = res.subUrl;
         updateEndpointSummary();
         setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
+        await refreshNodeList(false);
       } else {
         setEndpointDisplay('warn', 'Blook VPN', 'Конфигурация Blook VPN (sync-keys.json) не найдена');
       }
@@ -473,6 +607,9 @@ async function init() {
       const st = await app().GetInitialState();
       state.savedSubUrl = st.config.subscriptionUrl || '';
       state.savedEndpointUrl = st.config.endpointUrl || '';
+      state.pinnedNode = !!st.config.pinnedNode;
+      state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
+      if (st.nodes && st.nodes.length) renderNodeOptions(st.nodes);
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -525,6 +662,9 @@ async function init() {
       const st = await app().GetInitialState();
       state.savedSubUrl = st.config.subscriptionUrl || '';
       state.savedEndpointUrl = st.config.endpointUrl || '';
+      state.pinnedNode = !!st.config.pinnedNode;
+      state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
+      if (st.nodes && st.nodes.length) renderNodeOptions(st.nodes);
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -557,10 +697,16 @@ async function init() {
 
     state.savedSubUrl = st.config.subscriptionUrl || '';
     state.savedEndpointUrl = st.config.endpointUrl || '';
+    state.pinnedNode = !!st.config.pinnedNode;
+    state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
     if (st.config.subscriptionUrl) $('txt-vless').value = st.config.subscriptionUrl;
     else if (st.config.endpointUrl) $('txt-vless').value = st.config.endpointUrl;
     else if (st.happDiscovery?.subUrl) $('txt-vless').value = st.happDiscovery.subUrl;
     else if (st.happDiscovery?.endpointUrl) $('txt-vless').value = st.happDiscovery.endpointUrl;
+    renderNodeOptions(st.nodes || []);
+    if ((!st.nodes || st.nodes.length === 0) && st.config.subscriptionUrl) {
+      refreshNodeList(false);
+    }
 
     const savedSd = st.config.smartDnsUrl || 'smartdns://auto';
     const matching = Array.from(document.querySelectorAll('[data-sd-url]')).find((b) => b.dataset.sdUrl.toLowerCase() === savedSd.toLowerCase());

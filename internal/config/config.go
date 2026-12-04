@@ -23,7 +23,7 @@ var (
 )
 
 const (
-	AppVersion      = "2.1.1"
+	AppVersion      = "2.1.2"
 	GitHubRepo      = "qlfu/grav-proxy"
 	DefaultProxy    = "http://127.0.0.1:28080"
 	DefaultProxyPt  = 28080
@@ -46,6 +46,7 @@ type Components struct {
 type Config struct {
 	Mode             string     `json:"mode"` // "vless" | "smartdns" | "upstream"
 	EndpointURL      string     `json:"endpointUrl"`
+	PinnedNode       bool       `json:"pinnedNode,omitempty"`
 	SubscriptionURL  string     `json:"subscriptionUrl"`
 	SmartDNSURL      string     `json:"smartDnsUrl"`
 	ProxyPort        int        `json:"proxyPort"`

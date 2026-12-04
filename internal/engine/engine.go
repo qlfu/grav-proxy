@@ -855,14 +855,16 @@ func ResolveSmartDNSAuto(ctx context.Context, excludeURL string) (happ.Endpoint,
 }
 
 type VlessProbeResult struct {
-	Endpoint    happ.Endpoint `json:"endpoint"`
-	Reachable   bool          `json:"reachable"`
-	GoogleClean bool          `json:"googleClean"`
-	GeminiClean bool          `json:"geminiClean"`
-	NotebookOk  bool          `json:"notebookOk"`
-	Country     string        `json:"country"`
-	LatencyMs   int64         `json:"latencyMs"`
-	Diagnostics string        `json:"diagnostics,omitempty"`
+	Endpoint    happ.Endpoint      `json:"endpoint"`
+	Reachable   bool               `json:"reachable"`
+	GoogleClean bool               `json:"googleClean"`
+	GeminiClean bool               `json:"geminiClean"`
+	NotebookOk  bool               `json:"notebookOk"`
+	Country     string             `json:"country"`
+	LatencyMs   int64              `json:"latencyMs"`
+	Stability   NodeStabilityState `json:"stability,omitempty"`
+	HoldMs      int64              `json:"holdMs,omitempty"`
+	Diagnostics string             `json:"diagnostics,omitempty"`
 }
 
 var (
@@ -892,8 +894,47 @@ func vlessProbeRank(r VlessProbeResult) int {
 }
 
 func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
+	return ProbeVlessNodesWithOptions(ctx, nodes, nil, 3)
+}
+
+func ProbeVlessNodesCached(ctx context.Context, dataDir string, nodes []happ.Endpoint, probeAll bool) ([]VlessProbeResult, error) {
+	cache := LoadStabilityCache(dataDir)
+	earlyStop := 3
+	if probeAll {
+		earlyStop = 0
+	}
+	res, err := ProbeVlessNodesWithOptions(ctx, nodes, cache, earlyStop)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(dataDir) != "" && len(res) > 0 {
+		now := time.Now().Unix()
+		updates := make([]NodeStabilityRecord, 0, len(res))
+		for _, r := range res {
+			if !r.Reachable {
+				continue
+			}
+			updates = append(updates, NodeStabilityRecord{
+				Key:         StabilityKey(r.Endpoint),
+				Country:     r.Country,
+				GoogleClean: r.GoogleClean,
+				GeminiClean: r.GeminiClean,
+				NotebookOk:  r.NotebookOk,
+				LatencyMs:   r.LatencyMs,
+				CheckedAt:   now,
+			})
+		}
+		if len(updates) > 0 {
+			_, _ = MergeStabilityCache(dataDir, updates)
+		}
+	}
+	return res, nil
+}
+
+func ProbeVlessNodesWithOptions(ctx context.Context, nodes []happ.Endpoint, cache map[string]NodeStabilityRecord, earlyStopTopHits int) ([]VlessProbeResult, error) {
+	ordered := OrderNodesByStability(nodes, cache)
 	var singboxNodes, xrayNodes []happ.Endpoint
-	for _, n := range nodes {
+	for _, n := range ordered {
 		if !happ.IsUsableNode(n) {
 			continue
 		}
@@ -919,16 +960,16 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 		return n
 	}
 
-	probeGroup := func(group []happ.Endpoint, fn func(context.Context, []happ.Endpoint) ([]VlessProbeResult, error)) error {
+	probeGroup := func(group []happ.Endpoint, fn func(context.Context, []happ.Endpoint, int) ([]VlessProbeResult, error)) error {
 		for start := 0; start < len(group); start += batchSize {
-			if ctx.Err() != nil || topRankCount(all) >= 3 {
+			if ctx.Err() != nil || (earlyStopTopHits > 0 && topRankCount(all) >= earlyStopTopHits) {
 				break
 			}
 			end := start + batchSize
 			if end > len(group) {
 				end = len(group)
 			}
-			part, err := fn(ctx, group[start:end])
+			part, err := fn(ctx, group[start:end], earlyStopTopHits)
 			if err != nil {
 				return err
 			}
@@ -941,7 +982,7 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 	if err := probeGroup(singboxNodes, probeVlessBatch); err != nil {
 		firstErr = err
 	}
-	if ctx.Err() == nil && topRankCount(all) < 3 {
+	if ctx.Err() == nil && (earlyStopTopHits <= 0 || topRankCount(all) < earlyStopTopHits) {
 		if err := probeGroup(xrayNodes, probeXrayBatch); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -950,17 +991,11 @@ func ProbeVlessNodes(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeRe
 		return nil, firstErr
 	}
 
-	sort.SliceStable(all, func(i, j int) bool {
-		ri, rj := vlessProbeRank(all[i]), vlessProbeRank(all[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return all[i].LatencyMs < all[j].LatencyMs
-	})
+	ApplyStabilityAndSort(all, cache)
 	return all, nil
 }
 
-func probeNodeBatch(ctx context.Context, nodes []happ.Endpoint, startFn func(ports []int) (func(), error)) ([]VlessProbeResult, error) {
+func probeNodeBatch(ctx context.Context, nodes []happ.Endpoint, earlyStopTopHits int, startFn func(ports []int) (func(), error)) ([]VlessProbeResult, error) {
 	ports, err := ReserveLoopbackPorts(len(nodes))
 	if err != nil {
 		return nil, err
@@ -987,7 +1022,7 @@ func probeNodeBatch(ctx context.Context, nodes []happ.Endpoint, startFn func(por
 			defer wg.Done()
 			r := probeSingleVlessNode(batchCtx, ep, port)
 			res[idx] = r
-			if vlessProbeRank(r) >= 5 && topHits.Add(1) >= 3 {
+			if earlyStopTopHits > 0 && vlessProbeRank(r) >= 5 && int(topHits.Add(1)) >= earlyStopTopHits {
 				batchCancel()
 			}
 		}(i, n, ports[i])
@@ -996,50 +1031,54 @@ func probeNodeBatch(ctx context.Context, nodes []happ.Endpoint, startFn func(por
 	return res, nil
 }
 
-func probeVlessBatch(ctx context.Context, nodes []happ.Endpoint) ([]VlessProbeResult, error) {
-	return probeNodeBatch(ctx, nodes, func(ports []int) (func(), error) {
-		inbounds := make([]any, 0, len(nodes))
-		outbounds := make([]any, 0, len(nodes)+1)
-		rules := make([]any, 0, len(nodes))
-		for i, n := range nodes {
-			inTag := fmt.Sprintf("in-%d", i)
-			outTag := fmt.Sprintf("out-%d", i)
-			inbounds = append(inbounds, map[string]any{"type": "mixed", "tag": inTag, "listen": "127.0.0.1", "listen_port": ports[i]})
-			outMap := BuildOutboundMap(n, outTag)
-			if outMap != nil {
-				outMap["domain_resolver"] = map[string]any{"server": "local-dns", "strategy": "ipv4_only"}
-			}
-			outbounds = append(outbounds, outMap)
-			rules = append(rules, map[string]any{"inbound": []string{inTag}, "outbound": outTag})
+func startSingBoxBatch(nodes []happ.Endpoint, ports []int) (func(), error) {
+	inbounds := make([]any, 0, len(nodes))
+	outbounds := make([]any, 0, len(nodes)+1)
+	rules := make([]any, 0, len(nodes))
+	for i, n := range nodes {
+		inTag := fmt.Sprintf("in-%d", i)
+		outTag := fmt.Sprintf("out-%d", i)
+		inbounds = append(inbounds, map[string]any{"type": "mixed", "tag": inTag, "listen": "127.0.0.1", "listen_port": ports[i]})
+		outMap := BuildOutboundMap(n, outTag)
+		if outMap != nil {
+			outMap["domain_resolver"] = map[string]any{"server": "local-dns", "strategy": "ipv4_only"}
 		}
-		outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct-out"})
-		cfgBytes, err := json.Marshal(map[string]any{
-			"log": map[string]any{"level": "error"},
-			"dns": map[string]any{
-				"servers":  []any{map[string]any{"tag": "local-dns", "type": "local"}},
-				"final":    "local-dns",
-				"strategy": "ipv4_only",
-			},
-			"inbounds":  inbounds,
-			"outbounds": outbounds,
-			"route":     map[string]any{"rules": rules, "final": "direct-out"},
-		})
-		if err != nil {
-			return nil, err
-		}
-		sCtx, opts, err := ParseSingBoxOptions(cfgBytes)
-		if err != nil {
-			return nil, err
-		}
-		inst, err := box.New(box.Options{Context: sCtx, Options: opts})
-		if err != nil {
-			return nil, err
-		}
-		if err := inst.Start(); err != nil {
-			_ = inst.Close()
-			return nil, err
-		}
-		return func() { _ = inst.Close() }, nil
+		outbounds = append(outbounds, outMap)
+		rules = append(rules, map[string]any{"inbound": []string{inTag}, "outbound": outTag})
+	}
+	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct-out"})
+	cfgBytes, err := json.Marshal(map[string]any{
+		"log": map[string]any{"level": "error"},
+		"dns": map[string]any{
+			"servers":  []any{map[string]any{"tag": "local-dns", "type": "local"}},
+			"final":    "local-dns",
+			"strategy": "ipv4_only",
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     map[string]any{"rules": rules, "final": "direct-out"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	sCtx, opts, err := ParseSingBoxOptions(cfgBytes)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := box.New(box.Options{Context: sCtx, Options: opts})
+	if err != nil {
+		return nil, err
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	return func() { _ = inst.Close() }, nil
+}
+
+func probeVlessBatch(ctx context.Context, nodes []happ.Endpoint, earlyStopTopHits int) ([]VlessProbeResult, error) {
+	return probeNodeBatch(ctx, nodes, earlyStopTopHits, func(ports []int) (func(), error) {
+		return startSingBoxBatch(nodes, ports)
 	})
 }
 
