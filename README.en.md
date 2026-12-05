@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.1.3-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.1.4-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.3` SHA-256: `4DAF89315C992576F7843B782E07559D3BF614BDC5D671C546713BA923F26A02`, `33,995,264` bytes).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.1.4` SHA-256: `8267A06702037CD99386382FDB7986777E143815F7153C47905637522F6975EC`, `33,995,776` bytes).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 

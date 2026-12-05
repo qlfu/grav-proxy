@@ -27,6 +27,13 @@ func TestGeneratePACScriptIsolation(t *testing.T) {
 		"raw.githubusercontent.com",
 		"codeload.github.com",
 		"github.githubassets.com",
+		"remotedesktop.google.com",
+		"remotedesktop-pa.googleapis.com",
+		"remotedesktop-pa.clients6.google.com",
+		"instantmessaging-pa.googleapis.com",
+		"instantmessaging-pa.clients6.google.com",
+		"remotingcloud-pa.googleapis.com",
+		"talkgadget.google.com",
 	} {
 		if !strings.Contains(script, host) {
 			t.Fatalf("PAC script missing AI host %s", host)

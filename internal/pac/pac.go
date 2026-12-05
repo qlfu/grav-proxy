@@ -108,6 +108,18 @@ var DefaultDomains = []string{
 	"raw.githubusercontent.com",
 	"githubassets.com",
 	"github.githubassets.com",
+	"remotedesktop.google.com",
+	"remotedesktop-pa.googleapis.com",
+	"remotedesktop-pa.clients6.google.com",
+	"instantmessaging-pa.googleapis.com",
+	"instantmessaging-pa.clients6.google.com",
+	"remoting-pa.googleapis.com",
+	"remotingcloud.googleapis.com",
+	"remotingcloud-pa.googleapis.com",
+	"talkgadget.google.com",
+	"hostedtalkgadget.google.com",
+	"talk.google.com",
+	"webrtc.goog",
 }
 
 var YouTubeDomains = []string{
