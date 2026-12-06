@@ -515,7 +515,283 @@ type SubscriptionResult struct {
 	Nodes []Endpoint
 }
 
+var schemeBoundaryRe = regexp.MustCompile(`(?i)\s+(?:vless|https?|blook|socks5?|smartdns|tls)://`)
+
+func splitLineBySchemes(s string) []string {
+	locs := schemeBoundaryRe.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return []string{s}
+	}
+	parts := make([]string, 0, len(locs)+1)
+	prev := 0
+	for _, loc := range locs {
+		cut := loc[0]
+		for cut < loc[1] && (s[cut] == ' ' || s[cut] == '\t') {
+			cut++
+		}
+		if prev < loc[0] {
+			parts = append(parts, s[prev:loc[0]])
+		}
+		prev = cut
+	}
+	if prev < len(s) {
+		parts = append(parts, s[prev:])
+	}
+	return parts
+}
+
+func SplitSources(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(item string) {
+		s := strings.TrimSpace(item)
+		if s == "" || strings.HasPrefix(s, "#") {
+			return
+		}
+		key := s
+		if IsBlookAutoURL(s) {
+			key = BlookAutoURL
+			s = BlookAutoURL
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, s)
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, semi := range strings.Split(line, ";") {
+			semi = strings.TrimSpace(semi)
+			if semi == "" {
+				continue
+			}
+			for _, part := range splitLineBySchemes(semi) {
+				add(part)
+			}
+		}
+	}
+	return out
+}
+
+func JoinSources(sources []string) string {
+	return strings.Join(SplitSources(strings.Join(sources, "\n")), "\n")
+}
+
+func parseDirectPoolEndpoint(s string) (Endpoint, bool) {
+	if ep, ok := ParseVlessURL(s); ok {
+		return ep, true
+	}
+	low := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(low, "socks5://") || strings.HasPrefix(low, "socks://") {
+		return ParseUpstreamProxyURL(s)
+	}
+	return Endpoint{}, false
+}
+
+func IsMultiSource(raw string) bool {
+	sources := SplitSources(raw)
+	if len(sources) > 1 {
+		return true
+	}
+	if len(sources) == 1 {
+		s := sources[0]
+		if IsBlookAutoURL(s) {
+			return true
+		}
+		if _, ok := parseDirectPoolEndpoint(s); ok {
+			return false
+		}
+		low := strings.ToLower(s)
+		return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+	}
+	return false
+}
+
+func HasRemoteSource(raw string) bool {
+	for _, s := range SplitSources(raw) {
+		if IsBlookAutoURL(s) {
+			continue
+		}
+		if _, ok := parseDirectPoolEndpoint(s); ok {
+			continue
+		}
+		low := strings.ToLower(s)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointDedupKey(ep Endpoint) string {
+	return strings.ToLower(strings.TrimSpace(ep.Server)) + ":" + strconv.Itoa(ep.Port) + "|" +
+		strings.ToLower(strings.TrimSpace(ep.UUID)) + "|" +
+		strings.ToLower(strings.TrimSpace(ep.SNI)) + "|" +
+		strings.ToLower(strings.TrimSpace(ep.Transport)) + "|" +
+		strings.TrimSpace(ep.Path) + "|" +
+		strings.TrimSpace(ep.ServiceName) + "|" +
+		strings.ToLower(strings.TrimSpace(ep.Security))
+}
+
+func shortSourceTag(src string) string {
+	if IsBlookAutoURL(src) {
+		return "Blook"
+	}
+	if u, err := url.Parse(src); err == nil && u.Hostname() != "" {
+		h := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+		if len(h) > 22 {
+			h = h[:22]
+		}
+		return h
+	}
+	return "Sub"
+}
+
+func tagMergedNodes(nodes []Endpoint, tag string, isBlook bool) []Endpoint {
+	out := make([]Endpoint, len(nodes))
+	for i, n := range nodes {
+		name := strings.TrimSpace(n.Name)
+		if isBlook {
+			if name == "" {
+				n.Name = "Blook " + n.Server
+			} else if !strings.Contains(strings.ToLower(name), "blook") {
+				n.Name = "[Blook] " + name
+			}
+		} else if tag != "" {
+			if name == "" {
+				n.Name = "[" + tag + "] " + n.Server
+			} else if !strings.HasPrefix(name, "[") {
+				n.Name = "[" + tag + "] " + name
+			}
+		}
+		out[i] = n
+	}
+	return out
+}
+
 func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionResult {
+	sources := SplitSources(subURL)
+	if len(sources) == 0 {
+		return SubscriptionResult{Error: "empty subscription URL"}
+	}
+	if len(sources) == 1 {
+		s := sources[0]
+		if ep, ok := parseDirectPoolEndpoint(s); ok {
+			return SubscriptionResult{Via: "ручной ключ", Nodes: []Endpoint{ep}}
+		}
+		return fetchSingleSubscriptionDetailed(ctx, s)
+	}
+	if len(sources) > 16 {
+		sources = sources[:16]
+	}
+
+	type fetchOut struct {
+		direct bool
+		label  string
+		nodes  []Endpoint
+		err    string
+	}
+	results := make([]fetchOut, len(sources))
+	var wg sync.WaitGroup
+	for i, src := range sources {
+		wg.Add(1)
+		go func(idx int, s string) {
+			defer wg.Done()
+			if ep, ok := parseDirectPoolEndpoint(s); ok {
+				if strings.TrimSpace(ep.Name) == "" {
+					ep.Name = ep.Server
+				}
+				results[idx] = fetchOut{direct: true, label: ep.Name, nodes: []Endpoint{ep}}
+				return
+			}
+			res := fetchSingleSubscriptionDetailed(ctx, s)
+			if len(res.Nodes) == 0 {
+				results[idx] = fetchOut{label: shortSourceTag(s), err: res.Error}
+				return
+			}
+			isBlook := IsBlookAutoURL(s)
+			tag := shortSourceTag(s)
+			results[idx] = fetchOut{
+				label: tag,
+				nodes: tagMergedNodes(res.Nodes, tag, isBlook),
+			}
+		}(i, src)
+	}
+	wg.Wait()
+
+	var merged []Endpoint
+	seen := make(map[string]struct{})
+	appendUnique := func(ep Endpoint) {
+		k := endpointDedupKey(ep)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		merged = append(merged, ep)
+	}
+
+	var subBuckets [][]Endpoint
+	var viaParts []string
+	var errs []string
+	directCnt := 0
+
+	for _, r := range results {
+		if len(r.nodes) == 0 {
+			if r.err != "" {
+				errs = append(errs, r.label+": "+r.err)
+			}
+			continue
+		}
+		if r.direct {
+			for _, n := range r.nodes {
+				appendUnique(n)
+				directCnt++
+			}
+			continue
+		}
+		subBuckets = append(subBuckets, r.nodes)
+		viaParts = append(viaParts, fmt.Sprintf("%s (%d)", r.label, len(r.nodes)))
+	}
+	if directCnt > 0 {
+		viaParts = append([]string{fmt.Sprintf("ключи (%d)", directCnt)}, viaParts...)
+	}
+
+	maxLen := 0
+	for _, b := range subBuckets {
+		if len(b) > maxLen {
+			maxLen = len(b)
+		}
+	}
+	for i := 0; i < maxLen; i++ {
+		for _, b := range subBuckets {
+			if i < len(b) {
+				appendUnique(b[i])
+			}
+		}
+	}
+
+	if len(merged) == 0 {
+		errMsg := strings.Join(errs, "; ")
+		if errMsg == "" {
+			errMsg = "подписки не содержат валидных VLESS-узлов"
+		}
+		return SubscriptionResult{Error: errMsg}
+	}
+
+	via := strings.Join(viaParts, " + ")
+	if len(errs) > 0 {
+		via += " [ошибки: " + strings.Join(errs, "; ") + "]"
+	}
+	return SubscriptionResult{Via: via, Nodes: merged}
+}
+
+func fetchSingleSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionResult {
 	subURL = strings.TrimSpace(subURL)
 	if subURL == "" {
 		return SubscriptionResult{Error: "empty subscription URL"}
@@ -605,6 +881,50 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 		lastErr = "подписка не содержит валидных VLESS-узлов"
 	}
 	return SubscriptionResult{Error: lastErr}
+}
+
+type AllSourcesDiscovery struct {
+	Sources        []string `json:"sources"`
+	Combined       string   `json:"combined"`
+	HappFound      bool     `json:"happFound"`
+	HappSource     string   `json:"happSource"`
+	BlookAvailable bool     `json:"blookAvailable"`
+	BlookNodeCount int      `json:"blookNodeCount"`
+	EncryptedOnly  bool     `json:"encryptedOnly"`
+}
+
+func FindAllSources(extraRoots ...string) AllSourcesDiscovery {
+	disc := FindHappConfig(extraRoots...)
+	out := AllSourcesDiscovery{
+		BlookAvailable: disc.BlookAvailable,
+		BlookNodeCount: disc.BlookNodeCount,
+		EncryptedOnly:  disc.EncryptedOnly,
+	}
+	var sources []string
+	for _, u := range disc.SubURLs {
+		if strings.TrimSpace(u) != "" && !IsBlookAutoURL(u) {
+			sources = append(sources, u)
+			out.HappFound = true
+		}
+	}
+	if !out.HappFound && disc.SubURL != "" && !IsBlookAutoURL(disc.SubURL) {
+		sources = append(sources, disc.SubURL)
+		out.HappFound = true
+	}
+	if !out.HappFound && disc.EndpointURL != "" {
+		sources = append(sources, disc.EndpointURL)
+		out.HappFound = true
+	}
+	if out.HappFound {
+		out.HappSource = disc.Source
+	}
+	if disc.BlookAvailable || IsBlookAutoURL(disc.SubURL) {
+		out.BlookAvailable = true
+		sources = append(sources, BlookAutoURL)
+	}
+	out.Sources = SplitSources(strings.Join(sources, "\n"))
+	out.Combined = strings.Join(out.Sources, "\n")
+	return out
 }
 
 type HappDiscovery struct {

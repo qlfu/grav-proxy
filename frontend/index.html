@@ -44,10 +44,13 @@
           </div>
 
           <div id="panel-vless" class="mode-body">
-            <div class="input-row">
-              <input id="txt-vless" class="clean-input" type="text" placeholder="vless://..., подписка https://, blook://auto или пусто" />
-              <button id="btn-detect-happ" class="sec-btn sec-btn-compact" type="button" title="Найти подписку или ключ в Happ">Happ</button>
-              <button id="btn-detect-blook" class="sec-btn sec-btn-compact" type="button" title="Подключить узлы из установленного Blook VPN">Blook</button>
+            <div class="input-row input-row-multi">
+              <textarea id="txt-vless" class="clean-input clean-textarea" rows="2" spellcheck="false" placeholder="vless://..., подписка https://, blook://auto (по одному на строку)"></textarea>
+              <div class="source-btns">
+                <button id="btn-detect-happ" class="sec-btn sec-btn-compact" type="button" title="Добавить подписку или ключ из Happ (не затирает существующие строки)">Happ</button>
+                <button id="btn-detect-blook" class="sec-btn sec-btn-compact" type="button" title="Добавить узлы Blook VPN (не затирает существующие строки)">Blook</button>
+                <button id="btn-detect-all" class="sec-btn sec-btn-compact" type="button" title="Объединить все найденные источники (Happ + Blook) в один пул">Все</button>
+              </div>
             </div>
             <div id="panel-node-picker" class="node-picker-row">
               <select id="sel-node" class="clean-select" title="Выбор узла из подписки / Blook VPN (вверху — самые стабильные без 60с-обрыва)">
@@ -118,7 +121,7 @@
             </label>
             <div id="panel-pac-mode" class="pac-mode-row">
               <button class="seg-tab seg-tab-sm active" data-pac-mode="browser" type="button" title="Прописывает --proxy-pac-url в ярлыки и URL-обработчики Chrome / Edge / Gemini без записи в системный WinINet (не мешает Blook VPN)">Браузеры (без конфликта VPN)</button>
-              <button class="seg-tab seg-tab-sm" data-pac-mode="system" type="button" title="Прописывает AutoConfigURL в системный WinINet для всех приложений">Системный WinINet</button>
+              <button class="seg-tab seg-tab-sm" data-pac-mode="system" type="button" title="Прописывает AutoConfigURL в системный WinINet для всех приложений, включая Playwright (chrome.exe) и portable-браузеры">Системный WinINet</button>
               <label id="lbl-youtube-pac" class="pac-sub-check" title="Добавляет YouTube (youtube.com, googlevideo.com, ytimg.com, ggpht.com) в браузерный PAC. Работает только в режиме VLESS / прокси; в SmartDNS автоматически отключается.">
                 <input id="chk-youtube-pac" type="checkbox" />
                 <span class="chk-box chk-box-sm"></span>

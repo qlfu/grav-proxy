@@ -74,7 +74,7 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-detect-all', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
@@ -123,6 +123,37 @@ function setSmartDnsPreset(urlVal) {
   updateEndpointSummary();
 }
 
+function splitSources(raw) {
+  const text = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const out = [];
+  const seen = new Set();
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    for (const semi of line.split(';')) {
+      const part = semi.trim();
+      if (!part) continue;
+      for (const token of part.split(/\s+(?=(?:vless|https?|blook|socks5?|smartdns|tls):\/\/)/i)) {
+        let s = token.trim();
+        if (!s || s.startsWith('#')) continue;
+        if (/^blook:\/\/auto$/i.test(s)) s = 'blook://auto';
+        if (seen.has(s)) continue;
+        seen.add(s);
+        out.push(s);
+      }
+    }
+  }
+  return out;
+}
+
+function appendSourcesToInput(items) {
+  const cur = splitSources($('txt-vless').value);
+  const merged = splitSources([...cur, ...(items || [])].join('\n'));
+  const added = merged.length - cur.length;
+  $('txt-vless').value = merged.join('\n');
+  return { merged, added };
+}
+
 function isDirectEndpointInput(typed) {
   const v = (typed || '').trim();
   if (!v) return false;
@@ -139,15 +170,41 @@ function isDirectEndpointInput(typed) {
 }
 
 function isMultiNodeSource(typed) {
-  const v = (typed || '').trim();
-  if (!v || isDirectEndpointInput(v)) return false;
-  return /^blook:\/\/auto$/i.test(v) || /^https?:\/\//i.test(v);
+  const items = splitSources(typed);
+  if (items.length > 1) return true;
+  if (items.length === 1) {
+    const v = items[0];
+    if (isDirectEndpointInput(v)) return false;
+    return /^blook:\/\/auto$/i.test(v) || /^https?:\/\//i.test(v);
+  }
+  return false;
+}
+
+function hasRemoteSource(typed) {
+  return splitSources(typed).some((v) => !/^blook:\/\/auto$/i.test(v) && !isDirectEndpointInput(v) && /^https?:\/\//i.test(v));
+}
+
+function describeSourceItem(s) {
+  if (/^blook:\/\/auto$/i.test(s)) return 'Blook';
+  if (/^vless:\/\//i.test(s)) {
+    const host = (s.split('@')[1] || '').split(/[/?#]/)[0];
+    return host ? `Ключ (${host})` : 'VLESS';
+  }
+  if (isDirectEndpointInput(s)) return 'Прокси';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      return new URL(s).hostname.replace(/^www\./, '');
+    } catch {
+      return 'Подписка';
+    }
+  }
+  return s;
 }
 
 function updateNodePickerVisibility() {
   const picker = $('panel-node-picker');
   if (!picker) return;
-  const typed = $('txt-vless').value.trim();
+  const typed = splitSources($('txt-vless').value).join('\n');
   const show = state.mode === 'vless' && isMultiNodeSource(typed);
   picker.classList.toggle('hidden', !show);
   if (!show) {
@@ -181,20 +238,26 @@ function updateEndpointSummary() {
     return;
   }
 
-  const typed = $('txt-vless').value.trim();
-  if (!typed) {
-    setEndpointDisplay('', 'Happ / Blook', 'Нажмите Happ / Blook или вставьте vless:// / подписку');
-  } else if (/^blook:\/\/auto$/i.test(typed)) {
-    setEndpointDisplay('ok', 'Blook VPN', 'Автоподбор зарубежных узлов из Blook VPN (XHTTP)');
-  } else if (/^vless:\/\//i.test(typed)) {
-    const host = (typed.split('@')[1] || '').split(/[/?#]/)[0];
-    setEndpointDisplay('ok', 'VLESS', host ? `Ключ: ${host}` : 'VLESS-ключ указан');
-  } else if (isDirectEndpointInput(typed)) {
-    setEndpointDisplay('ok', 'Прокси', typed);
-  } else if (/^https?:\/\//i.test(typed)) {
-    setEndpointDisplay('ok', 'Подписка', typed);
+  const items = splitSources($('txt-vless').value);
+  if (items.length === 0) {
+    setEndpointDisplay('', 'Happ / Blook', 'Нажмите Happ / Blook / Все или вставьте ключи и подписки построчно');
+  } else if (items.length > 1) {
+    const labels = items.map(describeSourceItem);
+    setEndpointDisplay('ok', `Пул (${items.length})`, labels.join(' + '));
   } else {
-    setEndpointDisplay('warn', 'Проверка', 'Ожидается vless://, подписка https://, blook://auto или socks5://');
+    const typed = items[0];
+    if (/^blook:\/\/auto$/i.test(typed)) {
+      setEndpointDisplay('ok', 'Blook VPN', 'Автоподбор зарубежных узлов из Blook VPN (XHTTP)');
+    } else if (/^vless:\/\//i.test(typed)) {
+      const host = (typed.split('@')[1] || '').split(/[/?#]/)[0];
+      setEndpointDisplay('ok', 'VLESS', host ? `Ключ: ${host}` : 'VLESS-ключ указан');
+    } else if (isDirectEndpointInput(typed)) {
+      setEndpointDisplay('ok', 'Прокси', typed);
+    } else if (/^https?:\/\//i.test(typed)) {
+      setEndpointDisplay('ok', 'Подписка', typed);
+    } else {
+      setEndpointDisplay('warn', 'Проверка', 'Ожидается vless://, подписка https://, blook://auto или socks5://');
+    }
   }
 }
 
@@ -285,7 +348,7 @@ function renderNodeOptions(nodes) {
 
 async function refreshNodeList(probeGeo) {
   if (!app()) return;
-  const src = $('txt-vless').value.trim();
+  const src = splitSources($('txt-vless').value).join('\n');
   if (!isMultiNodeSource(src)) {
     state.nodesSource = '';
     renderNodeOptions([]);
@@ -562,7 +625,7 @@ async function init() {
     selectExecTab('log');
     $('txt-progress-header').textContent = 'Тест 68с...';
     try {
-      const src = $('txt-vless').value.trim();
+      const src = splitSources($('txt-vless').value).join('\n');
       const list = await app().TestNodesStability(src);
       if (Array.isArray(list) && list.length > 0) {
         state.nodesSource = src;
@@ -583,16 +646,25 @@ async function init() {
     setBusy(true);
     try {
       const res = await app().DetectHapp();
-      if (res.endpointUrl) {
-        $('txt-vless').value = res.endpointUrl;
+      const found = [];
+      if (Array.isArray(res.subUrls) && res.subUrls.length) {
+        found.push(...res.subUrls.filter((u) => u && !/^blook:\/\//i.test(u)));
+      }
+      if (!found.length && res.subUrl) found.push(res.subUrl);
+      if (!found.length && res.endpointUrl) found.push(res.endpointUrl);
+
+      if (found.length > 0) {
+        const { merged, added } = appendSourcesToInput(found);
         updateEndpointSummary();
-        setEndpointDisplay('ok', 'Happ', `Найден узел (${res.source})`);
-      } else if (res.subUrl) {
-        $('txt-vless').value = res.subUrl;
-        updateEndpointSummary();
-        const tag = /^blook:\/\//i.test(res.subUrl) ? 'Blook VPN' : 'Happ';
-        setEndpointDisplay('ok', tag, `Найдена подписка (${res.source})`);
-        await refreshNodeList(false);
+        if (merged.length === 1) {
+          const tag = /^blook:\/\//i.test(found[0]) ? 'Blook VPN' : 'Happ';
+          setEndpointDisplay('ok', tag, `Найдено (${res.source})`);
+        } else {
+          setEndpointDisplay('ok', `Пул (${merged.length})`, added > 0 ? `Добавлен Happ (${res.source})` : `Happ уже в списке (${merged.length} ист.)`);
+        }
+        if (isMultiNodeSource($('txt-vless').value)) {
+          await refreshNodeList(false);
+        }
       } else if (res.encryptedOnly) {
         setEndpointDisplay('warn', 'Happ', 'subs.db зашифрован — нажмите Blook или вставьте ключ вручную');
       } else {
@@ -611,12 +683,44 @@ async function init() {
     try {
       const res = await app().DetectBlook();
       if (res && res.subUrl) {
-        $('txt-vless').value = res.subUrl;
+        const { merged, added } = appendSourcesToInput([res.subUrl]);
         updateEndpointSummary();
-        setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
+        if (merged.length === 1) {
+          setEndpointDisplay('ok', 'Blook VPN', `Найдено узлов: ${res.blookNodeCount} (sync-keys.json)`);
+        } else {
+          setEndpointDisplay('ok', `Пул (${merged.length})`, added > 0 ? `Добавлен Blook VPN (${res.blookNodeCount} узлов)` : `Blook VPN уже в списке (${merged.length} ист.)`);
+        }
         await refreshNodeList(false);
       } else {
         setEndpointDisplay('warn', 'Blook VPN', 'Конфигурация Blook VPN (sync-keys.json) не найдена');
+      }
+    } catch (e) {
+      appendLog('Ошибка: ' + e);
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  $('btn-detect-all').addEventListener('click', async () => {
+    if (state.busy || !app()) return;
+    setBusy(true);
+    try {
+      const res = await app().DetectAllSources();
+      const found = (res && Array.isArray(res.sources)) ? res.sources : [];
+      if (found.length > 0) {
+        const { merged } = appendSourcesToInput(found);
+        updateEndpointSummary();
+        const parts = [];
+        if (res.happFound) parts.push('Happ');
+        if (res.blookAvailable) parts.push(`Blook (${res.blookNodeCount})`);
+        setEndpointDisplay('ok', `Пул (${merged.length})`, `Объединены: ${parts.join(' + ') || 'все источники'}`);
+        if (isMultiNodeSource($('txt-vless').value)) {
+          await refreshNodeList(false);
+        }
+      } else if (res && res.encryptedOnly) {
+        setEndpointDisplay('warn', 'Источники', 'Happ зашифрован и Blook не найден — вставьте ссылки вручную');
+      } else {
+        setEndpointDisplay('warn', 'Источники', 'Ни Happ, ни Blook VPN не найдены');
       }
     } catch (e) {
       appendLog('Ошибка: ' + e);
@@ -667,9 +771,12 @@ async function init() {
       state.savedEndpointUrl = st.config.endpointUrl || '';
       state.pinnedNode = !!st.config.pinnedNode;
       state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
-      state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
+      state.nodesSource = (st.nodes && st.nodes.length) ? splitSources($('txt-vless').value).join('\n') : '';
       renderNodeOptions(st.nodes || []);
       updateNodePickerVisibility();
+      if (isMultiNodeSource($('txt-vless').value) && hasRemoteSource($('txt-vless').value)) {
+        refreshNodeList(false);
+      }
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -724,9 +831,12 @@ async function init() {
       state.savedEndpointUrl = st.config.endpointUrl || '';
       state.pinnedNode = !!st.config.pinnedNode;
       state.selectedNodeRaw = state.pinnedNode ? (st.config.endpointUrl || '') : '';
-      state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
+      state.nodesSource = (st.nodes && st.nodes.length) ? splitSources($('txt-vless').value).join('\n') : '';
       renderNodeOptions(st.nodes || []);
       updateNodePickerVisibility();
+      if (isMultiNodeSource($('txt-vless').value) && hasRemoteSource($('txt-vless').value)) {
+        refreshNodeList(false);
+      }
       refreshSidebarState(st);
       const live = await app().GetLiveStatus();
       if (live) applyLiveStatus(live);
@@ -765,9 +875,9 @@ async function init() {
     else if (st.config.endpointUrl) $('txt-vless').value = st.config.endpointUrl;
     else if (st.happDiscovery?.subUrl) $('txt-vless').value = st.happDiscovery.subUrl;
     else if (st.happDiscovery?.endpointUrl) $('txt-vless').value = st.happDiscovery.endpointUrl;
-    state.nodesSource = (st.nodes && st.nodes.length) ? $('txt-vless').value.trim() : '';
+    state.nodesSource = (st.nodes && st.nodes.length) ? splitSources($('txt-vless').value).join('\n') : '';
     renderNodeOptions(st.nodes || []);
-    if ((!st.nodes || st.nodes.length === 0) && st.config.subscriptionUrl) {
+    if (isMultiNodeSource($('txt-vless').value) && ((!st.nodes || st.nodes.length === 0) || hasRemoteSource($('txt-vless').value))) {
       refreshNodeList(false);
     }
 

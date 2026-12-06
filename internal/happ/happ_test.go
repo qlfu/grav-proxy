@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,5 +179,81 @@ func TestFetchSubscriptionDetailedSingleNodeFast(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("expected concurrent port probing + fast fetch <2s, took %v", elapsed)
+	}
+}
+
+func TestSplitSourcesAndIsMultiSource(t *testing.T) {
+	singleKey := "vless://11111111-2222-3333-4444-555555555555@vps.example.com:443?security=reality#My VPS Node"
+	if IsMultiSource(singleKey) {
+		t.Fatal("single vless:// key must not be treated as multi-source")
+	}
+	if !IsMultiSource("blook://auto") {
+		t.Fatal("blook://auto must be multi-source")
+	}
+	if !IsMultiSource("https://sub.example.com/abc") {
+		t.Fatal("https subscription must be multi-source")
+	}
+
+	raw := "\n# comment\n" + singleKey + "\nBLOOK://AUTO\nblook://auto; https://sub1.example.com/a https://sub2.example.com/b\n"
+	got := SplitSources(raw)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 deduplicated sources, got %d: %v", len(got), got)
+	}
+	if got[0] != singleKey || got[1] != BlookAutoURL || got[2] != "https://sub1.example.com/a" || got[3] != "https://sub2.example.com/b" {
+		t.Fatalf("unexpected SplitSources order/values: %v", got)
+	}
+	if !IsMultiSource(raw) {
+		t.Fatal("combined sources must be multi-source")
+	}
+	if !HasRemoteSource(raw) {
+		t.Fatal("expected HasRemoteSource=true")
+	}
+	if HasRemoteSource(singleKey + "\nblook://auto") {
+		t.Fatal("expected HasRemoteSource=false for local-only sources")
+	}
+}
+
+func TestFetchSubscriptionDetailedMultiSourceMerge(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Join([]string{
+			"vless://11111111-1111-1111-1111-111111111111@s1a.example.com:443?security=tls#Sub1-A",
+			"vless://11111111-1111-1111-1111-111111111112@s1b.example.com:443?security=tls#Sub1-B",
+		}, "\n")))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Join([]string{
+			"vless://22222222-2222-2222-2222-222222222221@s2a.example.com:443?security=tls#Sub2-A",
+			"vless://11111111-1111-1111-1111-111111111111@s1a.example.com:443?security=tls#DuplicateOfS1A",
+			"vless://22222222-2222-2222-2222-222222222222@s2b.example.com:443?security=tls#Sub2-B",
+		}, "\n")))
+	}))
+	defer srv2.Close()
+
+	manualKey := "vless://99999999-9999-9999-9999-999999999999@vps.example.com:443?security=reality#NL-VPS"
+	combined := JoinSources([]string{manualKey, srv1.URL, srv2.URL})
+
+	res := FetchSubscriptionDetailed(context.Background(), combined)
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	if len(res.Nodes) != 5 {
+		t.Fatalf("expected 5 unique merged nodes (1 manual + 2 sub1 + 2 sub2), got %d: %+v", len(res.Nodes), res.Nodes)
+	}
+	if res.Nodes[0].Server != "vps.example.com" {
+		t.Fatalf("expected manual VPS key first, got %s", res.Nodes[0].Server)
+	}
+	if res.Nodes[1].Server != "s1a.example.com" || res.Nodes[2].Server != "s2a.example.com" {
+		t.Fatalf("expected round-robin interleave [s1a, s2a], got [%s, %s]", res.Nodes[1].Server, res.Nodes[2].Server)
+	}
+	if !strings.HasPrefix(res.Nodes[1].Name, "[") {
+		t.Fatalf("expected source tag prefix on merged subscription node, got %q", res.Nodes[1].Name)
+	}
+
+	partial := JoinSources([]string{"http://127.0.0.1:1/dead", srv1.URL})
+	resPartial := FetchSubscriptionDetailed(context.Background(), partial)
+	if resPartial.Error != "" || len(resPartial.Nodes) != 2 {
+		t.Fatalf("expected partial failure resilience returning 2 nodes, got err=%q len=%d", resPartial.Error, len(resPartial.Nodes))
 	}
 }

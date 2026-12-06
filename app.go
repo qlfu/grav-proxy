@@ -237,9 +237,19 @@ func (a *App) GetInitialState() InitialState {
 	if subForInit == "" {
 		subForInit = strings.TrimSpace(disc.SubURL)
 	}
-	if happ.IsBlookAutoURL(subForInit) {
-		if nodes, _, err := happ.LoadBlookNodes(); err == nil && len(nodes) > 0 {
-			initialNodes = buildNodeOptions(dataDir, nodes, nil, activeKey)
+	if subForInit != "" {
+		var localNodes []happ.Endpoint
+		for _, src := range happ.SplitSources(subForInit) {
+			if happ.IsBlookAutoURL(src) {
+				if nodes, _, err := happ.LoadBlookNodes(); err == nil && len(nodes) > 0 {
+					localNodes = append(localNodes, nodes...)
+				}
+			} else if ep, ok := happ.ParseProxyEndpointURL(src); ok {
+				localNodes = append(localNodes, ep)
+			}
+		}
+		if len(localNodes) > 0 {
+			initialNodes = buildNodeOptions(dataDir, localNodes, nil, activeKey)
 		}
 	}
 
@@ -267,6 +277,10 @@ func (a *App) DetectHapp() happ.HappDiscovery {
 
 func (a *App) DetectBlook() happ.HappDiscovery {
 	return happ.FindBlookConfig()
+}
+
+func (a *App) DetectAllSources() happ.AllSourcesDiscovery {
+	return happ.FindAllSources()
 }
 
 type SmartDNSTestSummary struct {
@@ -473,11 +487,14 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		a.setProgress(25, "Проверка VLESS-узлов...")
 		in := strings.TrimSpace(req.EndpointInput)
 		subIn := strings.TrimSpace(req.SubscriptionURL)
+		sources := happ.SplitSources(in)
 
 		var directEp happ.Endpoint
 		hasDirectEp := false
-		if subIn == "" || (in != "" && !strings.EqualFold(in, strings.TrimSpace(cfg.EndpointURL))) {
-			directEp, hasDirectEp = happ.ParseProxyEndpointURL(in)
+		if len(sources) == 1 {
+			if subIn == "" || !strings.EqualFold(sources[0], strings.TrimSpace(cfg.EndpointURL)) {
+				directEp, hasDirectEp = happ.ParseProxyEndpointURL(sources[0])
+			}
 		}
 		if hasDirectEp {
 			nextMode := "vless"
@@ -487,8 +504,10 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			applyEndpointSelection(&cfg, nextMode, directEp.Raw, "")
 			a.log("  [OK] Выбран узел: " + directEp.Summary())
 		} else {
-			if subIn == "" && (strings.HasPrefix(strings.ToLower(in), "http") || happ.IsBlookAutoURL(in)) {
-				subIn = in
+			if len(sources) > 1 {
+				subIn = happ.JoinSources(sources)
+			} else if subIn == "" && len(sources) == 1 && happ.IsMultiSource(sources[0]) {
+				subIn = sources[0]
 			}
 			if subIn == "" {
 				disc := happ.FindHappConfig()
@@ -1375,12 +1394,17 @@ func (a *App) TogglePause() ActionResult {
 
 func (a *App) resolveNodesForInput(ctx context.Context, cfg config.Config, sourceInput string) ([]happ.Endpoint, string, error) {
 	in := strings.TrimSpace(sourceInput)
-	if ep, ok := happ.ParseProxyEndpointURL(in); ok {
-		return []happ.Endpoint{ep}, "ручной ключ", nil
+	sources := happ.SplitSources(in)
+	if len(sources) == 1 {
+		if ep, ok := happ.ParseProxyEndpointURL(sources[0]); ok {
+			return []happ.Endpoint{ep}, "ручной ключ", nil
+		}
 	}
 	subURL := ""
-	if strings.HasPrefix(strings.ToLower(in), "http") || happ.IsBlookAutoURL(in) {
-		subURL = in
+	if len(sources) > 1 {
+		subURL = happ.JoinSources(sources)
+	} else if len(sources) == 1 && happ.IsMultiSource(sources[0]) {
+		subURL = sources[0]
 	}
 	if subURL == "" {
 		subURL = strings.TrimSpace(cfg.SubscriptionURL)
@@ -1567,8 +1591,8 @@ func (a *App) ListNodes(sourceInput string, probeGeo bool) []NodeOption {
 
 	unique := dedupeUsableNodes(nodes)
 	toProbe := unique
-	if len(toProbe) > 20 {
-		toProbe = toProbe[:20]
+	if len(toProbe) > 28 {
+		toProbe = toProbe[:28]
 	}
 	a.log(fmt.Sprintf("== Проверка узлов (%d из %d, источник: %s)", len(toProbe), len(unique), via))
 	a.setProgress(25, "Проверка узлов...")
@@ -1619,8 +1643,8 @@ func (a *App) TestNodesStability(sourceInput string) []NodeOption {
 	a.setProgress(10, "Подбор чистых узлов...")
 
 	toGeo := unique
-	if len(toGeo) > 16 {
-		toGeo = toGeo[:16]
+	if len(toGeo) > 24 {
+		toGeo = toGeo[:24]
 	}
 	geoCtx, geoCancel := context.WithTimeout(ctx, 25*time.Second)
 	probes, _ := engine.ProbeVlessNodesCached(geoCtx, dataDir, toGeo, true)
