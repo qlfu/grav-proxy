@@ -977,6 +977,7 @@ func withWScriptShell(fn func(wshell *ole.IDispatch) error) error {
 }
 
 func SetTrayAutostart(selfExe string) error {
+	RemoveElevatedTrayAutostart()
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -985,7 +986,7 @@ func SetTrayAutostart(selfExe string) error {
 	return k.SetStringValue("GravProxy", fmt.Sprintf(`"%s" --tray`, selfExe))
 }
 
-func RemoveTrayAutostart() {
+func RemoveTrayAutostartRunKeyOnly() {
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
 	if err != nil {
 		return
@@ -994,6 +995,11 @@ func RemoveTrayAutostart() {
 	for _, name := range []string{"GravProxy", "AntigravityLocalProxy", "AntigravityProxyTray", "ag-proxy"} {
 		_ = k.DeleteValue(name)
 	}
+}
+
+func RemoveTrayAutostart() {
+	RemoveTrayAutostartRunKeyOnly()
+	RemoveElevatedTrayAutostart()
 }
 
 func CleanupLegacyStartupEntries() {

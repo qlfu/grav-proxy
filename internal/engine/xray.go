@@ -361,6 +361,10 @@ func buildXrayOutbound(ep happ.Endpoint, tag string) (*xraycore.OutboundHandlerC
 }
 
 func buildXrayMixedInbound(tag string, port int) *xraycore.InboundHandlerConfig {
+	return buildXraySocksInbound(tag, port, false)
+}
+
+func buildXraySocksInbound(tag string, port int, udpEnabled bool) *xraycore.InboundHandlerConfig {
 	p := uint32(port)
 	return &xraycore.InboundHandlerConfig{
 		Tag: tag,
@@ -372,9 +376,31 @@ func buildXrayMixedInbound(tag string, port int) *xraycore.InboundHandlerConfig 
 		}),
 		ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{
 			AuthType:   socks.AuthType_NO_AUTH,
-			UdpEnabled: false,
+			UdpEnabled: udpEnabled,
+			Address:    xnet.NewIPOrDomain(xnet.LocalHostIP),
 		}),
 	}
+}
+
+func BuildXraySocksConfig(ep happ.Endpoint, socksPort int, logLevel string) (*xraycore.Config, error) {
+	if socksPort <= 0 || socksPort > 65535 {
+		return nil, fmt.Errorf("invalid xray socks port: %d", socksPort)
+	}
+	vlessOut, err := buildXrayOutbound(ep, "vps-out")
+	if err != nil {
+		return nil, err
+	}
+	return &xraycore.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(xrayLogConfig(logLevel)),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(xraySessionPolicy()),
+		},
+		Inbound:  []*xraycore.InboundHandlerConfig{buildXraySocksInbound("socks-in", socksPort, true)},
+		Outbound: []*xraycore.OutboundHandlerConfig{vlessOut},
+	}, nil
 }
 
 func buildXrayPrivateCIDRs() []*router.CIDR {

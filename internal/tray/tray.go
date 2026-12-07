@@ -65,6 +65,8 @@ const (
 	idCheckUpd   = 110
 	idApplyUpd   = 111
 	idExit       = 112
+	idElevateVPN = 113
+	idRefreshRS  = 114
 
 	failedNodeTTL    = 5 * time.Minute
 	happScanCooldown = 2 * time.Minute
@@ -158,6 +160,7 @@ type Service struct {
 	paused            atomic.Bool
 	watchInFlight     atomic.Bool
 	stabilityInFlight atomic.Bool
+	rulesetInFlight   atomic.Bool
 	mu                sync.Mutex
 	recoverMu         sync.Mutex
 	activeInfo        string
@@ -243,10 +246,13 @@ func Run(selfExe string) error {
 			pacMode := svc.cfg.PACMode
 			pacEnabled := svc.cfg.Components.BrowserPAC
 			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns"
+			vpnTun := svc.cfg.Components.VPNTun && svc.cfg.Mode != "smartdns"
+			vpnMode := engine.NormalizeVPNMode(svc.cfg.VPNMode)
 			pinnedNode := svc.cfg.PinnedNode
 			checkAt := svc.lastCheckAt
 			checkOk := svc.lastCheckOk
 			svc.mu.Unlock()
+			rsStat := engine.RuleSetsStatus(svc.dataDir)
 			pacActive := false
 			extProxy := false
 			if pacMode == "browser" {
@@ -280,6 +286,12 @@ func Run(selfExe string) error {
 				"pacMode":       pacMode,
 				"pacActive":     pacActive,
 				"youtubePac":    youtubePAC,
+				"vpnTun":        vpnTun,
+				"vpnMode":       vpnMode,
+				"tunActive":     svc.mgr.TUNActive(),
+				"isAdmin":       patcher.IsProcessElevated(),
+				"rulesetsReady": rsStat.Ready,
+				"rulesetsTotal": rsStat.Total,
 				"externalProxy": extProxy,
 				"lastCheckAt":   checkAt,
 				"lastCheckOk":   checkOk,
@@ -341,6 +353,14 @@ func Run(selfExe string) error {
 		if !svc.paused.Load() && svc.mgr.Running() {
 			svc.recoverProxy("Стартовая проверка узла")
 		}
+	})
+	time.AfterFunc(4*time.Second, func() {
+		select {
+		case <-svc.stopCh:
+			return
+		default:
+		}
+		svc.syncRuleSetsIfNeeded(false)
 	})
 	time.AfterFunc(12*time.Second, func() {
 		select {
@@ -405,12 +425,87 @@ func (s *Service) directVPNEndpoint() (happ.Endpoint, string, bool) {
 	}, detail, true
 }
 
+func (s *Service) vpnOptionsForConfig(c config.Config) engine.VPNOptions {
+	if !c.Components.VPNTun || c.Mode == "smartdns" {
+		return engine.VPNOptions{}
+	}
+	return engine.VPNOptions{
+		Enabled:       true,
+		Mode:          engine.NormalizeVPNMode(c.VPNMode),
+		DataDir:       s.dataDir,
+		InterfaceName: engine.DefaultTUNInterfaceName,
+	}
+}
+
+func (s *Service) startEngineWithPolicy(ep happ.Endpoint, c config.Config) error {
+	vpnOpts := s.vpnOptionsForConfig(c)
+	if !vpnOpts.Enabled || ep.Kind == happ.KindDirect || ep.Kind == happ.KindSmartDNS {
+		return s.mgr.Start(ep, c.ProxyPort)
+	}
+	if !patcher.IsProcessElevated() {
+		s.logf("WARN", "Режим VPN (TUN) требует прав администратора — запущен обычный прокси 127.0.0.1:%d (нажмите «Обновить» или выберите в трее «Включить VPN с UAC»)", c.ProxyPort)
+		return s.mgr.Start(ep, c.ProxyPort)
+	}
+	if err := s.mgr.StartWithOptions(ep, c.ProxyPort, vpnOpts); err != nil {
+		s.logf("WARN", "Не удалось поднять TUN-адаптер (%v) — откат на обычный прокси 127.0.0.1:%d", err, c.ProxyPort)
+		return s.mgr.Start(ep, c.ProxyPort)
+	}
+	return nil
+}
+
+func (s *Service) tunSuffix(c config.Config) string {
+	if !s.mgr.TUNActive() {
+		return ""
+	}
+	if engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal {
+		return " + TUN VPN (Весь мир)"
+	}
+	return " + TUN VPN (РФ)"
+}
+
+func (s *Service) syncRuleSetsIfNeeded(force bool) {
+	s.mu.Lock()
+	c := s.cfg
+	s.mu.Unlock()
+	if !c.Components.VPNTun || c.Mode == "smartdns" {
+		return
+	}
+	if !s.rulesetInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.rulesetInFlight.Store(false)
+
+	proxyURL := ""
+	if s.mgr.Running() && !s.paused.Load() {
+		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", c.ProxyPort)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	sum := engine.EnsureRuleSets(ctx, s.dataDir, proxyURL, force)
+	if sum.Updated > 0 {
+		s.logf("NET", "Списки маршрутизации VPN обновлены: %d/%d (.srs готовы: %d/%d)", sum.Updated, sum.Total, sum.Ready, sum.Total)
+		if s.mgr.TUNActive() && !s.paused.Load() {
+			ep, _, running, _ := s.mgr.Active()
+			if running && (ep.Kind == happ.KindVLESS || ep.Kind == happ.KindUpstream) {
+				s.mu.Lock()
+				curCfg := s.cfg
+				s.mu.Unlock()
+				if err := s.startEngineWithPolicy(ep, curCfg); err == nil {
+					s.logf("OK", "TUN-правила перезагружены с актуальными списками (%d/%d .srs)", sum.Ready, sum.Total)
+				}
+			}
+		}
+	} else if force {
+		s.logf("WARN", "Не удалось обновить списки .srs (готовы локально: %d/%d)", sum.Ready, sum.Total)
+	}
+}
+
 func (s *Service) startProxyFromConfig() error {
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
 
-	if c.Mode == "vless" || c.Mode == "smartdns" {
+	if (c.Mode == "vless" || c.Mode == "smartdns") && !c.Components.VPNTun {
 		if ep, detail, ok := s.directVPNEndpoint(); ok {
 			if err := s.mgr.Start(ep, c.ProxyPort); err == nil {
 				s.paused.Store(false)
@@ -426,13 +521,19 @@ func (s *Service) startProxyFromConfig() error {
 	if err != nil {
 		return err
 	}
-	if err := s.mgr.Start(ep, c.ProxyPort); err != nil {
+	if err := s.startEngineWithPolicy(ep, c); err != nil {
 		return err
 	}
 	s.paused.Store(false)
-	s.setActiveInfo(ep.Summary())
-	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
-	s.logf("OK", "Прокси запущен: %s (127.0.0.1:%d)", ep.Summary(), c.ProxyPort)
+	info := ep.Summary() + s.tunSuffix(c)
+	s.setActiveInfo(info)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
+	if s.mgr.TUNActive() {
+		rs := engine.RuleSetsStatus(s.dataDir)
+		s.logf("OK", "Прокси и TUN VPN запущены: %s (127.0.0.1:%d, списки .srs: %d/%d)", info, c.ProxyPort, rs.Ready, rs.Total)
+	} else {
+		s.logf("OK", "Прокси запущен: %s (127.0.0.1:%d)", ep.Summary(), c.ProxyPort)
+	}
 	return nil
 }
 
@@ -482,7 +583,7 @@ func (s *Service) switchNode(endpointURL string, pinned bool) (string, error) {
 		target = ep
 	}
 
-	if err := s.mgr.Start(target, c.ProxyPort); err != nil {
+	if err := s.startEngineWithPolicy(target, c); err != nil {
 		return "", err
 	}
 	s.paused.Store(false)
@@ -500,8 +601,9 @@ func (s *Service) switchNode(endpointURL string, pinned bool) (string, error) {
 	s.lastRecoverFail = time.Time{}
 	s.mu.Unlock()
 
-	s.setActiveInfo(target.Summary())
-	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + target.Summary())
+	info := target.Summary() + s.tunSuffix(c)
+	s.setActiveInfo(info)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
 	if c.PinnedNode {
 		s.logf("OK", "Выбран узел: %s", target.Summary())
 	} else {
@@ -642,7 +744,7 @@ func (s *Service) autoVerifyStreamStability() {
 		return
 	}
 
-	if err := s.mgr.Start(best, curCfg.ProxyPort); err != nil {
+	if err := s.startEngineWithPolicy(best, curCfg); err != nil {
 		s.logf("WARN", "Не удалось перейти на стабильный узел %s: %v", best.Summary(), err)
 		return
 	}
@@ -651,8 +753,9 @@ func (s *Service) autoVerifyStreamStability() {
 	s.mu.Lock()
 	s.cfg = curCfg
 	s.mu.Unlock()
-	s.setActiveInfo(best.Summary())
-	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + best.Summary())
+	info := best.Summary() + s.tunSuffix(curCfg)
+	s.setActiveInfo(info)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
 	s.showBalloon("Выбран стабильный узел", best.Summary())
 	s.logf("OK", "Автопереключение на стабильный узел без 60с-обрыва: %s (вместо %s: %s)", best.Summary(), curEp.Summary(), curRec.Detail)
 }
@@ -852,13 +955,14 @@ func (s *Service) failoverOrRepickLocked() error {
 		s.logf("ERR", "Не удалось подобрать узел: %v", err)
 		return err
 	}
-	if err := s.mgr.Start(nextEp, c.ProxyPort); err != nil {
+	if err := s.startEngineWithPolicy(nextEp, c); err != nil {
 		s.markNodeFailed(nextEp.Raw)
 		s.logf("ERR", "Ошибка запуска узла %s: %v", nextEp.Summary(), err)
 		return err
 	}
-	s.setActiveInfo(nextEp.Summary())
-	s.updateTrayTooltip("GravProxy · " + nextEp.Summary())
+	info := nextEp.Summary() + s.tunSuffix(c)
+	s.setActiveInfo(info)
+	s.updateTrayTooltip("GravProxy · " + info)
 	s.showBalloon("GravProxy переключён", nextEp.Summary())
 	s.logf("OK", "Активен узел: %s", nextEp.Summary())
 	return nil
@@ -958,7 +1062,7 @@ func (s *Service) recoverProxy(reason string) {
 		s.resetRecoverBackoff()
 		return
 	}
-	if curEp.Kind != happ.KindDirect && vpnName != "" && (c.Mode == "vless" || c.Mode == "smartdns") {
+	if curEp.Kind != happ.KindDirect && vpnName != "" && !c.Components.VPNTun && (c.Mode == "vless" || c.Mode == "smartdns") {
 		shouldProbeVPN := reason == "Смена сети" || reason == "Стартовая проверка узла" ||
 			lastVPNProbe.IsZero() || time.Since(lastVPNProbe) >= 3*time.Minute
 		if shouldProbeVPN {
@@ -1034,10 +1138,12 @@ func (s *Service) recoverProxy(reason string) {
 
 func (s *Service) backgroundLoop() {
 	updTimer := time.NewTimer(25 * time.Second)
+	rsTicker := time.NewTicker(6 * time.Hour)
 	pacTicker := time.NewTicker(5 * time.Second)
 	watchTicker := time.NewTicker(15 * time.Second)
 	healthTicker := time.NewTicker(90 * time.Second)
 	defer updTimer.Stop()
+	defer rsTicker.Stop()
 	defer pacTicker.Stop()
 	defer watchTicker.Stop()
 	defer healthTicker.Stop()
@@ -1074,6 +1180,8 @@ func (s *Service) backgroundLoop() {
 		case <-updTimer.C:
 			s.checkUpdates(false)
 			updTimer.Reset(6 * time.Hour)
+		case <-rsTicker.C:
+			go s.syncRuleSetsIfNeeded(false)
 		case <-watchTicker.C:
 			runWatchTick()
 		case <-pacTicker.C:
@@ -1280,6 +1388,16 @@ func (s *Service) handleMenuCommand(id int) {
 		_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "https://notebooklm.google.com/").Start()
 	case idOpenV0:
 		_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "https://v0.app").Start()
+	case idElevateVPN:
+		go func() {
+			if err := patcher.LaunchElevated(s.selfExe, "--tray"); err == nil {
+				s.shutdown()
+			} else {
+				s.logf("WARN", "Запрос прав администратора отменён: %v", err)
+			}
+		}()
+	case idRefreshRS:
+		go s.syncRuleSetsIfNeeded(true)
 	case idCheckUpd:
 		go s.checkUpdates(true)
 	case idApplyUpd:
@@ -1299,6 +1417,7 @@ func (s *Service) showContextMenu() {
 	s.mu.Lock()
 	info := s.activeInfo
 	upd := s.availUpd
+	wantVPN := s.cfg.Components.VPNTun && s.cfg.Mode != "smartdns"
 	s.mu.Unlock()
 	if info == "" {
 		info = "Активен"
@@ -1312,6 +1431,12 @@ func (s *Service) showContextMenu() {
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, idToggle, toggleText)
 	appendMenuItem(hMenu, mfString, idRepick, "Переподключить / подобрать узел")
+	if wantVPN && !patcher.IsProcessElevated() {
+		appendMenuItem(hMenu, mfString, idElevateVPN, "Перезапустить VPN (TUN) с правами UAC")
+	}
+	if wantVPN {
+		appendMenuItem(hMenu, mfString, idRefreshRS, "Обновить списки обхода РФ (.srs)")
+	}
 	appendMenuItem(hMenu, mfString, idOpenUI, "Открыть окно GravProxy")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, idLaunchAG, "Открыть Antigravity 2.0")

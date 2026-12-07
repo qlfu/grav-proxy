@@ -30,6 +30,7 @@ import (
 	sbhttp "github.com/sagernet/sing-box/protocol/http"
 	sbmixed "github.com/sagernet/sing-box/protocol/mixed"
 	sbsocks "github.com/sagernet/sing-box/protocol/socks"
+	sbtun "github.com/sagernet/sing-box/protocol/tun"
 	sbvless "github.com/sagernet/sing-box/protocol/vless"
 	xraycore "github.com/xtls/xray-core/core"
 
@@ -354,6 +355,7 @@ func newProxyTransport(proxyAddr string) (*http.Transport, error) {
 func minimalSingBoxContext(ctx context.Context) context.Context {
 	inReg := inbound.NewRegistry()
 	sbmixed.RegisterInbound(inReg)
+	sbtun.RegisterInbound(inReg)
 
 	outReg := outbound.NewRegistry()
 	sbdirect.RegisterOutbound(outReg)
@@ -380,14 +382,16 @@ func ParseSingBoxOptions(cfgJSON []byte) (context.Context, option.Options, error
 }
 
 type Manager struct {
-	opMu     sync.Mutex
-	mu       sync.Mutex
-	instance *box.Box
-	xrayInst *xraycore.Instance
-	relay    *SmartDNSRelay
-	active   happ.Endpoint
-	port     int
-	lastErr  string
+	opMu      sync.Mutex
+	mu        sync.Mutex
+	instance  *box.Box
+	xrayInst  *xraycore.Instance
+	relay     *SmartDNSRelay
+	active    happ.Endpoint
+	port      int
+	vpnOpts   VPNOptions
+	tunActive bool
+	lastErr   string
 }
 
 func NewManager() *Manager {
@@ -417,17 +421,57 @@ func (m *Manager) setLastErr(err error) error {
 	return err
 }
 
-func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int) (*box.Box, *xraycore.Instance, *SmartDNSRelay, error) {
+func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int, vpn VPNOptions) (*box.Box, *xraycore.Instance, *SmartDNSRelay, bool, error) {
+	wantTUN := vpn.Enabled && (ep.Kind == happ.KindVLESS || ep.Kind == happ.KindUpstream)
+	if wantTUN {
+		var xInst *xraycore.Instance
+		xraySocksPort := 0
+		if NeedsXray(ep) {
+			ports, err := ReserveLoopbackPorts(1)
+			if err != nil {
+				return nil, nil, nil, false, fmt.Errorf("reserve xray socks port: %w", err)
+			}
+			xraySocksPort = ports[0]
+			pbCfg, err := BuildXraySocksConfig(ep, xraySocksPort, "warning")
+			if err != nil {
+				return nil, nil, nil, false, fmt.Errorf("invalid xray TUN bridge config: %w", err)
+			}
+			xInst, err = xraycore.New(pbCfg)
+			if err != nil {
+				return nil, nil, nil, false, fmt.Errorf("xray TUN bridge init failed: %w", err)
+			}
+		}
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, listenPort, vpn, xraySocksPort, "warn")
+		if err != nil {
+			closeEngineResources(nil, xInst, nil)
+			return nil, nil, nil, false, err
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			closeEngineResources(nil, xInst, nil)
+			return nil, nil, nil, false, fmt.Errorf("invalid sing-box TUN config: %w", err)
+		}
+		inst, err := box.New(box.Options{
+			Context: ctx,
+			Options: opts,
+		})
+		if err != nil {
+			closeEngineResources(nil, xInst, nil)
+			return nil, nil, nil, false, fmt.Errorf("sing-box TUN init failed: %w", err)
+		}
+		return inst, xInst, nil, true, nil
+	}
+
 	if NeedsXray(ep) {
 		pbCfg, err := BuildXrayConfig(ep, listenPort, "warning")
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("invalid xray config: %w", err)
+			return nil, nil, nil, false, fmt.Errorf("invalid xray config: %w", err)
 		}
 		xInst, err := xraycore.New(pbCfg)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("xray init failed: %w", err)
+			return nil, nil, nil, false, fmt.Errorf("xray init failed: %w", err)
 		}
-		return nil, xInst, nil, nil
+		return nil, xInst, nil, false, nil
 	}
 
 	var newRelay *SmartDNSRelay
@@ -437,7 +481,7 @@ func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int) (*box.Box, *xr
 		relay, err := StartSmartDNSRelay(rCtx, ep)
 		rCancel()
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		newRelay = relay
 		localDNSPort = relay.Port()
@@ -446,12 +490,12 @@ func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int) (*box.Box, *xr
 	cfgBytes, err := BuildConfigJSONWithLocalDNS(ep, listenPort, localDNSPort, "warn")
 	if err != nil {
 		closeEngineResources(nil, nil, newRelay)
-		return nil, nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	ctx, opts, err := ParseSingBoxOptions(cfgBytes)
 	if err != nil {
 		closeEngineResources(nil, nil, newRelay)
-		return nil, nil, nil, fmt.Errorf("invalid sing-box config: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("invalid sing-box config: %w", err)
 	}
 	inst, err := box.New(box.Options{
 		Context: ctx,
@@ -459,9 +503,9 @@ func (m *Manager) prepareEngine(ep happ.Endpoint, listenPort int) (*box.Box, *xr
 	})
 	if err != nil {
 		closeEngineResources(nil, nil, newRelay)
-		return nil, nil, nil, fmt.Errorf("sing-box init failed: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("sing-box init failed: %w", err)
 	}
-	return inst, nil, newRelay, nil
+	return inst, nil, newRelay, false, nil
 }
 
 func (m *Manager) startPrepared(b *box.Box, x *xraycore.Instance) error {
@@ -469,10 +513,12 @@ func (m *Manager) startPrepared(b *box.Box, x *xraycore.Instance) error {
 		if err := x.Start(); err != nil {
 			return fmt.Errorf("xray start failed: %w", err)
 		}
-		return nil
 	}
 	if b != nil {
 		if err := b.Start(); err != nil {
+			if x != nil {
+				_ = x.Close()
+			}
 			return fmt.Errorf("sing-box start failed: %w", err)
 		}
 	}
@@ -480,42 +526,48 @@ func (m *Manager) startPrepared(b *box.Box, x *xraycore.Instance) error {
 }
 
 func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
+	return m.StartWithOptions(ep, listenPort, VPNOptions{})
+}
+
+func (m *Manager) StartWithOptions(ep happ.Endpoint, listenPort int, vpn VPNOptions) error {
 	if listenPort <= 0 || listenPort > 65535 {
 		listenPort = 28080
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	newBox, newXray, newRelay, err := m.prepareEngine(ep, listenPort)
+	newBox, newXray, newRelay, newTUN, err := m.prepareEngine(ep, listenPort, vpn)
 	if err != nil {
 		return m.setLastErr(err)
 	}
 
 	m.mu.Lock()
-	hadSamePort := m.port == listenPort && (m.instance != nil || m.xrayInst != nil)
+	hadConflict := (m.port == listenPort || m.tunActive || newTUN) && (m.instance != nil || m.xrayInst != nil)
 	prevActive := m.active
 	prevPort := m.port
+	prevVPN := m.vpnOpts
 	var oldBox *box.Box
 	var oldXray *xraycore.Instance
 	var oldRelay *SmartDNSRelay
-	if hadSamePort {
+	if hadConflict {
 		oldBox, oldXray, oldRelay = m.instance, m.xrayInst, m.relay
 		m.instance, m.xrayInst, m.relay = nil, nil, nil
+		m.tunActive = false
 	}
 	m.mu.Unlock()
 
-	if hadSamePort {
+	if hadConflict {
 		closeEngineResources(oldBox, oldXray, oldRelay)
 	}
 
 	if err := m.startPrepared(newBox, newXray); err != nil {
 		closeEngineResources(newBox, newXray, newRelay)
-		if hadSamePort && prevActive.Kind != "" {
-			rbBox, rbXray, rbRelay, rbErr := m.prepareEngine(prevActive, prevPort)
+		if hadConflict && prevActive.Kind != "" {
+			rbBox, rbXray, rbRelay, rbTUN, rbErr := m.prepareEngine(prevActive, prevPort, prevVPN)
 			if rbErr == nil && m.startPrepared(rbBox, rbXray) == nil {
 				m.mu.Lock()
 				m.instance, m.xrayInst, m.relay = rbBox, rbXray, rbRelay
-				m.active, m.port = prevActive, prevPort
+				m.active, m.port, m.vpnOpts, m.tunActive = prevActive, prevPort, prevVPN, rbTUN
 				m.lastErr = err.Error()
 				m.mu.Unlock()
 				return err
@@ -523,6 +575,7 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 			closeEngineResources(rbBox, rbXray, rbRelay)
 			m.mu.Lock()
 			m.active = happ.Endpoint{}
+			m.tunActive = false
 			m.lastErr = err.Error()
 			m.mu.Unlock()
 			return err
@@ -537,6 +590,8 @@ func (m *Manager) Start(ep happ.Endpoint, listenPort int) error {
 	m.relay = newRelay
 	m.active = ep
 	m.port = listenPort
+	m.vpnOpts = vpn
+	m.tunActive = newTUN
 	m.lastErr = ""
 	m.mu.Unlock()
 
@@ -551,6 +606,7 @@ func (m *Manager) Stop() {
 	m.mu.Lock()
 	inst, xInst, relay := m.instance, m.xrayInst, m.relay
 	m.instance, m.xrayInst, m.relay = nil, nil, nil
+	m.tunActive = false
 	m.mu.Unlock()
 
 	closeEngineResources(inst, xInst, relay)
@@ -560,6 +616,12 @@ func (m *Manager) Running() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.instance != nil || m.xrayInst != nil
+}
+
+func (m *Manager) TUNActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tunActive && m.instance != nil
 }
 
 func (m *Manager) Active() (happ.Endpoint, int, bool, string) {

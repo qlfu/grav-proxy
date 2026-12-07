@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.2.1-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.3.0-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
-Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`) and PAC router (`127.0.0.1:28081`) built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, and **Claude Desktop** on Windows 10/11 x64 — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
+Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`), PAC router (`127.0.0.1:28081`), and **system-wide Split-Tunnel TUN VPN (`Wintun`)** built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, **Claude Desktop**, and all Windows 10/11 x64 apps — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.2.1` SHA-256: `CB88ADA9D322D9D6C91E5045E11169A3792E0492F8F5796203BB683A9C4CF7AA`, `34,034,176` bytes).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.3.0` SHA-256: `ADA4BBDDADA8A43F33D898E17ECEB5750366B7320D3B347F3EFED4A93D73DB5B`, `35,494,912` bytes).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 
@@ -25,6 +25,7 @@ Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) b
   Automatically reads your **Happ** client or subscription URL, tests **every** VLESS node through in-process `sing-box` against **Google GeoIP** (reading the full 600+ KB `policies.google.com/terms` page), **NotebookLM**, and **Gemini** (filtering `/sorry`), picks the best clean node, and patches `agy.exe` / `language_server*.exe` in-place with rollback backups in `%LOCALAPPDATA%\GravProxy\backups\`.
 - **Claude Desktop proxy & API-key mode (`3p`) on Windows**: writes `egressProxyUrl = http://127.0.0.1:28080` across `%LOCALAPPDATA%\Claude-3p\configLibrary\` (including MSIX VFS and `%APPDATA%\Claude-3p`) and optionally configures `deploymentMode: "3p"` (`sk-ant-...`, `sk-or-...`, or custom gateway) without administrator rights.
 - **Unblock Gemini Desktop, NotebookLM, v0.app, and OpenCode without slowing down your internet**: serves a local PAC router at `http://127.0.0.1:28081/proxy.pac` so **only targeted AI domains and GitHub** (plus opt-in **YouTube in browser** in VLESS / proxy mode) go through `:28080` while regular traffic stays `DIRECT`.
+- **Optional system-wide Split-Tunnel TUN VPN**: memory-loaded `Wintun` virtual adapter (zero external `.dll` files) with auto-updating GitHub `.srs` rule-sets (`Re-filter`, `itdoginfo/allow-domains`, `geosite-ru`, `geoip-ru`). Default **`ru-blocked`** mode routes only blocked domains/IPs (Discord, YouTube, Meta, X, AI, etc.) through VPN while domestic sites, banks, games, and LAN go `DIRECT`; **`global`** mode routes all foreign traffic through VPN while bypassing Russian domains/IPs. Works over VLESS / Reality / upstream and **Blook VPN (`XHTTP`)**.
 - **Clean coexistence with active system VPNs**: when an external system VPN tunnel already provides clean Google GeoIP, the tray service automatically switches `:28080` to direct passthrough (`KindDirect`) to avoid double-tunneling and seamlessly restores VLESS when the VPN disconnects.
 
 ---
@@ -54,7 +55,7 @@ Key `v2.0.0` capabilities:
 
 - **OS**: Windows 10 or Windows 11 (x64).
 - **WebView2**: Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and modern Windows 10).
-- **Administrator rights**: not required.
+- **Administrator rights**: not required for local proxy / PAC; UAC elevation is requested only if you enable the optional **VPN Mode (TUN)** component.
 - **Upstream / Mode**: a `vless://...` key, subscription URL, or **Happ** client — or built-in **SmartDNS (no-VPN)** mode.
 
 ---
@@ -82,8 +83,10 @@ Key `v2.0.0` capabilities:
 # Run connectivity checks through 127.0.0.1:28080
 .\GravProxy.exe --cli test
 
-# Unattended install (VLESS/Happ, optional YouTube PAC, or SmartDNS)
+# Unattended install (VLESS/Happ, optional VPN TUN / YouTube PAC, or SmartDNS)
 .\GravProxy.exe --cli install
+.\GravProxy.exe --cli install --vpn-tun
+.\GravProxy.exe --cli install --vpn-mode=global
 .\GravProxy.exe --cli install --youtube-pac
 .\GravProxy.exe --cli install --smartdns
 .\GravProxy.exe --cli install --smartdns-url=smartdns://https://dns.dns-ai.ru/dns-query

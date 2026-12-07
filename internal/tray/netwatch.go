@@ -29,6 +29,9 @@ var (
 
 func matchVPNTunnelInterface(name string, ipv4s []net.IP) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
+	if low == strings.ToLower(engine.DefaultTUNInterfaceName) || strings.HasPrefix(low, "gravproxy") {
+		return false
+	}
 	for _, skip := range nonVPNVirtualIfaces {
 		if strings.Contains(low, skip) {
 			return false

@@ -23,7 +23,7 @@ var (
 )
 
 const (
-	AppVersion      = "2.2.1"
+	AppVersion      = "2.3.0"
 	GitHubRepo      = "qlfu/grav-proxy"
 	DefaultProxy    = "http://127.0.0.1:28080"
 	DefaultProxyPt  = 28080
@@ -39,6 +39,7 @@ type Components struct {
 	Antigravity   bool `json:"antigravity"`
 	BrowserPAC    bool `json:"browserPac"`
 	YouTubePAC    bool `json:"youtubePac"`
+	VPNTun        bool `json:"vpnTun"`
 	OpenCode      bool `json:"openCode"`
 	ClaudeDesktop bool `json:"claudeDesktop"`
 }
@@ -52,7 +53,8 @@ type Config struct {
 	ProxyPort        int        `json:"proxyPort"`
 	PACPort          int        `json:"pacPort"`
 	PACMode          string     `json:"pacMode,omitempty"` // "browser" | "system"
-	Theme            string     `json:"theme"` // "auto" | "dark" | "light"
+	VPNMode          string     `json:"vpnMode,omitempty"` // "ru-blocked" | "global"
+	Theme            string     `json:"theme"`             // "auto" | "dark" | "light"
 	Components       Components `json:"components"`
 	ClaudeBaseURL    string     `json:"claudeBaseUrl,omitempty"`
 	ClaudeAuthScheme string     `json:"claudeAuthScheme,omitempty"` // "bearer" | "x-api-key"
@@ -65,11 +67,13 @@ func Default() Config {
 		ProxyPort:   DefaultProxyPt,
 		PACPort:     DefaultPACPt,
 		PACMode:     "browser",
+		VPNMode:     "ru-blocked",
 		Theme:       "auto",
 		Components: Components{
 			Tray:          true,
 			Antigravity:   true,
 			BrowserPAC:    true,
+			VPNTun:        false,
 			OpenCode:      true,
 			ClaudeDesktop: false,
 		},
@@ -165,6 +169,11 @@ func (c *Config) normalize() {
 		c.PACMode = "system"
 	} else {
 		c.PACMode = "browser"
+	}
+	if strings.EqualFold(strings.TrimSpace(c.VPNMode), "global") {
+		c.VPNMode = "global"
+	} else {
+		c.VPNMode = "ru-blocked"
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Theme)) {
 	case "dark", "light", "auto":

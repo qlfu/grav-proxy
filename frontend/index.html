@@ -87,7 +87,7 @@
         <div class="components-section">
           <div class="comp-head">
             <span class="section-label">Компоненты</span>
-            <span id="txt-comp-count" class="mono-tag">4 / 5</span>
+            <span id="txt-comp-count" class="mono-tag">4 / 6</span>
           </div>
 
           <div class="comp-list">
@@ -127,6 +127,22 @@
                 <span class="chk-box chk-box-sm"></span>
                 <span id="txt-youtube-pac-label">YouTube в браузере (только VLESS / прокси)</span>
               </label>
+            </div>
+            <div class="divider"></div>
+
+            <label id="lbl-vpn-tun" class="comp-item">
+              <input id="chk-vpn-tun" type="checkbox" />
+              <span class="chk-box"></span>
+              <span class="comp-copy">
+                <span class="comp-title">Режим VPN (TUN — обход блокировок РФ)</span>
+                <span id="txt-vpn-tun-desc" class="comp-desc">Виртуальный сетевой адаптер Wintun для всех приложений (Discord, игры, браузеры) по спискам Re-filter и itdog · требует UAC</span>
+              </span>
+            </label>
+            <div id="panel-vpn-mode" class="pac-mode-row hidden">
+              <button class="seg-tab seg-tab-sm active" data-vpn-mode="ru-blocked" type="button" title="Через VPN идут только заблокированные в РФ домены и IP (Re-filter + itdog + YouTube + Discord + AI); РФ-сайты, банки, LAN и игры идут напрямую">Заблокированное в РФ</button>
+              <button class="seg-tab seg-tab-sm" data-vpn-mode="global" type="button" title="Весь зарубежный трафик идёт через VPN; домены .ru/.рф, российские IP (geoip-ru) и LAN идут напрямую">Весь мир (кроме РФ)</button>
+              <button id="btn-update-rulesets" class="link-btn vpn-action-link" type="button" title="Принудительно скачать свежие списки Re-filter, itdog и geoip-ru с GitHub">Обновить списки</button>
+              <span id="txt-rulesets-badge" class="mono-tag vpn-rs-badge"></span>
             </div>
             <div class="divider"></div>
 
@@ -187,6 +203,16 @@
             <span class="info-value state-wrap">
               <span id="dot-pac-state" class="sq-dot"></span>
               <span id="txt-pac-state">—</span>
+            </span>
+          </div>
+          <div id="row-vpn-state" class="info-row hidden">
+            <span class="info-label">TUN VPN</span>
+            <span class="info-dir-wrap">
+              <span class="info-value state-wrap">
+                <span id="dot-vpn-state" class="sq-dot"></span>
+                <span id="txt-vpn-state">—</span>
+              </span>
+              <button id="btn-elevate-vpn" class="link-btn hidden" type="button" title="Перезапустить GravProxy от администратора для включения Wintun">UAC</button>
             </span>
           </div>
           <div class="info-row">

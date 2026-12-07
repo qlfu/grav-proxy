@@ -2,6 +2,46 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.3.0` — Встроенный режим Split-Tunnel TUN VPN (обход блокировок РФ для всех приложений)
+
+- **Встроенный виртуальный сетевой адаптер `Wintun` без внешних DLL (`internal/engine/tun.go`, `internal/engine/engine.go`, `internal/engine/xray.go`)**:
+  - В `minimalSingBoxContext` подключён `protocol/tun` (`sing-tun v0.9.7` со встроенной в память `wintun.dll`, `stack: "system"`, `172.19.0.1/30`, `mtu: 1400`, `auto_route: true`) — работает поверх любого узла VLESS / Reality / gRPC / WS / Upstream и **Blook VPN (`XHTTP`)** через внутренний loopback SOCKS5+UDP мост `xray-core` (`BuildXraySocksConfig`).
+  - Раздельный DNS без FakeIP (`remote-dns` Cloudflare DoH `1.1.1.1` через `vps-out` для заблокированных доменов, `direct-dns` `77.88.8.8` через `direct-out` для РФ и локальных адресов) + автоматическая защита от петель (исключение `/32` активного VPS-сервера и `ip_is_private`, а также сохранение локального прокси `127.0.0.1:28080` и PAC `:28081` для Antigravity, OpenCode и Claude Desktop).
+- **Автозагрузка и кэширование актуальных списков блокировок РФ с GitHub (`internal/engine/rulesets.go`)**:
+  - Автоматическое скачивание и 24-часовое кэширование бинарных `.srs` rule-sets в `%LOCALAPPDATA%\GravProxy\rulesets\`: `Re-filter` (домены + IP/CIDR), `itdoginfo/allow-domains` (`russia_inside.srs`), `SagerNet/sing-geosite` (`geosite-category-ru.srs`) и `SagerNet/sing-geoip` (`geoip-ru.srs`) с проверкой заголовка `SRS` и встроенным fallback-списком на случай офлайн-старта.
+  - Два режима маршрутизации:
+    1. **«Заблокированное в РФ» (`ru-blocked`, по умолчанию)**: через VPN идут только заблокированные в РФ домены и IP (YouTube, Discord, Meta, X, AI-сервисы, Re-filter, itdog); российские сайты, банки, игры, LAN и RustDesk идут напрямую (`DIRECT`).
+    2. **«Весь мир (кроме РФ)» (`global`)**: весь зарубежный трафик идёт через VPN, а `.ru/.рф/.by`, `geosite-ru`, `geoip-ru` и LAN идут напрямую.
+- **UAC-повышение прав, автозапуск без окна UAC и интерфейс (`internal/patcher/elevation.go`, `internal/tray`, `app.go`, `frontend/`)**:
+  - Добавлен компонент **«Режим VPN (TUN — обход блокировок РФ)»** в GUI (с переключателем режимов, кнопкой **«Обновить списки»**, индикатором **TUN VPN** в сайдбаре и CLI-флагами `--vpn-tun`, `--no-vpn-tun`, `--vpn-mode=ru-blocked|global`).
+  - При установке с TUN автоматически запрашивается UAC для `--tray` (а при запуске от администратора создаётся задача Планировщика `GravProxyTray` с `RL HIGHEST`, чтобы VPN стартовал после входа в Windows без всплывающего UAC); обычные режимы без TUN по-прежнему работают без прав администратора.
+
+---
+
+## `v2.2.1` — Разблокировка Antigravity CLI (`agy.exe`) и Antigravity IDE
+
+- Добавлен поиск, патч `AG_LS_PROXY`, автоперепатч и запуск `--launch antigravity-ide` для **Antigravity IDE** (`%LOCALAPPDATA%\Programs\Antigravity IDE`) и **Antigravity CLI** (`agy.exe` + пользовательская переменная `HKCU\Environment\AG_LS_PROXY`).
+
+---
+
+## `v2.2.0` — Объединённый пул источников (`Happ + Blook + ключи`)
+
+- Многострочное поле источников (`<textarea>`) и кнопка **«Все»**: одновременный опрос и выбор лучшего чистого/стабильного сервера сразу из подписок Happ, Blook VPN (`blook://auto`) и ручных `vless://` ключей (round-robin отбор с дедупликацией).
+
+---
+
+## `v2.1.4` — Chrome Remote Desktop в PAC
+
+- В `pac.DefaultDomains` добавлены домены `remotedesktop.google.com`, `remoting-pa`, `instantmessaging-pa`, `talkgadget.google.com`, `webrtc.goog` для работы Chrome Remote Desktop без системного VPN.
+
+---
+
+## `v2.1.3` — Очистка списка узлов для одиночных ключей
+
+- Скрытие селектора узлов при использовании одного `vless://` ключа и автоматическая очистка устаревшего кэша узлов подписки.
+
+---
+
 ## `v2.1.2` — Выбор узла в GUI, проверка удержания 68с и приоритет стабильных серверов
 
 - **Выбор узла прямо в интерфейсе (`frontend/`, `app.go`, `internal/pac`, `internal/tray`)**:

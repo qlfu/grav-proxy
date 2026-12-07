@@ -178,6 +178,9 @@ type InitialState struct {
 	Nodes          []NodeOption          `json:"nodes,omitempty"`
 	AntigravityOK  bool                  `json:"antigravityOk"`
 	OpenCodeOK     bool                  `json:"openCodeOk"`
+	IsAdmin        bool                  `json:"isAdmin"`
+	RuleSetsReady  int                   `json:"rulesetsReady"`
+	RuleSetsTotal  int                   `json:"rulesetsTotal"`
 	BypassWarnings []string              `json:"bypassWarnings"`
 	HappDiscovery  happ.HappDiscovery    `json:"happDiscovery"`
 }
@@ -253,6 +256,7 @@ func (a *App) GetInitialState() InitialState {
 		}
 	}
 
+	rsStat := engine.RuleSetsStatus(dataDir)
 	return InitialState{
 		Version:        config.AppVersion,
 		DataDir:        dataDir,
@@ -266,6 +270,9 @@ func (a *App) GetInitialState() InitialState {
 		Nodes:          initialNodes,
 		AntigravityOK:  len(patcher.FindAntigravityRoots()) > 0,
 		OpenCodeOK:     patcher.FindOpenCodeCLI() != "" || patcher.FindOpenCodeGUI() != "",
+		IsAdmin:        patcher.IsProcessElevated(),
+		RuleSetsReady:  rsStat.Ready,
+		RuleSetsTotal:  rsStat.Total,
 		BypassWarnings: patcher.DetectConflictingBypass(),
 		HappDiscovery:  disc,
 	}
@@ -360,6 +367,8 @@ type InstallRequest struct {
 	Antigravity     bool   `json:"antigravity"`
 	BrowserPAC      bool   `json:"browserPac"`
 	YouTubePAC      bool   `json:"youtubePac"`
+	VPNTun          bool   `json:"vpnTun"`
+	VPNMode         string `json:"vpnMode"` // "ru-blocked" | "global"
 	PACMode         string `json:"pacMode"` // "browser" | "system"
 	OpenCode        bool   `json:"openCode"`
 	ClaudeDesktop   bool   `json:"claudeDesktop"`
@@ -430,6 +439,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		Antigravity:   req.Antigravity,
 		BrowserPAC:    req.BrowserPAC,
 		YouTubePAC:    req.YouTubePAC,
+		VPNTun:        req.VPNTun,
 		OpenCode:      req.OpenCode,
 		ClaudeDesktop: req.ClaudeDesktop,
 	}
@@ -438,6 +448,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	} else {
 		cfg.PACMode = "browser"
 	}
+	cfg.VPNMode = engine.NormalizeVPNMode(req.VPNMode)
 	cfg.ClaudeBaseURL = strings.TrimSpace(req.ClaudeBaseURL)
 	cfg.ClaudeAuthScheme = req.ClaudeScheme
 
@@ -594,6 +605,26 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
 
+	wantVPNTun := cfg.Components.VPNTun && cfg.Mode != "smartdns"
+	if cfg.Components.VPNTun && cfg.Mode == "smartdns" {
+		a.log("  [INFO] Режим VPN (TUN) пропущен в SmartDNS (доступен только в VLESS / прокси)")
+	}
+	if wantVPNTun {
+		a.setProgress(41, "Загрузка списков обхода блокировок РФ (.srs)...")
+		proxyForRS := ""
+		if isLoopbackOpen(cfg.ProxyPort, 150*time.Millisecond) {
+			proxyForRS = fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
+		}
+		rsCtx, rsCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		rsSum := engine.EnsureRuleSets(rsCtx, dataDir, proxyForRS, false)
+		rsCancel()
+		if rsSum.Ready > 0 {
+			a.log(fmt.Sprintf("  [OK] Списки маршрутизации VPN (.srs): готовы %d/%d (обновлено: %d)", rsSum.Ready, rsSum.Total, rsSum.Updated))
+		} else {
+			a.log("  [WARN] Списки .srs ещё не скачаны — будут использованы встроенные домены и докачка в фоне после запуска")
+		}
+	}
+
 	a.setProgress(42, "Остановка предыдущего прокси...")
 	if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
 		_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
@@ -621,13 +652,56 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	if req.Tray {
 		a.setProgress(55, "Запуск встроенного прокси и трея...")
 		a.setStep("tray", "active", "...")
-		if err := patcher.SetTrayAutostart(installedExe); err != nil {
-			a.log("  [WARN] Автозапуск: " + err.Error())
+		if wantVPNTun {
+			if patcher.IsProcessElevated() {
+				if err := patcher.SetElevatedTrayAutostart(installedExe); err != nil {
+					a.log("  [WARN] Автозапуск с правами UAC (Планировщик): " + err.Error())
+					_ = patcher.SetTrayAutostart(installedExe)
+				} else {
+					a.log("  [OK] Настроен автозапуск GravProxy (TUN VPN, задача Планировщика без окна UAC)")
+				}
+			} else {
+				if err := patcher.SetTrayAutostart(installedExe); err != nil {
+					a.log("  [WARN] Автозапуск: " + err.Error())
+				} else {
+					a.log("  [INFO] Автозапуск без UAC; для автостарта TUN при входе в Windows нажмите «Обновить» один раз от администратора")
+				}
+			}
 		} else {
-			a.log("  [OK] Настроен автозапуск GravProxy (--tray)")
+			if err := patcher.SetTrayAutostart(installedExe); err != nil {
+				a.log("  [WARN] Автозапуск: " + err.Error())
+			} else {
+				a.log("  [OK] Настроен автозапуск GravProxy (--tray)")
+			}
 		}
-		if ensureTrayProxyUp(installedExe, dataDir, cfg.ProxyPort) {
-			a.log(fmt.Sprintf("  [OK] Локальный прокси запущен: 127.0.0.1:%d", cfg.ProxyPort))
+
+		trayUp := false
+		if wantVPNTun && !patcher.IsProcessElevated() {
+			a.log("  [INFO] Запрашиваю права администратора (UAC) для создания виртуального TUN-адаптера...")
+			trayUp = ensureElevatedTrayProxyUp(installedExe, dataDir, cfg.ProxyPort)
+			if !trayUp {
+				a.log("  [WARN] Права UAC не предоставлены — запускаю обычный локальный прокси без TUN")
+				trayUp = ensureTrayProxyUp(installedExe, dataDir, cfg.ProxyPort)
+			}
+		} else {
+			trayUp = ensureTrayProxyUp(installedExe, dataDir, cfg.ProxyPort)
+		}
+
+		if trayUp {
+			if wantVPNTun {
+				st := a.queryTrayStatus(dataDir, cfg.PACPort)
+				if ta, _ := st["tunActive"].(bool); ta {
+					modeLbl := "Заблокированное в РФ"
+					if cfg.VPNMode == engine.VPNModeGlobal {
+						modeLbl = "Весь мир, кроме РФ"
+					}
+					a.log(fmt.Sprintf("  [OK] Прокси 127.0.0.1:%d и системный TUN VPN (%s) запущены", cfg.ProxyPort, modeLbl))
+				} else {
+					a.log(fmt.Sprintf("  [WARN] Локальный прокси 127.0.0.1:%d запущен, но TUN-адаптер не активен (проверьте права администратора в журнале)", cfg.ProxyPort))
+				}
+			} else {
+				a.log(fmt.Sprintf("  [OK] Локальный прокси запущен: 127.0.0.1:%d", cfg.ProxyPort))
+			}
 			a.setStep("tray", "ok", "готово")
 		} else {
 			a.log(fmt.Sprintf("  [FAIL] Не удалось запустить локальный прокси на :%d", cfg.ProxyPort))
@@ -1256,6 +1330,12 @@ type LiveStatus struct {
 	Mode            string `json:"mode"`
 	PACState        string `json:"pacState"`
 	YouTubePAC      bool   `json:"youtubePac"`
+	VPNTun          bool   `json:"vpnTun"`
+	VPNMode         string `json:"vpnMode"`
+	TUNActive       bool   `json:"tunActive"`
+	TrayAdmin       bool   `json:"trayAdmin"`
+	RuleSetsReady   int    `json:"rulesetsReady"`
+	RuleSetsTotal   int    `json:"rulesetsTotal"`
 	UptimeSec       int64  `json:"uptimeSec"`
 	LastCheckAt     string `json:"lastCheckAt"`
 	LastCheckOk     bool   `json:"lastCheckOk"`
@@ -1297,15 +1377,20 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 	pendingDel := a.pendingSelfDelete
 	a.stateMu.Unlock()
 
+	rsStat := engine.RuleSetsStatus(dataDir)
 	ls := LiveStatus{
-		Installed:    isInstalledInDir(dataDir, pOpen, pendingDel),
-		ProxyRunning: pOpen,
-		PACRunning:   pacOpen,
-		PinnedNode:   c.PinnedNode,
-		CanRepick:    c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
-		Mode:         c.Mode,
-		PACState:     "off",
-		YouTubePAC:   c.Components.YouTubePAC && c.Mode != "smartdns",
+		Installed:     isInstalledInDir(dataDir, pOpen, pendingDel),
+		ProxyRunning:  pOpen,
+		PACRunning:    pacOpen,
+		PinnedNode:    c.PinnedNode,
+		CanRepick:     c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
+		Mode:          c.Mode,
+		PACState:      "off",
+		YouTubePAC:    c.Components.YouTubePAC && c.Mode != "smartdns",
+		VPNTun:        c.Components.VPNTun && c.Mode != "smartdns",
+		VPNMode:       engine.NormalizeVPNMode(c.VPNMode),
+		RuleSetsReady: rsStat.Ready,
+		RuleSetsTotal: rsStat.Total,
 	}
 
 	if pacOpen {
@@ -1330,6 +1415,24 @@ func (a *App) getLiveStatusWithConfig(cfg *config.Config, dataDir string) LiveSt
 			}
 			if yt, ok := st["youtubePac"].(bool); ok {
 				ls.YouTubePAC = yt
+			}
+			if vt, ok := st["vpnTun"].(bool); ok {
+				ls.VPNTun = vt
+			}
+			if vm, ok := st["vpnMode"].(string); ok && vm != "" {
+				ls.VPNMode = vm
+			}
+			if ta, ok := st["tunActive"].(bool); ok {
+				ls.TUNActive = ta
+			}
+			if adm, ok := st["isAdmin"].(bool); ok {
+				ls.TrayAdmin = adm
+			}
+			if rsr, ok := st["rulesetsReady"].(float64); ok {
+				ls.RuleSetsReady = int(rsr)
+			}
+			if rst, ok := st["rulesetsTotal"].(float64); ok {
+				ls.RuleSetsTotal = int(rst)
 			}
 			if up, ok := st["uptimeSec"].(float64); ok {
 				ls.UptimeSec = int64(up)
@@ -1394,6 +1497,59 @@ func (a *App) TogglePause() ActionResult {
 		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
 	}
 	return ActionResult{OK: true}
+}
+
+func (a *App) UpdateRuleSets() ActionResult {
+	a.opRunning.Store(true)
+	defer a.opRunning.Store(false)
+
+	cfg, dataDir, err := config.Load()
+	if err != nil {
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	a.log("== Обновление списков маршрутизации VPN (.srs)")
+	a.setProgress(25, "Загрузка списков с GitHub...")
+	proxyURL := ""
+	if isLoopbackOpen(cfg.ProxyPort, 200*time.Millisecond) {
+		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	sum := engine.EnsureRuleSets(ctx, dataDir, proxyURL, true)
+	issues := 0
+	for _, f := range sum.Files {
+		if f.Error != "" {
+			issues++
+			a.log(fmt.Sprintf("  [WARN] %-18s %s", f.Tag, f.Error))
+		} else {
+			a.log(fmt.Sprintf("  [OK]   %-18s %d КБ", f.Tag, f.SizeBytes/1024))
+		}
+	}
+	if sum.Updated > 0 && cfg.Components.VPNTun && isLoopbackOpen(cfg.PACPort, 200*time.Millisecond) {
+		a.setProgress(85, "Применение обновлённых списков...")
+		_ = a.sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/reload", 20*time.Second)
+	}
+	a.setProgress(100, "Готово")
+	if sum.Ready == 0 {
+		return ActionResult{OK: false, Message: "Не удалось скачать списки .srs", Issues: issues}
+	}
+	return ActionResult{OK: issues == 0, Message: fmt.Sprintf("Списки готовы: %d/%d", sum.Ready, sum.Total), Issues: issues}
+}
+
+func (a *App) RequestElevation() ActionResult {
+	if patcher.IsProcessElevated() {
+		return ActionResult{OK: true, Message: "Уже запущено с правами администратора"}
+	}
+	a.stateMu.Lock()
+	selfExe := a.selfExe
+	a.stateMu.Unlock()
+	if err := patcher.LaunchElevated(selfExe); err != nil {
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
+	return ActionResult{OK: true, Message: "Перезапуск с правами администратора"}
 }
 
 func (a *App) resolveNodesForInput(ctx context.Context, cfg config.Config, sourceInput string) ([]happ.Endpoint, string, error) {

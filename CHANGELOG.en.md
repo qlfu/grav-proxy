@@ -2,6 +2,46 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.3.0` — Built-in Split-Tunnel TUN VPN Mode (System-Wide Bypass for All Apps)
+
+- **Embedded `Wintun` virtual adapter with zero external DLLs (`internal/engine/tun.go`, `internal/engine/engine.go`, `internal/engine/xray.go`)**:
+  - Registers `protocol/tun` (`sing-tun v0.9.7` with in-memory `wintun.dll`, `stack: "system"`, `172.19.0.1/30`, `mtu: 1400`, `auto_route: true`) working over any VLESS / Reality / gRPC / WS / Upstream endpoint — including **Blook VPN (`XHTTP`)** via an internal loopback `xray-core` SOCKS5+UDP bridge (`BuildXraySocksConfig`).
+  - Real-IP Split-DNS without FakeIP (`remote-dns` Cloudflare DoH `1.1.1.1` via `vps-out` for blocked domains, `direct-dns` `77.88.8.8` via `direct-out` for domestic/local hosts), anti-loop VPS `/32` + `ip_is_private` bypass, and full coexistence with `127.0.0.1:28080` (`mixed`) and `:28081` (`PAC`).
+- **Automatic GitHub `.srs` rule-set sync & 24h local cache (`internal/engine/rulesets.go`)**:
+  - Downloads and validates binary `.srs` rule-sets into `%LOCALAPPDATA%\GravProxy\rulesets\`: `Re-filter` (domains + IP/CIDR), `itdoginfo/allow-domains` (`russia_inside.srs`), `SagerNet/sing-geosite` (`geosite-category-ru.srs`), and `SagerNet/sing-geoip` (`geoip-ru.srs`), with inline fallback domains so TUN works immediately even offline.
+  - Two routing modes:
+    1. **RU-blocked only (`ru-blocked`, default)**: tunnels only blocked domains/IPs (YouTube, Discord, Meta, X, AI tools, Re-filter, itdog); domestic sites, banks, games, and LAN stay `DIRECT`.
+    2. **Global except RU (`global`)**: tunnels all foreign traffic while keeping `.ru/.xn--p1ai/.by`, `geosite-ru`, `geoip-ru`, and LAN `DIRECT`.
+- **UAC elevation, silent logon autostart & UI controls (`internal/patcher/elevation.go`, `internal/tray`, `app.go`, `frontend/`)**:
+  - Added the **VPN Mode (TUN)** component in GUI (mode toggle, **Update lists** button, live **TUN VPN** sidebar indicator, and CLI flags `--vpn-tun`, `--no-vpn-tun`, `--vpn-mode=ru-blocked|global`).
+  - Automatically requests UAC for `--tray` when TUN is enabled (and registers an elevated `GravProxyTray` Task Scheduler logon entry when installed as administrator); non-TUN modes remain zero-elevation.
+
+---
+
+## `v2.2.1` — Antigravity CLI (`agy.exe`) & Antigravity IDE Support
+
+- Added discovery, `AG_LS_PROXY` patching, auto-repatch watching, and `--launch antigravity-ide` support for **Antigravity IDE** and **Antigravity CLI** (`agy.exe`).
+
+---
+
+## `v2.2.0` — Merged Multi-Source Pools (`Happ + Blook + Manual Keys`)
+
+- Added multiline source input (`<textarea>`) and **All** auto-merge button to combine Happ subscriptions, `blook://auto`, and manual `vless://` keys into a single round-robin probed pool.
+
+---
+
+## `v2.1.4` — Chrome Remote Desktop PAC Routing
+
+- Added Chrome Remote Desktop & FTL domains to `pac.DefaultDomains`.
+
+---
+
+## `v2.1.3` — Single-Key Node Selector Cleanup
+
+- Hides the subscription node dropdown when a single `vless://` key is configured and clears stale cached nodes.
+
+---
+
 ## `v2.1.2` — GUI Node Selector, 68s Idle-Survival Probing & Stable-First Ranking
 
 - **Interactive node picker & live switching (`frontend/`, `app.go`, `internal/pac`, `internal/tray`)**:

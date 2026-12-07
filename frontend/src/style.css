@@ -460,6 +460,18 @@ html, body {
   opacity: 0.45;
   cursor: not-allowed;
 }
+.comp-item.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.vpn-action-link {
+  margin-left: 4px;
+  font-size: 10.5px;
+}
+.vpn-rs-badge {
+  font-size: 10px;
+  margin-left: auto;
+}
 .claude-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px; }
 .claude-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
 .claude-status { font-size: 10.5px; color: var(--text-muted); }

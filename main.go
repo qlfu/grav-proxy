@@ -179,6 +179,27 @@ func runLauncher(selfExe, target string, forward []string) int {
 	return 1
 }
 
+func ensureElevatedTrayProxyUp(selfExe, dataDir string, proxyPort int) bool {
+	if isLoopbackOpen(proxyPort, 250*time.Millisecond) {
+		return true
+	}
+	trayBin := filepath.Join(dataDir, "GravProxy.exe")
+	if _, err := os.Stat(trayBin); err != nil {
+		trayBin = selfExe
+	}
+	if err := patcher.LaunchElevated(trayBin, "--tray"); err != nil {
+		return false
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+			return true
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return isLoopbackOpen(proxyPort, 300*time.Millisecond)
+}
+
 func ensureTrayProxyUp(selfExe, dataDir string, proxyPort int) bool {
 	if isLoopbackOpen(proxyPort, 250*time.Millisecond) {
 		return true
@@ -217,6 +238,7 @@ func runCLI(selfExe string, args []string) int {
 		fmt.Printf("GravProxy v%s\n", config.AppVersion)
 		fmt.Printf("DataDir:   %s\n", dataDir)
 		fmt.Printf("Mode:      %s\n", cfg.Mode)
+		fmt.Printf("VPN TUN:   %v (mode=%s, admin=%v)\n", cfg.Components.VPNTun, cfg.VPNMode, patcher.IsProcessElevated())
 		fmt.Printf("Port %d: %v | PAC %d: %v\n", cfg.ProxyPort, pOpen, cfg.PACPort, pacOpen)
 		agRoots := patcher.FindAntigravityRoots()
 		fmt.Printf("AG roots:  %v\n", agRoots)
@@ -312,6 +334,8 @@ func runCLI(selfExe string, args []string) int {
 		sdURL := cfg.SmartDNSURL
 		pacMode := cfg.PACMode
 		ytPAC := cfg.Components.YouTubePAC
+		vpnTun := cfg.Components.VPNTun
+		vpnMode := cfg.VPNMode
 		for _, a := range args[1:] {
 			if a == "--smartdns" {
 				smart = true
@@ -324,6 +348,13 @@ func runCLI(selfExe string, args []string) int {
 				ytPAC = true
 			} else if a == "--no-youtube-pac" {
 				ytPAC = false
+			} else if a == "--vpn-tun" {
+				vpnTun = true
+			} else if a == "--no-vpn-tun" {
+				vpnTun = false
+			} else if strings.HasPrefix(a, "--vpn-mode=") {
+				vpnTun = true
+				vpnMode = strings.TrimPrefix(a, "--vpn-mode=")
 			}
 		}
 		app := NewApp(selfExe)
@@ -341,6 +372,8 @@ func runCLI(selfExe string, args []string) int {
 			Antigravity:     true,
 			BrowserPAC:      true,
 			YouTubePAC:      ytPAC,
+			VPNTun:          vpnTun,
+			VPNMode:         vpnMode,
 			PACMode:         pacMode,
 			OpenCode:        true,
 			ClaudeDesktop:   cfg.Components.ClaudeDesktop,
