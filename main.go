@@ -116,11 +116,16 @@ func runLauncher(selfExe, target string, forward []string) int {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(target)) {
-	case "antigravity":
+	case "antigravity", "antigravity-ide":
 		roots := patcher.FindAntigravityRoots()
-		mainExe := patcher.FindMainAntigravityExe(roots)
+		var mainExe string
+		if strings.EqualFold(strings.TrimSpace(target), "antigravity-ide") {
+			mainExe = patcher.FindAntigravityIDEExe(roots)
+		} else {
+			mainExe = patcher.FindMainAntigravityExe(roots)
+		}
 		if mainExe == "" {
-			_, _ = fmt.Fprintln(os.Stderr, "[ERR] Antigravity.exe не найден")
+			_, _ = fmt.Fprintln(os.Stderr, "[ERR] Antigravity не найден")
 			return 3
 		}
 		_, _, _ = patcher.PatchAntigravityBinaries(dataDir, roots)
@@ -213,7 +218,10 @@ func runCLI(selfExe string, args []string) int {
 		fmt.Printf("DataDir:   %s\n", dataDir)
 		fmt.Printf("Mode:      %s\n", cfg.Mode)
 		fmt.Printf("Port %d: %v | PAC %d: %v\n", cfg.ProxyPort, pOpen, cfg.PACPort, pacOpen)
-		fmt.Printf("AG roots:  %v\n", patcher.FindAntigravityRoots())
+		agRoots := patcher.FindAntigravityRoots()
+		fmt.Printf("AG roots:  %v\n", agRoots)
+		fmt.Printf("AG IDE:    %s\n", patcher.FindAntigravityIDEExe(agRoots))
+		fmt.Printf("AG CLI:    %s\n", patcher.FindAntigravityCLI())
 		fmt.Printf("OC CLI:    %s\n", patcher.FindOpenCodeCLI())
 		return 0
 
@@ -354,7 +362,7 @@ func runCLI(selfExe string, args []string) int {
 		return 0
 
 	default:
-		_, _ = io.WriteString(os.Stdout, "Usage: GravProxy.exe [--tray | --launch antigravity|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n")
+		_, _ = io.WriteString(os.Stdout, "Usage: GravProxy.exe [--tray | --launch antigravity|antigravity-ide|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n")
 		return 0
 	}
 }

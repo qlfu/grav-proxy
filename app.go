@@ -715,8 +715,12 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 
 	if req.Antigravity {
 		if emitSteps {
-			a.setProgress(65, "Патч Antigravity 2.0...")
+			a.setProgress(65, "Патч Antigravity (2.0 / IDE / CLI)...")
 			a.setStep("patch", "active", "...")
+		}
+		proxyURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
+		if envErr := patcher.SetAntigravityProxyEnv(proxyURL); envErr != nil {
+			a.log("  [WARN] Переменная AG_LS_PROXY: " + envErr.Error())
 		}
 		p, alr, errs := patcher.PatchAntigravityBinaries(dataDir, nil)
 		for _, e := range errs {
@@ -728,12 +732,12 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 				a.setStep("patch", "fail", "ошибка")
 			}
 		} else if p > 0 || alr > 0 {
-			a.log(fmt.Sprintf("  [OK] Antigravity: пропатчено=%d, уже пропатчено=%d", p, alr))
+			a.log(fmt.Sprintf("  [OK] Antigravity (2.0 / IDE / CLI): пропатчено=%d, уже пропатчено=%d, AG_LS_PROXY=%s", p, alr, proxyURL))
 			if emitSteps {
 				a.setStep("patch", "ok", "готово")
 			}
 		} else {
-			a.log("  [SKIP] Antigravity не найден")
+			a.log("  [SKIP] Antigravity (2.0 / IDE / CLI) не найден")
 			if emitSteps {
 				a.setStep("patch", "skip", "не найден")
 			}
@@ -971,7 +975,7 @@ func (a *App) Uninstall() ActionResult {
 	patcher.RemoveOpenCode(dataDir)
 	_, _ = patcher.RemoveClaudeDesktopProxy("")
 	if patcher.CleanupEnvVars() {
-		a.log("  [OK] Очищены переменные среды AG_PROXY_*")
+		a.log("  [OK] Очищены переменные среды AG_LS_PROXY / AG_PROXY_*")
 	}
 	a.log("  [OK] Настройки OpenCode и Claude Desktop очищены")
 	if restored, err := patcher.RestoreHappSettings(dataDir); err == nil && restored {

@@ -44,6 +44,7 @@ func TestAppWatcherDetectsAntigravityUpdateAndDebounces(t *testing.T) {
 		scCalls++
 		return 1
 	}
+	w.setAGEnvFn = func(proxyURL string) error { return nil }
 
 	cfg := config.Default()
 	cfg.Components.Antigravity = true

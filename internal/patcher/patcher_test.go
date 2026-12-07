@@ -366,3 +366,102 @@ func TestCorruptBackupManifestAndUnreadableOrigBak(t *testing.T) {
 		t.Fatalf("expected restore error for missing .orig.bak, got restored=%d errs=%v", restored, rErrs)
 	}
 }
+
+func TestAntigravityCLIAndIDEDiscoveryPatchAndShortcuts(t *testing.T) {
+	tmp := t.TempDir()
+	localApp := filepath.Join(tmp, "Local")
+	t.Setenv("LOCALAPPDATA", localApp)
+	t.Setenv("ProgramFiles", filepath.Join(tmp, "PF"))
+	t.Setenv("ProgramFiles(x86)", filepath.Join(tmp, "PF86"))
+
+	ag2Root := filepath.Join(localApp, "Programs", "Antigravity")
+	ideRoot := filepath.Join(localApp, "Programs", "Antigravity IDE")
+	cliRoot := filepath.Join(localApp, "agy")
+
+	ag2Exe := filepath.Join(ag2Root, "Antigravity.exe")
+	ag2LS := filepath.Join(ag2Root, "resources", "bin", "language_server.exe")
+	ideExe := filepath.Join(ideRoot, "Antigravity IDE.exe")
+	ideLS := filepath.Join(ideRoot, "resources", "app", "extensions", "antigravity", "bin", "language_server_windows_x64.exe")
+	cliExe := filepath.Join(cliRoot, "bin", "agy.exe")
+
+	for _, p := range []string{ag2Exe, ag2LS, ideExe, ideLS, cliExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(ag2Exe, []byte("MZ"), 0644)
+	_ = os.WriteFile(ideExe, []byte("MZ"), 0644)
+	payload := []byte("PRE_https_proxy_MID_ineligible_POST")
+	_ = os.WriteFile(ag2LS, payload, 0644)
+	_ = os.WriteFile(ideLS, payload, 0644)
+	_ = os.WriteFile(cliExe, payload, 0644)
+
+	roots := FindAntigravityRoots()
+	if len(roots) < 3 {
+		t.Fatalf("expected >=3 roots (2.0, IDE, CLI), got %v", roots)
+	}
+	if got := FindMainAntigravityExe(roots); !strings.EqualFold(got, ag2Exe) {
+		t.Fatalf("FindMainAntigravityExe=%q want %q", got, ag2Exe)
+	}
+	if got := FindAntigravityIDEExe(roots); !strings.EqualFold(got, ideExe) {
+		t.Fatalf("FindAntigravityIDEExe=%q want %q", got, ideExe)
+	}
+	if got := FindAntigravityCLI(); !strings.EqualFold(got, cliExe) {
+		t.Fatalf("FindAntigravityCLI=%q want %q", got, cliExe)
+	}
+
+	dataDir := filepath.Join(tmp, "data")
+	patched, already, errs := PatchAntigravityBinaries(dataDir, []string{ag2Root, ideRoot, cliRoot})
+	if len(errs) > 0 || patched != 3 || already != 0 {
+		t.Fatalf("expected 3 patched binaries (2.0 LS, IDE LS, CLI agy.exe), got p=%d a=%d errs=%v", patched, already, errs)
+	}
+	for _, p := range []string{ag2LS, ideLS, cliExe} {
+		b, _ := os.ReadFile(p)
+		if !bytes.Contains(b, []byte("AG_LS_PROXY")) || !bytes.Contains(b, []byte("inexigible")) {
+			t.Fatalf("%s was not patched properly: %q", p, b)
+		}
+	}
+
+	scDir := filepath.Join(tmp, "shortcuts")
+	_ = os.MkdirAll(scDir, 0755)
+	lnk2 := filepath.Join(scDir, "Antigravity.lnk")
+	lnkIDE := filepath.Join(scDir, "Antigravity IDE.lnk")
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		for _, pair := range [][2]string{{lnk2, ag2Exe}, {lnkIDE, ideExe}} {
+			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", pair[0])
+			if err != nil {
+				return err
+			}
+			sc := scVar.ToIDispatch()
+			_, _ = oleutil.PutProperty(sc, "TargetPath", pair[1])
+			_, err = oleutil.CallMethod(sc, "Save")
+			sc.Release()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	selfExe := filepath.Join(tmp, "GravProxy.exe")
+	if n := PatchShortcutsInRoots(dataDir, selfExe, []string{scDir}, true, false); n != 2 {
+		t.Fatalf("expected 2 patched shortcuts, got %d", n)
+	}
+	_ = withWScriptShell(func(wshell *ole.IDispatch) error {
+		for _, want := range [][2]string{{lnk2, "--launch antigravity"}, {lnkIDE, "--launch antigravity-ide"}} {
+			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", want[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc := scVar.ToIDispatch()
+			gotArgs := oleStrProp(sc, "Arguments")
+			sc.Release()
+			if gotArgs != want[1] {
+				t.Fatalf("%s args=%q want %q", filepath.Base(want[0]), gotArgs, want[1])
+			}
+		}
+		return nil
+	})
+}

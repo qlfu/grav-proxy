@@ -152,21 +152,46 @@ func cleanupOldFiles(targetPath string) {
 	}
 }
 
+func isAntigravityIDERoot(root string) bool {
+	low := strings.ToLower(filepath.Base(filepath.Clean(root)))
+	return strings.Contains(low, "ide")
+}
+
 func FindAntigravityRoots() []string {
 	var cands []string
 	if la := os.Getenv("LOCALAPPDATA"); la != "" {
-		cands = append(cands, filepath.Join(la, "Programs", "Antigravity"))
+		cands = append(cands,
+			filepath.Join(la, "Programs", "Antigravity"),
+			filepath.Join(la, "Programs", "Antigravity IDE"),
+			filepath.Join(la, "Programs", "AntigravityIDE"),
+			filepath.Join(la, "agy"),
+		)
 	}
 	for _, envName := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
 		if pf := os.Getenv(envName); pf != "" {
-			cands = append(cands, filepath.Join(pf, "Antigravity"))
+			cands = append(cands,
+				filepath.Join(pf, "Antigravity"),
+				filepath.Join(pf, "Antigravity IDE"),
+				filepath.Join(pf, "AntigravityIDE"),
+				filepath.Join(pf, "agy"),
+			)
+		}
+	}
+	if cliPath, err := exec.LookPath("agy.exe"); err == nil && cliPath != "" {
+		dir := filepath.Dir(cliPath)
+		parent := filepath.Dir(dir)
+		parentBase := strings.ToLower(filepath.Base(parent))
+		if strings.EqualFold(filepath.Base(dir), "bin") && (parentBase == "agy" || strings.Contains(parentBase, "antigravity")) {
+			cands = append(cands, parent)
+		} else {
+			cands = append(cands, dir)
 		}
 	}
 	var out []string
 	seen := make(map[string]struct{})
 	for _, c := range cands {
 		if st, err := os.Stat(c); err == nil && st.IsDir() {
-			low := strings.ToLower(c)
+			low := strings.ToLower(filepath.Clean(c))
 			if _, ok := seen[low]; !ok {
 				seen[low] = struct{}{}
 				out = append(out, c)
@@ -178,6 +203,15 @@ func FindAntigravityRoots() []string {
 
 func FindMainAntigravityExe(roots []string) string {
 	for _, r := range roots {
+		if isAntigravityIDERoot(r) {
+			continue
+		}
+		p := filepath.Join(r, "Antigravity.exe")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	for _, r := range roots {
 		for _, name := range []string{"Antigravity.exe", "Antigravity IDE.exe"} {
 			p := filepath.Join(r, name)
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
@@ -186,6 +220,68 @@ func FindMainAntigravityExe(roots []string) string {
 		}
 	}
 	return ""
+}
+
+func FindAntigravityIDEExe(roots []string) string {
+	for _, r := range roots {
+		if !isAntigravityIDERoot(r) {
+			continue
+		}
+		for _, name := range []string{"Antigravity IDE.exe", "Antigravity.exe"} {
+			p := filepath.Join(r, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
+		}
+	}
+	for _, r := range roots {
+		p := filepath.Join(r, "Antigravity IDE.exe")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func FindAntigravityCLI() string {
+	var cands []string
+	if la := os.Getenv("LOCALAPPDATA"); la != "" {
+		cands = append(cands, filepath.Join(la, "agy", "bin", "agy.exe"))
+	}
+	if p, err := exec.LookPath("agy.exe"); err == nil && p != "" {
+		cands = append(cands, p)
+	}
+	for _, envName := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+		if pf := os.Getenv(envName); pf != "" {
+			cands = append(cands, filepath.Join(pf, "agy", "bin", "agy.exe"))
+		}
+	}
+	for _, c := range cands {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func SetAntigravityProxyEnv(proxyURL string) error {
+	val := strings.TrimSpace(proxyURL)
+	if val == "" {
+		return nil
+	}
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if cur, _, gErr := k.GetStringValue("AG_LS_PROXY"); gErr == nil && cur == val {
+		return nil
+	}
+	if err := k.SetStringValue("AG_LS_PROXY", val); err != nil {
+		return err
+	}
+	BroadcastEnvChange()
+	return nil
 }
 
 func CollectAntigravityTargets(roots []string) []string {
@@ -739,8 +835,12 @@ func PatchShortcutsInRoots(dataDir, selfExe string, roots []string, doAntigravit
 			icon := oleStrProp(sc, "IconLocation")
 
 			lowName := strings.ToLower(filepath.Base(lnkPath))
+			lowTarget := strings.ToLower(target)
 			modeFlag := ""
-			if strings.Contains(lowName, "antigravity") {
+			if strings.Contains(lowName, "antigravity ide") || strings.Contains(lowName, "antigravityide") ||
+				strings.Contains(lowTarget, "antigravity ide") || strings.Contains(lowTarget, "antigravityide") {
+				modeFlag = "--launch antigravity-ide"
+			} else if strings.Contains(lowName, "antigravity") {
 				modeFlag = "--launch antigravity"
 			} else if strings.Contains(lowName, "opencode") {
 				modeFlag = "--launch opencode"
@@ -1123,7 +1223,7 @@ func CleanupEnvVars() bool {
 	}
 	defer k.Close()
 	removed := false
-	for _, name := range []string{"AG_PROXY_VLESS", "AG_PROXY_SUB_URL"} {
+	for _, name := range []string{"AG_LS_PROXY", "AG_PROXY_VLESS", "AG_PROXY_SUB_URL"} {
 		if err := k.DeleteValue(name); err == nil {
 			removed = true
 		}

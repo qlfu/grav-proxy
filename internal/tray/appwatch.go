@@ -39,6 +39,7 @@ type appWatcher struct {
 	isAGRunningFn func() bool
 	patchSCFn     func(dataDir, selfExe string, ag, oc bool) int
 	applyBPACFn   func(dataDir, pacURL string) (patcher.BrowserPACSummary, error)
+	setAGEnvFn    func(proxyURL string) error
 }
 
 func newAppWatcher(dataDir, selfExe string) *appWatcher {
@@ -50,10 +51,11 @@ func newAppWatcher(dataDir, selfExe string) *appWatcher {
 		findAGRootsFn: patcher.FindAntigravityRoots,
 		findOCGUIFn:   patcher.FindOpenCodeGUI,
 		isAGRunningFn: func() bool {
-			return patcher.IsAnyProcessRunning("antigravity.exe", "language_server.exe")
+			return patcher.IsAnyProcessRunning("antigravity.exe", "antigravity ide.exe", "language_server.exe", "language_server_windows_x64.exe", "agy.exe")
 		},
 		patchSCFn:   patcher.PatchShortcuts,
 		applyBPACFn: patcher.ApplyBrowserPACFlags,
+		setAGEnvFn:  patcher.SetAntigravityProxyEnv,
 	}
 	if w.state.Files == nil {
 		w.state.Files = make(map[string]fileStamp)
@@ -175,7 +177,7 @@ func (w *appWatcher) Tick(cfg config.Config, logf func(level, format string, arg
 	agShortcuts, ocShortcuts := collectSplitShortcutPaths(cfg.Components.Antigravity, cfg.Components.OpenCode)
 
 	if cfg.Components.Antigravity {
-		if w.checkAntigravity(immediate, agShortcuts, logf, balloonFn) {
+		if w.checkAntigravity(cfg, immediate, agShortcuts, logf, balloonFn) {
 			dirtyState = true
 		}
 	}
@@ -211,7 +213,7 @@ func (w *appWatcher) isStableChange(key string, cur fileStamp, immediate bool) (
 	return false, true
 }
 
-func (w *appWatcher) checkAntigravity(immediate bool, agShortcuts []string, logf func(level, format string, args ...any), balloonFn func(title, text string)) bool {
+func (w *appWatcher) checkAntigravity(cfg config.Config, immediate bool, agShortcuts []string, logf func(level, format string, args ...any), balloonFn func(title, text string)) bool {
 	roots := w.findAGRootsFn()
 	if len(roots) == 0 {
 		return false
@@ -304,6 +306,13 @@ func (w *appWatcher) checkAntigravity(immediate bool, agShortcuts []string, logf
 	patchedSC := 0
 	if (scNeedsCheck || patchedBins > 0) && w.selfExe != "" && w.patchSCFn != nil {
 		patchedSC = w.patchSCFn(w.dataDir, w.selfExe, true, false)
+	}
+	if patchedBins > 0 && w.setAGEnvFn != nil {
+		port := cfg.ProxyPort
+		if port <= 0 {
+			port = config.DefaultProxyPt
+		}
+		_ = w.setAGEnvFn(fmt.Sprintf("http://127.0.0.1:%d", port))
 	}
 
 	if !hadBinErr {
