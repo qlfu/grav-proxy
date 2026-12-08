@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,12 +24,16 @@ import (
 )
 
 const (
-	relayQueryTimeout    = 3500 * time.Millisecond
-	relayProbeTimeout    = 3000 * time.Millisecond
-	relayCacheTTL        = 90 * time.Second
-	maxRelayCacheEntries = 2048
-	relayRefreshCooldown = 45 * time.Second
+	relayQueryTimeout       = 3500 * time.Millisecond
+	relayProbeTimeout       = 3000 * time.Millisecond
+	relayCacheTTL           = 90 * time.Second
+	relayNegCacheTTL        = 30 * time.Second
+	maxRelayCacheEntries    = 2048
+	maxRelayNegCacheEntries = 512
+	relayRefreshCooldown    = 45 * time.Second
 )
+
+var errUpstreamNXDomain = errors.New("upstream DNS NXDOMAIN")
 
 type dnsCacheEntry struct {
 	ips     []net.IP
@@ -36,6 +41,12 @@ type dnsCacheEntry struct {
 }
 
 type tlsProbeFunc func(ctx context.Context, ip, sni string) (time.Duration, error)
+
+type inflightCall struct {
+	done chan struct{}
+	ips  []net.IP
+	err  error
+}
 
 type SmartDNSRelay struct {
 	ep        happ.Endpoint
@@ -53,14 +64,20 @@ type SmartDNSRelay struct {
 	liveIPs        []string
 	deadIPs        map[string]struct{}
 	cache          map[string]dnsCacheEntry
+	negCache       map[string]time.Time
 	lastRefresh    time.Time
 
 	refreshing atomic.Bool
 
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightCall
+
 	dohMu      sync.Mutex
 	dohClients map[string]*http.Client
 
-	tlsProbe tlsProbeFunc
+	tlsProbe        tlsProbeFunc
+	resolveUpstream func(ctx context.Context, ep happ.Endpoint) ([]string, error)
+	sysResolve      func(ctx context.Context, domain string) ([]net.IP, error)
 }
 
 func StartSmartDNSRelay(ctx context.Context, ep happ.Endpoint) (*SmartDNSRelay, error) {
@@ -92,6 +109,8 @@ func startSmartDNSRelay(ctx context.Context, ep happ.Endpoint, probeFn tlsProbeF
 		upstreamIPs: upstreamIPs,
 		deadIPs:     make(map[string]struct{}),
 		cache:       make(map[string]dnsCacheEntry),
+		negCache:    make(map[string]time.Time),
+		inflight:    make(map[string]*inflightCall),
 		dohClients:  make(map[string]*http.Client),
 		tlsProbe:    probeFn,
 	}
@@ -173,9 +192,13 @@ func (r *SmartDNSRelay) Close() error {
 		if r.cancel != nil {
 			r.cancel()
 		}
-		close(r.closed)
+		if r.closed != nil {
+			close(r.closed)
+		}
 		if r.srv != nil {
-			err = r.srv.Shutdown()
+			sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err = r.srv.ShutdownContext(sCtx)
+			sCancel()
 		}
 		if r.pc != nil {
 			_ = r.pc.Close()
@@ -196,12 +219,34 @@ func (r *SmartDNSRelay) closeClients() {
 	}
 }
 
+func (r *SmartDNSRelay) pruneDoHClients(keepIPs []string) {
+	keep := make(map[string]struct{}, len(keepIPs))
+	for _, ip := range keepIPs {
+		keep[ip] = struct{}{}
+	}
+	r.dohMu.Lock()
+	defer r.dohMu.Unlock()
+	for k, c := range r.dohClients {
+		if _, ok := keep[k]; ok {
+			continue
+		}
+		if tr, ok := c.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+		delete(r.dohClients, k)
+	}
+}
+
 func resolveUpstreamIPs(ctx context.Context, ep happ.Endpoint) ([]string, error) {
 	if ep.IsIP {
-		if parsed := net.ParseIP(strings.TrimSpace(ep.Server)); parsed != nil && parsed.To4() != nil {
-			return []string{parsed.To4().String()}, nil
+		trimmed := strings.Trim(strings.TrimSpace(ep.Server), "[]")
+		if parsed := net.ParseIP(trimmed); parsed != nil {
+			if v4 := parsed.To4(); v4 != nil {
+				return []string{v4.String()}, nil
+			}
+			return []string{parsed.String()}, nil
 		}
-		return []string{ep.Server}, nil
+		return []string{trimmed}, nil
 	}
 	lCtx, cancel := context.WithTimeout(ctx, relayQueryTimeout)
 	defer cancel()
@@ -253,21 +298,43 @@ func (r *SmartDNSRelay) raceUpstreamIPs(ctx context.Context, probeDomain string)
 	}
 
 	var firstErr error
+	var nxIP string
+	var noDataIP string
 	for i := 0; i < len(ips); i++ {
 		select {
 		case res := <-ch:
 			if res.err == nil && len(res.ans) > 0 {
 				return res.ip, res.ans, nil
 			}
-			if firstErr == nil && res.err != nil {
+			if res.err == nil {
+				if noDataIP == "" {
+					noDataIP = res.ip
+				}
+			} else if errors.Is(res.err, errUpstreamNXDomain) {
+				if nxIP == "" {
+					nxIP = res.ip
+				}
+			} else if firstErr == nil && res.err != nil {
 				firstErr = res.err
 			}
 		case <-rCtx.Done():
+			if noDataIP != "" {
+				return noDataIP, nil, nil
+			}
+			if nxIP != "" {
+				return nxIP, nil, errUpstreamNXDomain
+			}
 			if firstErr != nil {
 				return "", nil, firstErr
 			}
 			return "", nil, rCtx.Err()
 		}
+	}
+	if noDataIP != "" {
+		return noDataIP, nil, nil
+	}
+	if nxIP != "" {
+		return nxIP, nil, errUpstreamNXDomain
 	}
 	if firstErr == nil {
 		firstErr = fmt.Errorf("no A records for %s", probeDomain)
@@ -286,6 +353,9 @@ func (r *SmartDNSRelay) probeSNIProxyPool(ctx context.Context) error {
 	r.mu.RLock()
 	pinned := r.pinnedUpstream
 	r.mu.RUnlock()
+	if pinned == "" {
+		return errors.New("no pinned SmartDNS upstream IP")
+	}
 
 	type domAns struct {
 		domain string
@@ -370,6 +440,18 @@ func (r *SmartDNSRelay) probeSNIProxyPool(ctx context.Context) error {
 	r.mu.Lock()
 	r.liveIPs = live
 	r.deadIPs = dead
+	if len(dead) > 0 && len(r.cache) > 0 {
+		for domain, ent := range r.cache {
+			for _, ip := range ent.ips {
+				if v4 := ip.To4(); v4 != nil {
+					if _, isDead := dead[v4.String()]; isDead {
+						delete(r.cache, domain)
+						break
+					}
+				}
+			}
+		}
+	}
 	r.mu.Unlock()
 	return nil
 }
@@ -456,7 +538,16 @@ func (r *SmartDNSRelay) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	ips := r.lookupFilteredA(domain)
+	ips, err := r.lookupFilteredA(domain)
+	if err != nil {
+		if errors.Is(err, errUpstreamNXDomain) {
+			resp.Rcode = dns.RcodeNameError
+		} else {
+			resp.Rcode = dns.RcodeServerFailure
+		}
+		_ = w.WriteMsg(resp)
+		return
+	}
 	for _, ip := range ips {
 		v4 := ip.To4()
 		if v4 == nil {
@@ -518,63 +609,160 @@ func (r *SmartDNSRelay) livePoolIPs() []net.IP {
 	return out
 }
 
-func (r *SmartDNSRelay) lookupFilteredA(domain string) []net.IP {
+func cloneIPs(in []net.IP) []net.IP {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]net.IP(nil), in...)
+}
+
+func (r *SmartDNSRelay) lookupFilteredA(domain string) ([]net.IP, error) {
 	now := time.Now()
 	var stale []net.IP
 	r.mu.RLock()
 	if ent, ok := r.cache[domain]; ok {
 		if now.Before(ent.expires) {
-			out := append([]net.IP(nil), ent.ips...)
+			out := cloneIPs(ent.ips)
 			r.mu.RUnlock()
-			return out
+			return out, nil
 		}
-		stale = append([]net.IP(nil), ent.ips...)
+		stale = cloneIPs(ent.ips)
+	}
+	if negExp, ok := r.negCache[domain]; ok && now.Before(negExp) {
+		r.mu.RUnlock()
+		return nil, errUpstreamNXDomain
 	}
 	pinned := r.pinnedUpstream
 	r.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(r.ctx, relayQueryTimeout+time.Second)
+	r.inflightMu.Lock()
+	if r.inflight == nil {
+		r.inflight = make(map[string]*inflightCall)
+	}
+	if call, ok := r.inflight[domain]; ok {
+		r.inflightMu.Unlock()
+		<-call.done
+		return cloneIPs(call.ips), call.err
+	}
+	now = time.Now()
+	r.mu.RLock()
+	if ent, ok := r.cache[domain]; ok && now.Before(ent.expires) {
+		out := cloneIPs(ent.ips)
+		r.mu.RUnlock()
+		r.inflightMu.Unlock()
+		return out, nil
+	}
+	if negExp, ok := r.negCache[domain]; ok && now.Before(negExp) {
+		r.mu.RUnlock()
+		r.inflightMu.Unlock()
+		return nil, errUpstreamNXDomain
+	}
+	r.mu.RUnlock()
+
+	call := &inflightCall{done: make(chan struct{})}
+	r.inflight[domain] = call
+	r.inflightMu.Unlock()
+
+	defer func() {
+		r.inflightMu.Lock()
+		delete(r.inflight, domain)
+		r.inflightMu.Unlock()
+		close(call.done)
+	}()
+
+	call.ips, call.err = r.fetchFilteredA(domain, stale, pinned)
+	return cloneIPs(call.ips), call.err
+}
+
+func (r *SmartDNSRelay) fetchFilteredA(domain string, stale []net.IP, pinned string) ([]net.IP, error) {
+	baseCtx := r.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, relayQueryTimeout+time.Second)
 	defer cancel()
 
 	var raw []net.IP
 	var err error
+	var upstreamOK bool
 	if pinned != "" {
 		raw, err = r.queryUpstreamIP(ctx, pinned, domain)
+		if errors.Is(err, errUpstreamNXDomain) {
+			r.putNegCache(domain)
+			return nil, errUpstreamNXDomain
+		}
+		if err == nil {
+			upstreamOK = true
+		}
 	}
-	if err != nil || len(raw) == 0 {
+	if err != nil || (pinned == "" && len(raw) == 0) {
 		newPin, raced, rErr := r.raceUpstreamIPs(ctx, domain)
-		if rErr == nil && len(raced) > 0 {
+		if errors.Is(rErr, errUpstreamNXDomain) {
+			if newPin != "" {
+				r.mu.Lock()
+				r.pinnedUpstream = newPin
+				r.mu.Unlock()
+			}
+			r.putNegCache(domain)
+			return nil, errUpstreamNXDomain
+		}
+		if rErr == nil {
 			raw = raced
-			r.mu.Lock()
-			r.pinnedUpstream = newPin
-			r.mu.Unlock()
+			err = nil
+			upstreamOK = true
+			if newPin != "" {
+				r.mu.Lock()
+				r.pinnedUpstream = newPin
+				r.mu.Unlock()
+			}
+		} else if err == nil {
+			err = rErr
 		}
 	}
 	if len(raw) == 0 {
+		if upstreamOK && err == nil {
+			return nil, nil
+		}
 		r.triggerPoolRefresh()
 		if len(stale) > 0 {
-			return stale
+			if filtered := r.filterIPs(stale); len(filtered) > 0 {
+				return filtered, nil
+			}
 		}
 		if isSmartDNSAIDomain(domain) {
 			if pool := r.livePoolIPs(); len(pool) > 0 {
-				return pool
+				return pool, nil
 			}
-			return nil
+			if err == nil {
+				err = errors.New("upstream DNS query failed")
+			}
+			return nil, err
 		}
-		if sysIPs, sErr := net.DefaultResolver.LookupIP(ctx, "ip4", domain); sErr == nil {
+		sysFn := r.sysResolve
+		if sysFn == nil {
+			sysFn = func(sctx context.Context, d string) ([]net.IP, error) {
+				return net.DefaultResolver.LookupIP(sctx, "ip4", d)
+			}
+		}
+		if sysIPs, sErr := sysFn(ctx, domain); sErr == nil && len(sysIPs) > 0 {
 			raw = sysIPs
+		} else if err == nil && sErr != nil {
+			err = sErr
 		}
 		if len(raw) == 0 {
-			return nil
+			if err == nil {
+				err = errors.New("upstream DNS query failed")
+			}
+			return nil, err
 		}
-		return r.filterIPs(raw)
+		return r.filterIPs(raw), nil
 	}
 
 	filtered := r.filterIPs(raw)
 	if len(filtered) > 0 {
 		r.putCache(domain, filtered)
 	}
-	return filtered
+	return filtered, nil
 }
 
 func (r *SmartDNSRelay) putCache(domain string, ips []net.IP) {
@@ -602,10 +790,84 @@ func (r *SmartDNSRelay) putCache(domain string, ips []net.IP) {
 			delete(r.cache, oldestKey)
 		}
 	}
+	if r.cache == nil {
+		r.cache = make(map[string]dnsCacheEntry)
+	}
+	if r.negCache != nil {
+		delete(r.negCache, domain)
+	}
 	r.cache[domain] = dnsCacheEntry{
 		ips:     append([]net.IP(nil), ips...),
 		expires: now.Add(relayCacheTTL),
 	}
+}
+
+func (r *SmartDNSRelay) putNegCache(domain string) {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cache != nil {
+		delete(r.cache, domain)
+	}
+	if r.negCache == nil {
+		r.negCache = make(map[string]time.Time)
+	}
+	if _, exists := r.negCache[domain]; !exists && len(r.negCache) >= maxRelayNegCacheEntries {
+		for k, exp := range r.negCache {
+			if !now.Before(exp) {
+				delete(r.negCache, k)
+			}
+		}
+		for len(r.negCache) >= maxRelayNegCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range r.negCache {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(r.negCache, oldestKey)
+		}
+	}
+	r.negCache[domain] = now.Add(relayNegCacheTTL)
+}
+
+func (r *SmartDNSRelay) refreshUpstreamAndPool(ctx context.Context) error {
+	resolveFn := r.resolveUpstream
+	if resolveFn == nil {
+		resolveFn = resolveUpstreamIPs
+	}
+	if newIPs, err := resolveFn(ctx, r.ep); err == nil && len(newIPs) > 0 {
+		r.mu.Lock()
+		r.upstreamIPs = append([]string(nil), newIPs...)
+		r.mu.Unlock()
+		r.pruneDoHClients(newIPs)
+	}
+	if newPin, _, err := r.raceUpstreamIPs(ctx, "daily-cloudcode-pa.googleapis.com"); err == nil && newPin != "" {
+		r.mu.Lock()
+		r.pinnedUpstream = newPin
+		r.mu.Unlock()
+	} else {
+		r.mu.Lock()
+		if len(r.upstreamIPs) > 0 {
+			found := false
+			for _, ip := range r.upstreamIPs {
+				if ip == r.pinnedUpstream {
+					found = true
+					break
+				}
+			}
+			if !found {
+				r.pinnedUpstream = r.upstreamIPs[0]
+			}
+		}
+		r.mu.Unlock()
+	}
+	return r.probeSNIProxyPool(ctx)
 }
 
 func (r *SmartDNSRelay) triggerPoolRefresh() {
@@ -613,7 +875,7 @@ func (r *SmartDNSRelay) triggerPoolRefresh() {
 		return
 	}
 	r.mu.Lock()
-	if time.Since(r.lastRefresh) < relayRefreshCooldown {
+	if !r.lastRefresh.IsZero() && time.Since(r.lastRefresh) < relayRefreshCooldown {
 		r.mu.Unlock()
 		return
 	}
@@ -621,15 +883,25 @@ func (r *SmartDNSRelay) triggerPoolRefresh() {
 		r.mu.Unlock()
 		return
 	}
-	r.lastRefresh = time.Now()
 	r.mu.Unlock()
 
 	go func() {
 		defer r.refreshing.Store(false)
-		pCtx, cancel := context.WithTimeout(r.ctx, 8*time.Second)
+		pCtx, cancel := context.WithTimeout(r.ctx, 15*time.Second)
 		defer cancel()
-		_ = r.probeSNIProxyPool(pCtx)
+		if err := r.refreshUpstreamAndPool(pCtx); err == nil {
+			r.mu.Lock()
+			r.lastRefresh = time.Now()
+			r.mu.Unlock()
+		}
 	}()
+}
+
+func (r *SmartDNSRelay) dotTLSConfig() *tls.Config {
+	return &tls.Config{
+		ServerName: strings.Trim(strings.TrimSpace(r.ep.Server), "[]"),
+		MinVersion: tls.VersionTLS12,
+	}
 }
 
 func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) ([]net.IP, error) {
@@ -639,34 +911,40 @@ func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) 
 
 	var resp *dns.Msg
 	var err error
+	cleanIP := strings.Trim(strings.TrimSpace(ip), "[]")
 
 	switch r.ep.DNSType {
 	case "https":
-		resp, err = r.queryDoH(ctx, ip, msg)
+		resp, err = r.queryDoH(ctx, cleanIP, msg)
 	case "tls":
 		port := r.ep.Port
 		if port <= 0 {
 			port = 853
 		}
 		c := &dns.Client{
-			Net:     "tcp-tls",
-			Timeout: relayQueryTimeout,
-			TLSConfig: &tls.Config{
-				ServerName: r.ep.Server,
-				MinVersion: tls.VersionTLS12,
-			},
+			Net:       "tcp-tls",
+			Timeout:   relayQueryTimeout,
+			TLSConfig: r.dotTLSConfig(),
 		}
-		resp, _, err = c.ExchangeContext(ctx, msg, net.JoinHostPort(ip, strconv.Itoa(port)))
+		resp, _, err = c.ExchangeContext(ctx, msg, net.JoinHostPort(cleanIP, strconv.Itoa(port)))
 	default:
 		port := r.ep.Port
 		if port <= 0 {
 			port = 53
 		}
+		addr := net.JoinHostPort(cleanIP, strconv.Itoa(port))
 		c := &dns.Client{
 			Net:     "udp",
 			Timeout: relayQueryTimeout,
 		}
-		resp, _, err = c.ExchangeContext(ctx, msg, net.JoinHostPort(ip, strconv.Itoa(port)))
+		resp, _, err = c.ExchangeContext(ctx, msg, addr)
+		if resp != nil && resp.Truncated {
+			tcpClient := &dns.Client{
+				Net:     "tcp",
+				Timeout: relayQueryTimeout,
+			}
+			resp, _, err = tcpClient.ExchangeContext(ctx, msg.Copy(), addr)
+		}
 	}
 
 	if err != nil {
@@ -674,6 +952,9 @@ func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) 
 	}
 	if resp == nil {
 		return nil, errors.New("empty DNS response")
+	}
+	if resp.Rcode == dns.RcodeNameError {
+		return nil, errUpstreamNXDomain
 	}
 	if resp.Rcode != dns.RcodeSuccess {
 		return nil, fmt.Errorf("DNS rcode %s", dns.RcodeToString[resp.Rcode])
@@ -693,10 +974,15 @@ func (r *SmartDNSRelay) queryUpstreamIP(ctx context.Context, ip, domain string) 
 func (r *SmartDNSRelay) dohClientForIP(ip string) *http.Client {
 	r.dohMu.Lock()
 	defer r.dohMu.Unlock()
-	select {
-	case <-r.closed:
-		return nil
-	default:
+	if r.closed != nil {
+		select {
+		case <-r.closed:
+			return nil
+		default:
+		}
+	}
+	if r.dohClients == nil {
+		r.dohClients = make(map[string]*http.Client)
 	}
 	if c, ok := r.dohClients[ip]; ok {
 		return c
@@ -705,13 +991,14 @@ func (r *SmartDNSRelay) dohClientForIP(ip string) *http.Client {
 	if port <= 0 {
 		port = 443
 	}
-	targetAddr := net.JoinHostPort(ip, strconv.Itoa(port))
+	targetAddr := net.JoinHostPort(strings.Trim(strings.TrimSpace(ip), "[]"), strconv.Itoa(port))
+	serverName := strings.Trim(strings.TrimSpace(r.ep.Server), "[]")
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: relayQueryTimeout}).DialContext(dctx, "tcp", targetAddr)
 		},
 		TLSClientConfig: &tls.Config{
-			ServerName: r.ep.Server,
+			ServerName: serverName,
 			MinVersion: tls.VersionTLS12,
 		},
 		ForceAttemptHTTP2:   true,
@@ -727,27 +1014,32 @@ func (r *SmartDNSRelay) dohClientForIP(ip string) *http.Client {
 	return c
 }
 
-func (r *SmartDNSRelay) queryDoH(ctx context.Context, ip string, query *dns.Msg) (*dns.Msg, error) {
-	wire, err := query.Pack()
-	if err != nil {
-		return nil, err
-	}
-	port := r.ep.Port
+func formatDoHEndpointURL(server string, port int, path string) string {
 	if port <= 0 {
 		port = 443
 	}
-	path := r.ep.Path
 	if path == "" {
 		path = "/dns-query"
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	hostPart := r.ep.Server
+	host := strings.Trim(strings.TrimSpace(server), "[]")
+	hostPart := host
 	if port != 443 {
-		hostPart = net.JoinHostPort(r.ep.Server, strconv.Itoa(port))
+		hostPart = net.JoinHostPort(host, strconv.Itoa(port))
+	} else if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+		hostPart = "[" + host + "]"
 	}
-	endpointURL := fmt.Sprintf("https://%s%s", hostPart, path)
+	return fmt.Sprintf("https://%s%s", hostPart, path)
+}
+
+func (r *SmartDNSRelay) queryDoH(ctx context.Context, ip string, query *dns.Msg) (*dns.Msg, error) {
+	wire, err := query.Pack()
+	if err != nil {
+		return nil, err
+	}
+	endpointURL := formatDoHEndpointURL(r.ep.Server, r.ep.Port, r.ep.Path)
 	client := r.dohClientForIP(ip)
 	if client == nil {
 		return nil, errors.New("relay closed")
@@ -802,9 +1094,13 @@ func (r *SmartDNSRelay) queryDoH(ctx context.Context, ip string, query *dns.Msg)
 }
 
 func probeTLSHTTP(ctx context.Context, ip, sni string) (time.Duration, error) {
+	return probeTLSHTTPAddr(ctx, net.JoinHostPort(ip, "443"), sni, false)
+}
+
+func probeTLSHTTPAddr(ctx context.Context, addr, sni string, insecureSkipVerify bool) (time.Duration, error) {
 	start := time.Now()
 	d := &net.Dialer{Timeout: relayProbeTimeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return time.Since(start), err
 	}
@@ -817,21 +1113,28 @@ func probeTLSHTTP(ctx context.Context, ip, sni string) (time.Duration, error) {
 	}
 
 	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName: sni,
-		MinVersion: tls.VersionTLS12,
+		ServerName:         sni,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: insecureSkipVerify,
 	})
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return time.Since(start), err
 	}
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = tlsConn.Close()
+	})
+	defer stop()
 
 	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", sni)
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		return time.Since(start), err
 	}
 
-	buf := make([]byte, 16)
-	n, err := tlsConn.Read(buf)
-	if err != nil && n == 0 {
+	var buf [16]byte
+	n, err := io.ReadAtLeast(tlsConn, buf[:], 5)
+	if err != nil {
 		return time.Since(start), err
 	}
 	if !bytes.HasPrefix(buf[:n], []byte("HTTP/")) {

@@ -23,15 +23,13 @@ var (
 )
 
 const (
-	AppVersion      = "2.3.0"
-	GitHubRepo      = "qlfu/grav-proxy"
-	DefaultProxy    = "http://127.0.0.1:28080"
-	DefaultProxyPt  = 28080
-	DefaultPACPt    = 28081
-	DirName         = "GravProxy"
-	LegacyDirName   = "ag-proxy"
-	ConfigFileName  = "config.json"
-	TokenFileName   = "control.token"
+	AppVersion     = "2.3.1"
+	GitHubRepo     = "qlfu/grav-proxy"
+	DefaultProxyPt = 28080
+	DefaultPACPt   = 28081
+	DirName        = "GravProxy"
+	ConfigFileName = "config.json"
+	TokenFileName  = "control.token"
 )
 
 type Components struct {
@@ -93,14 +91,6 @@ func DefaultDataDir() (string, error) {
 	return filepath.Join(base, DirName), nil
 }
 
-func LegacyDataDir() string {
-	base := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
-	if base == "" {
-		return ""
-	}
-	return filepath.Join(base, LegacyDirName)
-}
-
 func Load() (Config, string, error) {
 	dir, err := DefaultDataDir()
 	if err != nil {
@@ -113,20 +103,7 @@ func Load() (Config, string, error) {
 func LoadFromDir(dir string) (Config, error) {
 	cfg := Default()
 	path := filepath.Join(dir, ConfigFileName)
-	var data []byte
-	var err error
-	for i := 0; i < 5; i++ {
-		data, err = os.ReadFile(path)
-		if err == nil {
-			break
-		}
-		var errno windows.Errno
-		if errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED) {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
-		break
-	}
+	data, err := readFileWithRetry(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			cfg.applyLegacyEnvMigration()
@@ -164,6 +141,13 @@ func (c *Config) normalize() {
 	}
 	if c.PACPort <= 0 || c.PACPort > 65535 {
 		c.PACPort = DefaultPACPt
+	}
+	if c.PACPort == c.ProxyPort {
+		if c.ProxyPort < 65535 {
+			c.PACPort = c.ProxyPort + 1
+		} else {
+			c.PACPort = c.ProxyPort - 1
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(c.PACMode), "system") {
 		c.PACMode = "system"
@@ -244,63 +228,196 @@ func SaveToDir(dir string, cfg Config) error {
 	}
 	path := filepath.Join(dir, ConfigFileName)
 	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano()+int64(saveSeq.Add(1)))
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if err := os.WriteFile(tmp, append(data, '\n'), 0644); err != nil {
 		return err
 	}
-	tmpPtr, err := windows.UTF16PtrFromString(tmp)
-	if err != nil {
-		_ = os.Remove(tmp)
+	if err := moveFileReplace(tmp, path); err != nil {
 		return err
 	}
-	dstPtr, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	flags := uint32(windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH)
-	var mvErr error
-	for i := 0; i < 5; i++ {
-		mvErr = windows.MoveFileEx(tmpPtr, dstPtr, flags)
-		if mvErr == nil {
-			return nil
-		}
-		var errno windows.Errno
-		if errors.As(mvErr, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED) {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
-		break
-	}
-	_ = os.Remove(tmp)
-	return mvErr
+	keepTmp = true
+	return nil
 }
 
 func EnsureControlToken(dir string) (string, error) {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	return ensureControlTokenUnlocked(dir)
+}
+
+func acquireTokenFileLock(lockPath string) (func(), error) {
+	p16, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	var h windows.Handle
+	delay := 5 * time.Millisecond
+	for i := 0; i < 12; i++ {
+		h, err = windows.CreateFile(
+			p16,
+			windows.GENERIC_READ|windows.GENERIC_WRITE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_ALWAYS,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+		if err == nil {
+			break
+		}
+		var errno windows.Errno
+		if errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED) {
+			time.Sleep(delay)
+			if delay < 50*time.Millisecond {
+				delay *= 2
+			}
+			continue
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ov windows.Overlapped
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	return func() {
+		var unlockOv windows.Overlapped
+		_ = windows.UnlockFileEx(h, 0, 1, 0, &unlockOv)
+		_ = windows.CloseHandle(h)
+	}, nil
+}
+
+func ensureControlTokenUnlocked(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, TokenFileName)
-	if raw, err := os.ReadFile(path); err == nil {
-		tok := strings.TrimSpace(string(raw))
-		if len(tok) >= 32 {
-			return tok, nil
-		}
+	if tok, ok := readValidControlToken(path); ok {
+		return tok, nil
 	}
+
+	unlock, err := acquireTokenFileLock(path + ".lock")
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	if tok, ok := readValidControlToken(path); ok {
+		return tok, nil
+	}
+
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	tok := hex.EncodeToString(buf)
-	if err := os.WriteFile(path, []byte(tok), 0600); err != nil {
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano()+int64(saveSeq.Add(1)))
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := os.WriteFile(tmp, []byte(tok), 0600); err != nil {
 		return "", err
 	}
+	if err := moveFileReplace(tmp, path); err != nil {
+		return "", err
+	}
+	keepTmp = true
 	return tok, nil
 }
 
 func ReadControlToken(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, TokenFileName))
-	if err != nil {
+	tok, ok := readValidControlToken(filepath.Join(dir, TokenFileName))
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(string(raw))
+	return tok
+}
+
+func readFileWithRetry(path string) ([]byte, error) {
+	var data []byte
+	var err error
+	delay := 5 * time.Millisecond
+	for i := 0; i < 12; i++ {
+		data, err = os.ReadFile(path)
+		if err == nil {
+			return data, nil
+		}
+		var errno windows.Errno
+		if errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED || errno == windows.ERROR_LOCK_VIOLATION) {
+			time.Sleep(delay)
+			if delay < 50*time.Millisecond {
+				delay *= 2
+			}
+			continue
+		}
+		break
+	}
+	return nil, err
+}
+
+func isValidControlToken(tok string) bool {
+	if len(tok) < 32 || len(tok) > 128 || len(tok)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func readValidControlToken(path string) (string, bool) {
+	raw, err := readFileWithRetry(path)
+	if err != nil {
+		return "", false
+	}
+	tok := strings.TrimSpace(string(raw))
+	if !isValidControlToken(tok) {
+		return "", false
+	}
+	return tok, true
+}
+
+func moveFileReplace(tmp, dst string) error {
+	tmpPtr, err := windows.UTF16PtrFromString(tmp)
+	if err != nil {
+		return err
+	}
+	dstPtr, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		return err
+	}
+	flags := uint32(windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH)
+	var mvErr error
+	delay := 5 * time.Millisecond
+	for i := 0; i < 12; i++ {
+		mvErr = windows.MoveFileEx(tmpPtr, dstPtr, flags)
+		if mvErr == nil {
+			return nil
+		}
+		var errno windows.Errno
+		if errors.As(mvErr, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED || errno == windows.ERROR_LOCK_VIOLATION) {
+			time.Sleep(delay)
+			if delay < 50*time.Millisecond {
+				delay *= 2
+			}
+			continue
+		}
+		break
+	}
+	return mvErr
 }

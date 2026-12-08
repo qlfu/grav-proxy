@@ -67,6 +67,24 @@ func TestParseBlookSyncKeysFilteringAndOrdering(t *testing.T) {
 				"reserve": true,
 				"original": [{"country": "Poland", "countryCode": "plrr"}],
 				"fragment": {"outbounds": [
+					{"link": "vless://11111111-2222-3333-4444-555555555555@plrr-res.example.com:443?type=xhttp&security=tls&mode=stream-one"}
+				]}
+			},
+			{
+				"id": "3d",
+				"zone": "arnrr",
+				"reserve": true,
+				"original": [{"country": "Sweden", "countryCode": "serr"}],
+				"fragment": {"outbounds": [
+					{"link": "vless://11111111-2222-3333-4444-555555555555@serr-res.example.com:443?type=xhttp&security=tls&mode=stream-one"}
+				]}
+			},
+			{
+				"id": "3e",
+				"zone": "waw",
+				"reserve": true,
+				"original": [{"country": "Poland", "countryCode": "pl"}],
+				"fragment": {"outbounds": [
 					{"link": "vless://11111111-2222-3333-4444-555555555555@pl-res.example.com:443?type=xhttp&security=tls&mode=stream-one"}
 				]}
 			},
@@ -177,4 +195,68 @@ func TestLiveBlookSyncKeysExcludesAllWhitelist(t *testing.T) {
 		}
 	}
 	t.Logf("verified %d non-whitelist nodes from %s", len(nodes), src)
+}
+
+func TestParseBlookSyncKeysCanonicalDedup(t *testing.T) {
+	sample := `{
+		"keys": [
+			{
+				"id": "1",
+				"zone": "fra",
+				"reserve": false,
+				"original": [{"country": "Germany", "countryCode": "de"}],
+				"fragment": {"outbounds": [
+					{"link": "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?type=xhttp&security=tls&sni=cdn.example.com&alpn=h2&mode=stream-one#FragOne"},
+					{"link": "vless://11111111-2222-3333-4444-555555555555@DE.EXAMPLE.COM:443?mode=stream-one&alpn=h2&sni=CDN.EXAMPLE.COM&security=tls&type=xhttp#FragTwo"},
+					{"link": "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?type=xhttp&security=tls&sni=cdn.example.com&alpn=h3&mode=stream-one#DistinctALPN"}
+				]}
+			}
+		]
+	}`
+
+	nodes, err := ParseBlookSyncKeys([]byte(sample))
+	if err != nil {
+		t.Fatalf("ParseBlookSyncKeys failed: %v", err)
+	}
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 deduplicated nodes (canonical key ignores query order/case/fragment), got %d: %+v", len(nodes), nodes)
+	}
+	if nodes[0].ALPN != "h2" || nodes[1].ALPN != "h3" {
+		t.Fatalf("unexpected ALPN values after canonical dedup: %+v", nodes)
+	}
+}
+
+func TestLoadBlookNodesRejectsOversizedFile(t *testing.T) {
+	tmp := t.TempDir()
+	syncDir := filepath.Join(tmp, "sync")
+	if err := os.MkdirAll(syncDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	syncPath := filepath.Join(syncDir, "sync-keys.json")
+
+	f, err := os.Create(syncPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxBlookSyncFileBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if _, _, err := LoadBlookNodes(tmp); err == nil {
+		t.Fatal("expected LoadBlookNodes to reject file exceeding 16 MiB cap")
+	}
+
+	prevCap := maxBlookSyncFileBytes
+	maxBlookSyncFileBytes = 64
+	t.Cleanup(func() { maxBlookSyncFileBytes = prevCap })
+
+	payload := `{"keys":[{"zone":"fra","original":[{"countryCode":"de"}],"fragment":{"outbounds":[{"link":"vless://11111111-2222-3333-4444-555555555555@de.example.com:443?type=xhttp&security=tls"}]}}]}`
+	if err := os.WriteFile(syncPath, []byte(payload), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBlookNodes(tmp); err == nil {
+		t.Fatal("expected LoadBlookNodes to reject file exceeding configured cap")
+	}
 }

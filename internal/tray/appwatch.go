@@ -3,17 +3,28 @@ package tray
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/qlfu/grav-proxy/internal/config"
 	"github.com/qlfu/grav-proxy/internal/pac"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 )
 
-const watchStateFileName = "watch-state.json"
+const (
+	watchStateFileName      = "watch-state.json"
+	startMenuMaxDepth       = 3
+	appWatchBackoffBase     = 30 * time.Second
+	appWatchBackoffMax      = 10 * time.Minute
+	browserPACCheckInterval = 5 * time.Minute
+)
 
 type fileStamp struct {
 	Size        int64 `json:"size"`
@@ -25,42 +36,141 @@ type appWatchState struct {
 	Files              map[string]fileStamp `json:"files,omitempty"`
 }
 
+type appBackoffEntry struct {
+	failures  int
+	nextRetry time.Time
+}
+
 type appWatcher struct {
 	dataDir string
 	selfExe string
 
-	mu          sync.Mutex
-	initialized bool
-	state       appWatchState
-	pending     map[string]fileStamp
+	mu            sync.Mutex
+	initialized   bool
+	state         appWatchState
+	pending       map[string]fileStamp
+	backoff       map[string]appBackoffEntry
+	lastBpacCheck time.Time
 
-	findAGRootsFn func() []string
-	findOCGUIFn   func() string
-	isAGRunningFn func() bool
-	patchSCFn     func(dataDir, selfExe string, ag, oc bool) int
-	applyBPACFn   func(dataDir, pacURL string) (patcher.BrowserPACSummary, error)
-	setAGEnvFn    func(proxyURL string) error
+	nowFn              func() time.Time
+	collectShortcutsFn func(includeAG, includeOC bool) ([]string, []string)
+	findAGRootsFn      func() []string
+	findOCGUIFn        func() string
+	isAGRunningFn      func() bool
+	patchAGBinsFn      func(dataDir string, roots []string) (int, int, []string)
+	configureOCFn      func(dataDir, selfExe, proxyURL string) (string, error)
+	patchSCFn          func(dataDir, selfExe string, ag, oc bool) int
+	applyBPACFn        func(dataDir, pacURL string) (patcher.BrowserPACSummary, error)
+	bpacTrackedFn      func(dataDir string) []string
+	bpacNeedsFn        func(dataDir, pacURL string) bool
+	setAGEnvFn         func(proxyURL string) error
 }
 
 func newAppWatcher(dataDir, selfExe string) *appWatcher {
 	w := &appWatcher{
-		dataDir: dataDir,
-		selfExe: selfExe,
-		state:   loadWatchState(filepath.Join(dataDir, watchStateFileName)),
-		pending: make(map[string]fileStamp),
-		findAGRootsFn: patcher.FindAntigravityRoots,
-		findOCGUIFn:   patcher.FindOpenCodeGUI,
-		isAGRunningFn: func() bool {
-			return patcher.IsAnyProcessRunning("antigravity.exe", "antigravity ide.exe", "language_server.exe", "language_server_windows_x64.exe", "agy.exe")
-		},
-		patchSCFn:   patcher.PatchShortcuts,
-		applyBPACFn: patcher.ApplyBrowserPACFlags,
-		setAGEnvFn:  patcher.SetAntigravityProxyEnv,
+		dataDir:            dataDir,
+		selfExe:            selfExe,
+		state:              loadWatchState(filepath.Join(dataDir, watchStateFileName)),
+		pending:            make(map[string]fileStamp),
+		backoff:            make(map[string]appBackoffEntry),
+		nowFn:              time.Now,
+		collectShortcutsFn: collectSplitShortcutPaths,
+		findAGRootsFn:      patcher.FindAntigravityRoots,
+		findOCGUIFn:        patcher.FindOpenCodeGUI,
+		isAGRunningFn:      isAntigravityProcessRunning,
+		patchAGBinsFn:      patcher.PatchAntigravityBinaries,
+		configureOCFn:      patcher.ConfigureOpenCode,
+		patchSCFn:          patcher.PatchShortcuts,
+		applyBPACFn:        patcher.ApplyBrowserPACFlags,
+		bpacTrackedFn:      patcher.BrowserPACTrackedShortcuts,
+		bpacNeedsFn:        patcher.BrowserPACNeedsReapply,
+		setAGEnvFn:         patcher.SetAntigravityProxyEnv,
 	}
 	if w.state.Files == nil {
 		w.state.Files = make(map[string]fileStamp)
 	}
 	return w
+}
+
+func isAntigravityProcessName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
+	switch low {
+	case "antigravity.exe", "antigravity ide.exe", "agy.exe":
+		return true
+	}
+	if strings.HasPrefix(low, "agy-") && strings.HasSuffix(low, ".exe") {
+		return true
+	}
+	if strings.HasPrefix(low, "language_server") && strings.HasSuffix(low, ".exe") {
+		return true
+	}
+	return false
+}
+
+func isAntigravityProcessRunning() bool {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return false
+	}
+	for {
+		if isAntigravityProcessName(windows.UTF16ToString(pe.ExeFile[:])) {
+			return true
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return false
+}
+
+func appWatchBackoffDelay(failures int) time.Duration {
+	if failures <= 0 {
+		return 0
+	}
+	d := appWatchBackoffBase
+	for i := 1; i < failures && d < appWatchBackoffMax; i++ {
+		d *= 2
+	}
+	if d > appWatchBackoffMax {
+		d = appWatchBackoffMax
+	}
+	return d
+}
+
+func (w *appWatcher) now() time.Time {
+	if w.nowFn != nil {
+		return w.nowFn()
+	}
+	return time.Now()
+}
+
+func (w *appWatcher) inBackoff(app string) bool {
+	ent, ok := w.backoff[app]
+	if !ok || ent.nextRetry.IsZero() {
+		return false
+	}
+	return w.now().Before(ent.nextRetry)
+}
+
+func (w *appWatcher) recordError(app string) {
+	if w.backoff == nil {
+		w.backoff = make(map[string]appBackoffEntry)
+	}
+	ent := w.backoff[app]
+	ent.failures++
+	ent.nextRetry = w.now().Add(appWatchBackoffDelay(ent.failures))
+	w.backoff[app] = ent
+}
+
+func (w *appWatcher) clearError(app string) {
+	delete(w.backoff, app)
 }
 
 func loadWatchState(path string) appWatchState {
@@ -113,34 +223,67 @@ func readAntigravityVersion(roots []string) string {
 }
 
 func collectSplitShortcutPaths(includeAG, includeOC bool) (agPaths, ocPaths []string) {
+	var desktopDir, startMenuDir string
+	if up := os.Getenv("USERPROFILE"); up != "" {
+		desktopDir = filepath.Join(up, "Desktop")
+	}
+	if ad := os.Getenv("APPDATA"); ad != "" {
+		startMenuDir = filepath.Join(ad, "Microsoft", "Windows", "Start Menu", "Programs")
+	}
+	return collectSplitShortcutPathsInDirs(desktopDir, startMenuDir, includeAG, includeOC)
+}
+
+func collectSplitShortcutPathsInDirs(desktopDir, startMenuDir string, includeAG, includeOC bool) (agPaths, ocPaths []string) {
 	if !includeAG && !includeOC {
 		return nil, nil
 	}
-	var dirs []string
-	if up := os.Getenv("USERPROFILE"); up != "" {
-		dirs = append(dirs, filepath.Join(up, "Desktop"))
-	}
-	if ad := os.Getenv("APPDATA"); ad != "" {
-		dirs = append(dirs, filepath.Join(ad, "Microsoft", "Windows", "Start Menu", "Programs"))
-	}
-	for _, d := range dirs {
-		entries, err := os.ReadDir(d)
-		if err != nil {
-			continue
+	classify := func(name, full string) {
+		if !strings.EqualFold(filepath.Ext(name), ".lnk") {
+			return
 		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.EqualFold(filepath.Ext(ent.Name()), ".lnk") {
-				continue
-			}
-			low := strings.ToLower(ent.Name())
-			full := filepath.Join(d, ent.Name())
-			if includeAG && strings.Contains(low, "antigravity") {
-				agPaths = append(agPaths, full)
-			}
-			if includeOC && strings.Contains(low, "opencode") {
-				ocPaths = append(ocPaths, full)
+		low := strings.ToLower(name)
+		if includeAG && strings.Contains(low, "antigravity") {
+			agPaths = append(agPaths, full)
+		}
+		if includeOC && strings.Contains(low, "opencode") {
+			ocPaths = append(ocPaths, full)
+		}
+	}
+	if desktopDir != "" {
+		if entries, err := os.ReadDir(desktopDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					classify(ent.Name(), filepath.Join(desktopDir, ent.Name()))
+				}
 			}
 		}
+	}
+	if startMenuDir != "" {
+		cleanRoot := filepath.Clean(startMenuDir)
+		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				rel, relErr := filepath.Rel(cleanRoot, path)
+				if relErr != nil || rel == "." {
+					return nil
+				}
+				depth := strings.Count(rel, string(os.PathSeparator)) + 1
+				if depth > startMenuMaxDepth {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			classify(d.Name(), path)
+			return nil
+		})
 	}
 	return agPaths, ocPaths
 }
@@ -174,7 +317,10 @@ func (w *appWatcher) Tick(cfg config.Config, logf func(level, format string, arg
 	w.initialized = true
 
 	dirtyState := false
-	agShortcuts, ocShortcuts := collectSplitShortcutPaths(cfg.Components.Antigravity, cfg.Components.OpenCode)
+	var agShortcuts, ocShortcuts []string
+	if w.collectShortcutsFn != nil {
+		agShortcuts, ocShortcuts = w.collectShortcutsFn(cfg.Components.Antigravity, cfg.Components.OpenCode)
+	}
 
 	if cfg.Components.Antigravity {
 		if w.checkAntigravity(cfg, immediate, agShortcuts, logf, balloonFn) {
@@ -214,6 +360,9 @@ func (w *appWatcher) isStableChange(key string, cur fileStamp, immediate bool) (
 }
 
 func (w *appWatcher) checkAntigravity(cfg config.Config, immediate bool, agShortcuts []string, logf func(level, format string, args ...any), balloonFn func(title, text string)) bool {
+	if w.inBackoff("antigravity") {
+		return false
+	}
 	roots := w.findAGRootsFn()
 	if len(roots) == 0 {
 		return false
@@ -290,16 +439,19 @@ func (w *appWatcher) checkAntigravity(cfg config.Config, immediate bool, agShort
 
 	patchedBins := 0
 	hadBinErr := false
-	if binNeedsCheck {
-		p, _, errs := patcher.PatchAntigravityBinaries(w.dataDir, roots)
+	if binNeedsCheck && w.patchAGBinsFn != nil {
+		p, _, errs := w.patchAGBinsFn(w.dataDir, roots)
 		patchedBins = p
 		if len(errs) > 0 {
 			hadBinErr = true
+			w.recordError("antigravity")
 			for _, e := range errs {
 				if logf != nil {
 					logf("WARN", "Автоперепатч Antigravity: %s", e)
 				}
 			}
+		} else {
+			w.clearError("antigravity")
 		}
 	}
 
@@ -321,6 +473,13 @@ func (w *appWatcher) checkAntigravity(cfg config.Config, immediate bool, agShort
 			w.recordStamps("ag-bin:", targets)
 		} else {
 			w.applyStamps(binStamps)
+		}
+	} else {
+		for key, st := range verStamps {
+			w.pending[key] = st
+		}
+		for key, st := range binStamps {
+			w.pending[key] = st
 		}
 	}
 	if patchedSC > 0 {
@@ -353,10 +512,13 @@ func (w *appWatcher) checkAntigravity(cfg config.Config, immediate bool, agShort
 			}
 		}
 	}
-	return true
+	return !hadBinErr || patchedSC > 0
 }
 
 func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcuts []string, logf func(level, format string, args ...any)) bool {
+	if w.inBackoff("opencode") {
+		return false
+	}
 	guiExe := ""
 	if w.findOCGUIFn != nil {
 		guiExe = w.findOCGUIFn()
@@ -366,13 +528,17 @@ func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcut
 	}
 
 	changed := false
+	anyBinPending := false
 	binStamps := make(map[string]fileStamp, 1)
 	lnkStamps := make(map[string]fileStamp, len(ocShortcuts))
 	if guiExe != "" {
 		if st, ok := statFileStamp(guiExe); ok {
 			key := stampKey("oc-bin:", guiExe)
 			binStamps[key] = st
-			if ready, _ := w.isStableChange(key, st, immediate); ready {
+			ready, pend := w.isStableChange(key, st, immediate)
+			if pend {
+				anyBinPending = true
+			} else if ready {
 				changed = true
 			}
 		}
@@ -386,19 +552,46 @@ func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcut
 			}
 		}
 	}
+	if anyBinPending {
+		return false
+	}
 	if !changed {
 		return false
 	}
 
 	patchedSC := 0
+	hadErr := false
 	if w.selfExe != "" {
-		_, _ = patcher.ConfigureOpenCode(w.dataDir, w.selfExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort))
-		if w.patchSCFn != nil {
+		port := cfg.ProxyPort
+		if port <= 0 {
+			port = config.DefaultProxyPt
+		}
+		if w.configureOCFn != nil {
+			if _, err := w.configureOCFn(w.dataDir, w.selfExe, fmt.Sprintf("http://127.0.0.1:%d", port)); err != nil {
+				hadErr = true
+				w.recordError("opencode")
+				if logf != nil {
+					logf("WARN", "Автообновление OpenCode: %v", err)
+				}
+			} else {
+				w.clearError("opencode")
+			}
+		}
+		if !hadErr && w.patchSCFn != nil {
 			patchedSC = w.patchSCFn(w.dataDir, w.selfExe, false, true)
-			if patchedSC > 0 && logf != nil {
+			if patchedSC > 0 && !immediate && logf != nil {
 				logf("PATCH", "OpenCode обновлён — ярлыки (%d) и CLI-обёртки восстановлены", patchedSC)
 			}
 		}
+	}
+	if hadErr {
+		for key, st := range binStamps {
+			w.pending[key] = st
+		}
+		for key, st := range lnkStamps {
+			w.pending[key] = st
+		}
+		return false
 	}
 
 	w.applyStamps(binStamps)
@@ -411,34 +604,84 @@ func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcut
 }
 
 func (w *appWatcher) checkBrowserPAC(cfg config.Config, immediate bool, logf func(level, format string, args ...any)) bool {
+	if w.inBackoff("browser_pac") {
+		return false
+	}
 	pacURL := pac.DefaultPACURL(cfg.PACPort)
-	tracked := patcher.BrowserPACTrackedShortcuts(w.dataDir)
-	needReapply := patcher.BrowserPACNeedsReapply(w.dataDir, pacURL)
+	var tracked []string
+	if w.bpacTrackedFn != nil {
+		tracked = w.bpacTrackedFn(w.dataDir)
+	}
 
+	stampReady := false
+	anyPending := false
 	lnkStamps := make(map[string]fileStamp, len(tracked))
 	for _, p := range tracked {
 		if st, ok := statFileStamp(p); ok {
 			key := stampKey("bpac-lnk:", p)
 			lnkStamps[key] = st
-			if ready, _ := w.isStableChange(key, st, immediate); ready {
-				needReapply = true
+			ready, pend := w.isStableChange(key, st, immediate)
+			if pend {
+				anyPending = true
+			} else if ready {
+				stampReady = true
 			}
 		}
 	}
+	if anyPending {
+		return false
+	}
+
+	now := w.now()
+	periodicDue := w.lastBpacCheck.IsZero() || now.Sub(w.lastBpacCheck) >= browserPACCheckInterval
+	if !stampReady && !periodicDue {
+		return false
+	}
+
+	needReapply := stampReady
+	if w.bpacNeedsFn != nil {
+		needReapply = w.bpacNeedsFn(w.dataDir, pacURL)
+	}
 	if !needReapply {
+		w.lastBpacCheck = now
+		if stampReady {
+			w.applyStamps(lnkStamps)
+			return true
+		}
 		return false
 	}
 	patched := false
+	hadErr := false
 	if w.applyBPACFn != nil {
-		if sum, err := w.applyBPACFn(w.dataDir, pacURL); err == nil && sum.Active {
+		sum, err := w.applyBPACFn(w.dataDir, pacURL)
+		if err != nil {
+			hadErr = true
+			w.recordError("browser_pac")
+			if logf != nil {
+				logf("WARN", "Ошибка восстановления Browser PAC: %v", err)
+			}
+		} else if sum.Active {
 			patched = true
+			w.clearError("browser_pac")
 			if logf != nil {
 				logf("PATCH", "Флаги Browser PAC восстановлены (ярлыков=%d, URL=%d, автозапуск=%d)", sum.Shortcuts, sum.Handlers, sum.RunEntries)
 			}
+		} else {
+			hadErr = true
+			w.recordError("browser_pac")
 		}
 	}
+	if hadErr {
+		for key, st := range lnkStamps {
+			w.pending[key] = st
+		}
+		return false
+	}
+	w.lastBpacCheck = now
 	if patched {
-		w.recordStamps("bpac-lnk:", patcher.BrowserPACTrackedShortcuts(w.dataDir))
+		if w.bpacTrackedFn != nil {
+			w.recordStamps("bpac-lnk:", w.bpacTrackedFn(w.dataDir))
+		}
 	} else {
 		w.applyStamps(lnkStamps)
 	}

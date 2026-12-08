@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,13 +12,17 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -76,7 +81,7 @@ func (e Endpoint) Summary() string {
 		if proto == "socks" {
 			proto = "socks5"
 		}
-		return fmt.Sprintf("%s:%d (%s proxy)", e.Server, e.Port, proto)
+		return fmt.Sprintf("%s (%s proxy)", net.JoinHostPort(strings.Trim(e.Server, "[]"), strconv.Itoa(e.Port)), proto)
 	default:
 		sec := e.Security
 		if sec == "" {
@@ -86,7 +91,7 @@ func (e Endpoint) Summary() string {
 		if tr == "" {
 			tr = "tcp"
 		}
-		return fmt.Sprintf("%s:%d (%s/%s)", e.Server, e.Port, sec, tr)
+		return fmt.Sprintf("%s (%s/%s)", net.JoinHostPort(strings.Trim(e.Server, "[]"), strconv.Itoa(e.Port)), sec, tr)
 	}
 }
 
@@ -111,7 +116,13 @@ func ParseVlessURL(raw string) (Endpoint, bool) {
 	if len(clean) < 8 || !strings.HasPrefix(strings.ToLower(clean), "vless://") {
 		return Endpoint{}, false
 	}
-	u, err := url.Parse(clean)
+	rawNoFrag := clean
+	rawFrag := ""
+	if idx := strings.IndexByte(clean, '#'); idx >= 0 {
+		rawNoFrag = clean[:idx]
+		rawFrag = clean[idx+1:]
+	}
+	u, err := url.Parse(rawNoFrag)
 	if err != nil {
 		return Endpoint{}, false
 	}
@@ -147,13 +158,8 @@ func ParseVlessURL(raw string) (Endpoint, bool) {
 		tr = "xhttp"
 	}
 
-	rawNoFrag := clean
-	if idx := strings.IndexByte(clean, '#'); idx >= 0 {
-		rawNoFrag = clean[:idx]
-	}
-
-	name := u.Fragment
-	if unesc, err := url.PathUnescape(name); err == nil && unesc != "" {
+	name := rawFrag
+	if unesc, err := url.PathUnescape(rawFrag); err == nil {
 		name = unesc
 	}
 
@@ -206,6 +212,9 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 	}
 
 	ip := net.ParseIP(host)
+	if ip != nil && ip.IsUnspecified() {
+		return Endpoint{}, false
+	}
 	isLoop := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
 	if scheme == "http" {
 		if u.Path != "" && u.Path != "/" {
@@ -214,8 +223,8 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 		if u.RawQuery != "" {
 			return Endpoint{}, false
 		}
-		hasExplicitNon80 := portStr != "" && port != 80
-		if !isLoop && ip == nil && !hasExplicitNon80 && u.User == nil {
+		hasExplicitProxyPort := portStr != "" && port != 80 && port != 443
+		if !isLoop && ip == nil && !hasExplicitProxyPort && u.User == nil {
 			return Endpoint{}, false
 		}
 	}
@@ -224,9 +233,10 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 	}
 
 	var user, pass string
+	hasPass := false
 	if u.User != nil {
 		user = u.User.Username()
-		pass, _ = u.User.Password()
+		pass, hasPass = u.User.Password()
 	}
 
 	normScheme := "socks5"
@@ -237,8 +247,10 @@ func ParseUpstreamProxyURL(raw string) (Endpoint, bool) {
 	}
 	hostURI := formatHostURI(host)
 	authPart := ""
-	if user != "" || pass != "" {
-		authPart = url.QueryEscape(user) + ":" + url.QueryEscape(pass) + "@"
+	if hasPass {
+		authPart = url.UserPassword(user, pass).String() + "@"
+	} else if user != "" {
+		authPart = url.User(user).String() + "@"
 	}
 	normRaw := fmt.Sprintf("%s://%s%s:%d", normScheme, authPart, hostURI, port)
 	return Endpoint{
@@ -315,18 +327,24 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 		normRaw = fmt.Sprintf("smartdns://https://%s%s%s", hostURI, portPart, path)
 
 	case strings.HasPrefix(lowInner, "tls://"):
-		u, err := url.Parse("http://" + strings.TrimSpace(inner[len("tls://"):]))
-		if err != nil || strings.TrimSpace(u.Hostname()) == "" {
-			return Endpoint{}, false
-		}
-		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-			return Endpoint{}, false
-		}
-		server = strings.Trim(u.Hostname(), "[]")
-		var ok bool
-		port, ok = parsePort(u.Port(), 853)
-		if !ok {
-			return Endpoint{}, false
+		rest := strings.TrimSpace(inner[len("tls://"):])
+		if ip := net.ParseIP(rest); ip != nil {
+			server = ip.String()
+			port = 853
+		} else {
+			u, err := url.Parse("http://" + rest)
+			if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+				return Endpoint{}, false
+			}
+			if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+				return Endpoint{}, false
+			}
+			server = strings.Trim(u.Hostname(), "[]")
+			var ok bool
+			port, ok = parsePort(u.Port(), 853)
+			if !ok {
+				return Endpoint{}, false
+			}
 		}
 		dnsType = "tls"
 		sec = "dot"
@@ -342,21 +360,26 @@ func ParseSmartDNSURL(raw string) (Endpoint, bool) {
 		if strings.Contains(rest, "://") {
 			return Endpoint{}, false
 		}
-		u, err := url.Parse("http://" + rest)
-		if err != nil || strings.TrimSpace(u.Hostname()) == "" {
-			return Endpoint{}, false
-		}
-		if u.Path != "" && u.Path != "/" {
-			return Endpoint{}, false
-		}
-		server = strings.Trim(u.Hostname(), "[]")
-		if !hadUDP && net.ParseIP(server) == nil {
-			return Endpoint{}, false
-		}
-		var ok bool
-		port, ok = parsePort(u.Port(), 53)
-		if !ok {
-			return Endpoint{}, false
+		if ip := net.ParseIP(rest); ip != nil {
+			server = ip.String()
+			port = 53
+		} else {
+			u, err := url.Parse("http://" + rest)
+			if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+				return Endpoint{}, false
+			}
+			if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+				return Endpoint{}, false
+			}
+			server = strings.Trim(u.Hostname(), "[]")
+			if !hadUDP && net.ParseIP(server) == nil {
+				return Endpoint{}, false
+			}
+			var ok bool
+			port, ok = parsePort(u.Port(), 53)
+			if !ok {
+				return Endpoint{}, false
+			}
 		}
 		dnsType = "udp"
 		sec = "udp"
@@ -404,12 +427,17 @@ func ParseProxyEndpointURL(raw string) (Endpoint, bool) {
 }
 
 var (
-	vlessRe         = regexp.MustCompile("(?i)vless://[^\\s\"'<>\\\\`)\\]]+")
-	httpURLRe       = regexp.MustCompile("(?i)https?://[^\\s\"'<>\\\\`)\\]]+")
-	fakeStubRe      = regexp.MustCompile(`(?i)только\s+tg|tg\s+бот|истек|expired|лимит|limit|используйте\s+happ|use\s+happ`)
-	whitelistNodeRe = regexp.MustCompile(`(?i)бел(?:ый|ые|ого|ому|ых)\s+спис|whitelist|обход\s+бс|(?:^|[\s\[\(\-_·|/])(?:wl|бс)(?:$|[\s\]\)\-_·|/])`)
-	happNameRe      = regexp.MustCompile(`(?i)(^|[^a-z])happ`)
-	happCryptoRe    = regexp.MustCompile(`(?i)happ://crypto`)
+	vlessRe                    = regexp.MustCompile("(?i)vless://(?:[^\\s\"'<>\\\\`)\\]@/?#]+@)?(?:\\[[0-9a-fA-F:.]+\\]|[^\\s\"'<>\\\\`)\\]\\[/?#]+)[^\\s\"'<>\\\\`)\\]]*")
+	httpURLRe                  = regexp.MustCompile("(?i)https?://(?:[^\\s\"'<>\\\\`)\\]@/?#]+@)?(?:\\[[0-9a-fA-F:.]+\\]|[^\\s\"'<>\\\\`)\\]\\[/?#]+)[^\\s\"'<>\\\\`)\\]]*")
+	vlessLineBoundaryRe        = regexp.MustCompile(`(?i)(?:\s|;|\\r\\n|\\n|\\r)+vless://`)
+	iniKeyVlessRe              = regexp.MustCompile(`(?i)^[A-Za-z0-9_.-]+\s*=\s*(["']?vless://.*)$`)
+	quotedDoubleVlessRe        = regexp.MustCompile(`(?i)"(vless://(?:\\.|[^"\\\r\n])+)"`)
+	escapedQuotedDoubleVlessRe = regexp.MustCompile(`(?i)\\"(vless://(?:\\\\\\"|\\[^"\r\n]|[^"\\\r\n])+)\\"`)
+	quotedSingleVlessRe        = regexp.MustCompile(`(?i)'(vless://[^'\r\n]+)'`)
+	fakeStubRe          = regexp.MustCompile(`(?i)только\s+tg|tg\s+бот|ист[её]к|expired|(?:^|[^\p{L}])лимит\s+(?:исчерпан|превышен|трафика)|(?:превышен|исчерпан)\s+лимит|\b(?:traffic|over|data)\s+limit\b|\blimit\s+(?:exceeded|reached)\b|используйте\s+happ|use\s+happ`)
+	whitelistNodeRe     = regexp.MustCompile(`(?i)бел(?:ый|ые|ого|ому|ых)\s+спис|whitelist|обход\s+бс|(?:^|[\s\[\(\-_·|/])(?:wl|бс)(?:$|[\s\]\)\-_·|/])`)
+	happNameRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])happ(?:$|[^a-z]|proxy|vpn)`)
+	happCryptoRe        = regexp.MustCompile(`(?i)happ://crypt`)
 )
 
 func IsFakeIP(ip net.IP) bool {
@@ -455,22 +483,128 @@ func ExtractAllVless(payload string) []Endpoint {
 	}
 	var out []Endpoint
 	seen := make(map[string]struct{})
-	addURI := func(u string) {
-		u = strings.TrimRight(u, ",;.")
+	addURI := func(u string, trimPunct bool) bool {
+		if trimPunct {
+			u = strings.TrimRight(u, ",;.")
+		}
 		ep, ok := ParseVlessURL(u)
 		if !ok {
-			return
+			return false
 		}
-		if _, dup := seen[ep.Raw]; dup {
-			return
+		k := endpointDedupKey(ep)
+		if _, dup := seen[k]; dup {
+			return true
 		}
-		seen[ep.Raw] = struct{}{}
+		seen[k] = struct{}{}
 		out = append(out, ep)
+		return true
+	}
+	addCandidate := func(text string) {
+		locs := vlessLineBoundaryRe.FindAllStringIndex(text, -1)
+		var parts []string
+		if len(locs) == 0 {
+			parts = []string{text}
+		} else {
+			prev := 0
+			for _, loc := range locs {
+				cut := loc[1] - len("vless://")
+				if prev < loc[0] {
+					parts = append(parts, strings.TrimSpace(text[prev:loc[0]]))
+				}
+				prev = cut
+			}
+			if prev < len(text) {
+				parts = append(parts, strings.TrimSpace(text[prev:]))
+			}
+		}
+		for _, part := range parts {
+			beforeFrag := part
+			if idx := strings.IndexByte(part, '#'); idx >= 0 {
+				beforeFrag = part[:idx]
+			}
+			if !strings.ContainsAny(beforeFrag, " \t") && addURI(part, false) {
+				continue
+			}
+			for _, m := range vlessRe.FindAllString(part, -1) {
+				addURI(m, true)
+			}
+		}
+	}
+	countPrecedingBackslashes := func(b []byte, idx int) int {
+		n := 0
+		for i := idx - 1; i >= 0 && b[i] == '\\'; i-- {
+			n++
+		}
+		return n
+	}
+	blankSpan := func(b []byte, start, end int) {
+		for i := start; i < end; i++ {
+			b[i] = ' '
+		}
 	}
 	scanText := func(t string) {
-		norm := strings.ReplaceAll(strings.ReplaceAll(t, `\u0026`, "&"), `\/`, `/`)
-		for _, m := range vlessRe.FindAllString(norm, -1) {
-			addURI(m)
+		norm := strings.TrimPrefix(t, "\xEF\xBB\xBF")
+		norm = strings.ReplaceAll(norm, `\u0026`, "&")
+		norm = strings.ReplaceAll(norm, `\/`, `/`)
+		norm = strings.ReplaceAll(norm, "\r\n", "\n")
+		norm = strings.ReplaceAll(norm, "\r", "\n")
+		for _, rawLine := range strings.Split(norm, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			if m := iniKeyVlessRe.FindStringSubmatch(line); len(m) >= 2 {
+				line = strings.TrimSpace(m[1])
+			}
+			if len(line) >= 2 && ((line[0] == '"' && line[len(line)-1] == '"') || (line[0] == '\'' && line[len(line)-1] == '\'')) && !strings.ContainsRune(line[1:len(line)-1], rune(line[0])) {
+				line = strings.TrimSpace(line[1 : len(line)-1])
+			}
+			if len(line) >= 8 && strings.HasPrefix(strings.ToLower(line), "vless://") {
+				addCandidate(strings.ReplaceAll(line, `\"`, `"`))
+				continue
+			}
+			// Keep escaped quotes intact while matching quoted spans, then blank matched spans so vlessRe cannot emit truncated ghosts.
+			rest := []byte(line)
+			for pos := 0; pos < len(rest); {
+				loc := quotedDoubleVlessRe.FindSubmatchIndex(rest[pos:])
+				if loc == nil {
+					break
+				}
+				absStart, absEnd := pos+loc[0], pos+loc[1]
+				if countPrecedingBackslashes(rest, absStart)%2 != 0 {
+					pos = absStart + 1
+					continue
+				}
+				cand := strings.TrimSpace(string(rest[pos+loc[2] : pos+loc[3]]))
+				addCandidate(strings.ReplaceAll(cand, `\"`, `"`))
+				blankSpan(rest, absStart, absEnd)
+				pos = absEnd
+			}
+			for pos := 0; pos < len(rest); {
+				loc := escapedQuotedDoubleVlessRe.FindSubmatchIndex(rest[pos:])
+				if loc == nil {
+					break
+				}
+				absStart, absEnd := pos+loc[0], pos+loc[1]
+				if countPrecedingBackslashes(rest, absStart)%2 != 0 {
+					pos = absStart + 1
+					continue
+				}
+				cand := strings.TrimSpace(string(rest[pos+loc[2] : pos+loc[3]]))
+				cand = strings.ReplaceAll(cand, `\\\"`, `"`)
+				cand = strings.ReplaceAll(cand, `\"`, `"`)
+				addCandidate(cand)
+				blankSpan(rest, absStart, absEnd)
+				pos = absEnd
+			}
+			for _, loc := range quotedSingleVlessRe.FindAllSubmatchIndex(rest, -1) {
+				cand := strings.TrimSpace(string(rest[loc[2]:loc[3]]))
+				addCandidate(strings.ReplaceAll(cand, `\"`, `"`))
+				blankSpan(rest, loc[0], loc[1])
+			}
+			for _, m := range vlessRe.FindAllString(string(rest), -1) {
+				addURI(m, true)
+			}
 		}
 	}
 
@@ -487,10 +621,10 @@ func ExtractAllVless(payload string) []Endpoint {
 		}
 	}
 	if len(out) == 0 {
-		trimmed := strings.TrimSpace(payload)
+		trimmed := strings.TrimSpace(strings.TrimPrefix(payload, "\xEF\xBB\xBF"))
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 			for _, u := range extractVlessFromJSON(trimmed) {
-				addURI(u)
+				addURI(u, false)
 			}
 		}
 	}
@@ -515,7 +649,7 @@ type SubscriptionResult struct {
 	Nodes []Endpoint
 }
 
-var schemeBoundaryRe = regexp.MustCompile(`(?i)\s+(?:vless|https?|blook|socks5?|smartdns|tls)://`)
+var schemeBoundaryRe = regexp.MustCompile(`(?i)(?:\s*;+\s*|\s+)(?:vless|https?|blook|socks5?|smartdns|tls|happ)://`)
 
 func splitLineBySchemes(s string) []string {
 	locs := schemeBoundaryRe.FindAllStringIndex(s, -1)
@@ -526,8 +660,16 @@ func splitLineBySchemes(s string) []string {
 	prev := 0
 	for _, loc := range locs {
 		cut := loc[0]
-		for cut < loc[1] && (s[cut] == ' ' || s[cut] == '\t') {
+		for cut < loc[1] && (s[cut] == ' ' || s[cut] == '\t' || s[cut] == ';') {
 			cut++
+		}
+		hasSemi := strings.ContainsRune(s[loc[0]:cut], ';')
+		nextScheme := strings.ToLower(s[cut:loc[1]])
+		cur := strings.TrimSpace(s[prev:loc[0]])
+		if !hasSemi && (nextScheme == "http://" || nextScheme == "https://") &&
+			len(cur) >= 8 && strings.HasPrefix(strings.ToLower(cur), "vless://") &&
+			strings.ContainsRune(cur, '#') {
+			continue
 		}
 		if prev < loc[0] {
 			parts = append(parts, s[prev:loc[0]])
@@ -546,7 +688,7 @@ func SplitSources(raw string) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	add := func(item string) {
-		s := strings.TrimSpace(item)
+		s := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(item), "; \t"))
 		if s == "" || strings.HasPrefix(s, "#") {
 			return
 		}
@@ -566,14 +708,8 @@ func SplitSources(raw string) []string {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		for _, semi := range strings.Split(line, ";") {
-			semi = strings.TrimSpace(semi)
-			if semi == "" {
-				continue
-			}
-			for _, part := range splitLineBySchemes(semi) {
-				add(part)
-			}
+		for _, part := range splitLineBySchemes(line) {
+			add(part)
 		}
 	}
 	return out
@@ -587,9 +723,8 @@ func parseDirectPoolEndpoint(s string) (Endpoint, bool) {
 	if ep, ok := ParseVlessURL(s); ok {
 		return ep, true
 	}
-	low := strings.ToLower(strings.TrimSpace(s))
-	if strings.HasPrefix(low, "socks5://") || strings.HasPrefix(low, "socks://") {
-		return ParseUpstreamProxyURL(s)
+	if ep, ok := ParseUpstreamProxyURL(s); ok {
+		return ep, true
 	}
 	return Endpoint{}, false
 }
@@ -630,13 +765,41 @@ func HasRemoteSource(raw string) bool {
 }
 
 func endpointDedupKey(ep Endpoint) string {
-	return strings.ToLower(strings.TrimSpace(ep.Server)) + ":" + strconv.Itoa(ep.Port) + "|" +
-		strings.ToLower(strings.TrimSpace(ep.UUID)) + "|" +
-		strings.ToLower(strings.TrimSpace(ep.SNI)) + "|" +
-		strings.ToLower(strings.TrimSpace(ep.Transport)) + "|" +
-		strings.TrimSpace(ep.Path) + "|" +
-		strings.TrimSpace(ep.ServiceName) + "|" +
-		strings.ToLower(strings.TrimSpace(ep.Security))
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(string(ep.Kind))),
+		strings.ToLower(strings.TrimSpace(ep.Protocol)),
+		strings.ToLower(strings.TrimSpace(ep.Server)) + ":" + strconv.Itoa(ep.Port),
+		strings.ToLower(strings.TrimSpace(ep.UUID)),
+		strings.ToLower(strings.TrimSpace(ep.SNI)),
+		strings.ToLower(strings.TrimSpace(ep.FP)),
+		strings.ToLower(strings.TrimSpace(ep.Transport)),
+		strings.TrimSpace(ep.Path),
+		strings.TrimSpace(ep.ServiceName),
+		strings.ToLower(strings.TrimSpace(ep.Security)),
+		strings.TrimSpace(ep.PBK),
+		strings.ToLower(strings.TrimSpace(ep.SID)),
+		strings.ToLower(strings.TrimSpace(ep.Host)),
+		strings.ToLower(strings.TrimSpace(ep.Flow)),
+		strings.ToLower(strings.TrimSpace(ep.ALPN)),
+		strings.ToLower(strings.TrimSpace(ep.XHTTPMode)),
+		strings.TrimSpace(ep.XHTTPExtra),
+		ep.Username,
+		ep.Password,
+	}, "\x00")
+}
+
+func normalizeSubURLKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if IsBlookAutoURL(s) {
+		return BlookAutoURL
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return s
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
 }
 
 func shortSourceTag(src string) string {
@@ -676,19 +839,46 @@ func tagMergedNodes(nodes []Endpoint, tag string, isBlook bool) []Endpoint {
 }
 
 func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionResult {
-	sources := SplitSources(subURL)
-	if len(sources) == 0 {
+	rawSources := SplitSources(subURL)
+	if len(rawSources) == 0 {
 		return SubscriptionResult{Error: "empty subscription URL"}
 	}
+
+	const maxRemoteSources = 16
+	var sources []string
+	seenDirect := make(map[string]struct{})
+	seenRemote := make(map[string]struct{})
+	remoteCount := 0
+	for _, s := range rawSources {
+		if ep, ok := parseDirectPoolEndpoint(s); ok {
+			k := endpointDedupKey(ep)
+			if _, dup := seenDirect[k]; dup {
+				continue
+			}
+			seenDirect[k] = struct{}{}
+			sources = append(sources, s)
+			continue
+		}
+		k := normalizeSubURLKey(s)
+		if _, dup := seenRemote[k]; dup {
+			continue
+		}
+		if !IsBlookAutoURL(s) {
+			if remoteCount >= maxRemoteSources {
+				continue
+			}
+			remoteCount++
+		}
+		seenRemote[k] = struct{}{}
+		sources = append(sources, s)
+	}
+
 	if len(sources) == 1 {
 		s := sources[0]
 		if ep, ok := parseDirectPoolEndpoint(s); ok {
 			return SubscriptionResult{Via: "ручной ключ", Nodes: []Endpoint{ep}}
 		}
 		return fetchSingleSubscriptionDetailed(ctx, s)
-	}
-	if len(sources) > 16 {
-		sources = sources[:16]
 	}
 
 	type fetchOut struct {
@@ -727,13 +917,14 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 
 	var merged []Endpoint
 	seen := make(map[string]struct{})
-	appendUnique := func(ep Endpoint) {
+	appendUnique := func(ep Endpoint) bool {
 		k := endpointDedupKey(ep)
 		if _, dup := seen[k]; dup {
-			return
+			return false
 		}
 		seen[k] = struct{}{}
 		merged = append(merged, ep)
+		return true
 	}
 
 	var subBuckets [][]Endpoint
@@ -750,8 +941,9 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 		}
 		if r.direct {
 			for _, n := range r.nodes {
-				appendUnique(n)
-				directCnt++
+				if appendUnique(n) {
+					directCnt++
+				}
 			}
 			continue
 		}
@@ -791,10 +983,45 @@ func FetchSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionR
 	return SubscriptionResult{Via: via, Nodes: merged}
 }
 
+type localProxyCandidate struct {
+	scheme string
+	port   int
+}
+
+func defaultLocalProxyCandidates() []localProxyCandidate {
+	return []localProxyCandidate{
+		{scheme: "http", port: 10809},
+		{scheme: "socks5", port: 10808},
+		{scheme: "socks5", port: 2080},
+		{scheme: "http", port: 2081},
+		{scheme: "http", port: 7890},
+		{scheme: "http", port: 28080},
+	}
+}
+
+var (
+	localProxyCandidates       = defaultLocalProxyCandidates()
+	subscriptionFallbackDNS    = "77.88.8.8:53"
+	subscriptionDirectResolver *net.Resolver
+	systemProxyFunc            = http.ProxyFromEnvironment
+	allowPrivateRedirects      = false
+)
+
+func isDNSLookupError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
 func fetchSingleSubscriptionDetailed(ctx context.Context, subURL string) SubscriptionResult {
 	subURL = strings.TrimSpace(subURL)
 	if subURL == "" {
 		return SubscriptionResult{Error: "empty subscription URL"}
+	}
+	if err := ctx.Err(); err != nil {
+		return SubscriptionResult{Error: err.Error()}
 	}
 	if IsBlookAutoURL(subURL) {
 		nodes, src, err := LoadBlookNodes()
@@ -804,37 +1031,33 @@ func fetchSingleSubscriptionDetailed(ctx context.Context, subURL string) Subscri
 		return SubscriptionResult{Via: src, Nodes: nodes}
 	}
 
+	parsedSubURL, _ := url.Parse(subURL)
+	subHost := ""
+	if parsedSubURL != nil {
+		subHost = strings.Trim(parsedSubURL.Hostname(), "[]")
+	}
+	hostIsIP := subHost == "" || net.ParseIP(subHost) != nil
+
 	type routeSpec struct {
-		label string
-		proxy func(*http.Request) (*url.URL, error)
+		label              string
+		proxy              func(*http.Request) (*url.URL, error)
+		dnsServer          string
+		onlyOnDirectDNSErr bool
 	}
 	specs := []routeSpec{
 		{label: "direct", proxy: nil},
-		{label: "system proxy", proxy: http.ProxyFromEnvironment},
 	}
-	ports := []int{10809, 10808, 2080, 2081, 7890}
-	openPorts := make([]bool, len(ports))
-	var wg sync.WaitGroup
-	dialer := net.Dialer{Timeout: 180 * time.Millisecond}
-	for i, pt := range ports {
-		wg.Add(1)
-		go func(idx, port int) {
-			defer wg.Done()
-			c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-			if err == nil {
-				_ = c.Close()
-				openPorts[idx] = true
-			}
-		}(i, pt)
+	if !hostIsIP && subscriptionFallbackDNS != "" {
+		specs = append(specs, routeSpec{
+			label:              "direct (DNS " + strings.TrimSuffix(subscriptionFallbackDNS, ":53") + ")",
+			proxy:              nil,
+			dnsServer:          subscriptionFallbackDNS,
+			onlyOnDirectDNSErr: true,
+		})
 	}
-	wg.Wait()
-	for i, pt := range ports {
-		if openPorts[i] {
-			pURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", pt))
-			specs = append(specs, routeSpec{
-				label: fmt.Sprintf("local proxy :%d", pt),
-				proxy: http.ProxyURL(pURL),
-			})
+	if systemProxyFunc != nil && parsedSubURL != nil {
+		if pURL, err := systemProxyFunc(&http.Request{URL: parsedSubURL}); err == nil && pURL != nil {
+			specs = append(specs, routeSpec{label: "system proxy", proxy: systemProxyFunc})
 		}
 	}
 
@@ -842,43 +1065,107 @@ func fetchSingleSubscriptionDetailed(ctx context.Context, subURL string) Subscri
 	var bestBody, bestVia, lastErr string
 	var bestNodes []Endpoint
 	bestCount, bestReal := 0, -1
+	directDNSErr := false
 
-	for _, sp := range specs {
-		for _, ua := range uas {
-			body, err := httpGetText(ctx, subURL, ua, sp.proxy)
-			if err != nil {
+	tryRoutes := func(routeList []routeSpec) (SubscriptionResult, bool) {
+		for _, sp := range routeList {
+			if err := ctx.Err(); err != nil {
 				lastErr = err.Error()
+				return SubscriptionResult{}, false
+			}
+			if sp.onlyOnDirectDNSErr && !directDNSErr {
 				continue
 			}
-			if strings.TrimSpace(body) == "" {
-				continue
-			}
-			all := ExtractAllVless(body)
-			usable := 0
-			for _, n := range all {
-				if IsUsableNode(n) {
-					usable++
+			for _, ua := range uas {
+				if err := ctx.Err(); err != nil {
+					lastErr = err.Error()
+					return SubscriptionResult{}, false
+				}
+				body, err := httpGetTextWithDNS(ctx, subURL, ua, sp.proxy, sp.dnsServer)
+				if err != nil {
+					if sp.label == "direct" && isDNSLookupError(err) {
+						directDNSErr = true
+					}
+					lastErr = err.Error()
+					if !strings.HasPrefix(lastErr, "HTTP ") {
+						break
+					}
+					continue
+				}
+				if strings.TrimSpace(body) == "" {
+					continue
+				}
+				all := ExtractAllVless(body)
+				usable := 0
+				for _, n := range all {
+					if IsUsableNode(n) {
+						usable++
+					}
+				}
+				via := sp.label + " " + ua
+				if usable >= 2 {
+					return SubscriptionResult{Body: body, Via: via, Nodes: all}, true
+				}
+				if len(all) > 0 && (usable > bestReal || (usable == bestReal && len(all) > bestCount)) {
+					bestBody = body
+					bestVia = via
+					bestNodes = all
+					bestCount = len(all)
+					bestReal = usable
 				}
 			}
-			via := sp.label + " " + ua
-			if usable >= 2 {
-				return SubscriptionResult{Body: body, Via: via, Nodes: all}
-			}
-			if len(all) > 0 && (usable > bestReal || (usable == bestReal && len(all) > bestCount)) {
-				bestBody = body
-				bestVia = via
-				bestNodes = all
-				bestCount = len(all)
-				bestReal = usable
+			if bestReal > 0 {
+				return SubscriptionResult{Body: bestBody, Via: bestVia, Nodes: bestNodes}, true
 			}
 		}
-		if bestCount > 0 {
-			return SubscriptionResult{Body: bestBody, Via: bestVia, Nodes: bestNodes}
+		return SubscriptionResult{}, false
+	}
+
+	if res, ok := tryRoutes(specs); ok {
+		return res
+	}
+
+	if ctx.Err() == nil && len(localProxyCandidates) > 0 {
+		candidates := localProxyCandidates
+		openPorts := make([]bool, len(candidates))
+		var wg sync.WaitGroup
+		dialer := net.Dialer{Timeout: 180 * time.Millisecond}
+		for i, lp := range candidates {
+			wg.Add(1)
+			go func(idx, port int) {
+				defer wg.Done()
+				c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+				if err == nil {
+					_ = c.Close()
+					openPorts[idx] = true
+				}
+			}(i, lp.port)
+		}
+		wg.Wait()
+		var localSpecs []routeSpec
+		for i, lp := range candidates {
+			if openPorts[i] {
+				pURL, _ := url.Parse(fmt.Sprintf("%s://127.0.0.1:%d", lp.scheme, lp.port))
+				localSpecs = append(localSpecs, routeSpec{
+					label: fmt.Sprintf("local %s proxy :%d", lp.scheme, lp.port),
+					proxy: http.ProxyURL(pURL),
+				})
+			}
+		}
+		if res, ok := tryRoutes(localSpecs); ok {
+			return res
 		}
 	}
 
+	if bestCount > 0 && ctx.Err() == nil {
+		return SubscriptionResult{Body: bestBody, Via: bestVia, Nodes: bestNodes}
+	}
 	if lastErr == "" {
-		lastErr = "подписка не содержит валидных VLESS-узлов"
+		if err := ctx.Err(); err != nil {
+			lastErr = err.Error()
+		} else {
+			lastErr = "подписка не содержит валидных VLESS-узлов"
+		}
 	}
 	return SubscriptionResult{Error: lastErr}
 }
@@ -960,17 +1247,21 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 		roots = append(roots, abs)
 	}
 
-	for _, er := range extraRoots {
-		addRoot(er)
-	}
-	for _, base := range appDataDirs() {
-		for _, sub := range []string{"Happ", "happ-desktop", "com.happ.app", filepath.Join("Programs", "Happ")} {
-			addRoot(filepath.Join(base, sub))
+	isolated := len(extraRoots) > 0
+	if isolated {
+		for _, er := range extraRoots {
+			addRoot(er)
 		}
-		if entries, err := os.ReadDir(base); err == nil {
-			for _, ent := range entries {
-				if ent.IsDir() && happNameRe.MatchString(ent.Name()) {
-					addRoot(filepath.Join(base, ent.Name()))
+	} else {
+		for _, base := range appDataDirs() {
+			for _, sub := range []string{"Happ", "happ-desktop", "com.happ.app", filepath.Join("Programs", "Happ")} {
+				addRoot(filepath.Join(base, sub))
+			}
+			if entries, err := os.ReadDir(base); err == nil {
+				for _, ent := range entries {
+					if ent.IsDir() && happNameRe.MatchString(ent.Name()) {
+						addRoot(filepath.Join(base, ent.Name()))
+					}
 				}
 			}
 		}
@@ -1009,11 +1300,13 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 	}
 
 	sawEncrypted := false
+	fallbackEndpoint := ""
+	fallbackSource := ""
 	for _, f := range files {
 		if strings.EqualFold(f.name, "subs.db") {
 			sawEncrypted = true
 		}
-		raw, err := os.ReadFile(f.path)
+		raw, err := readFileCapped(f.path, 5*1024*1024)
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -1027,15 +1320,26 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 					return attachBlook(HappDiscovery{EndpointURL: n.Raw, Source: fmt.Sprintf("Happ (%s)", f.name)})
 				}
 			}
-			return attachBlook(HappDiscovery{EndpointURL: nodes[0].Raw, Source: fmt.Sprintf("Happ (%s)", f.name)})
+			if fallbackEndpoint == "" {
+				fallbackEndpoint = nodes[0].Raw
+				fallbackSource = fmt.Sprintf("Happ (%s)", f.name)
+			}
 		}
 	}
 
-	if sub := findHappRegistryVLESS(&sawEncrypted); sub != "" {
-		return attachBlook(HappDiscovery{EndpointURL: sub, Source: "Happ (Registry)"})
+	if !isolated {
+		if sub, usable := findHappRegistryVLESS(&sawEncrypted); sub != "" {
+			if usable {
+				return attachBlook(HappDiscovery{EndpointURL: sub, Source: "Happ (Registry)"})
+			}
+			if fallbackEndpoint == "" {
+				fallbackEndpoint = sub
+				fallbackSource = "Happ (Registry)"
+			}
+		}
 	}
 
-	subURLs := findHappSubscriptionURLs(roots)
+	subURLs := findHappSubscriptionURLs(roots, !isolated)
 	if len(subURLs) > 0 {
 		return attachBlook(HappDiscovery{
 			SubURL:  subURLs[0],
@@ -1049,36 +1353,51 @@ func FindHappConfig(extraRoots ...string) HappDiscovery {
 		return blook
 	}
 
+	if fallbackEndpoint != "" {
+		return attachBlook(HappDiscovery{
+			EndpointURL:   fallbackEndpoint,
+			Source:        fallbackSource,
+			EncryptedOnly: sawEncrypted,
+		})
+	}
+
 	return HappDiscovery{EncryptedOnly: sawEncrypted}
 }
 
-func findHappRegistryVLESS(sawEncrypted *bool) string {
+func findHappRegistryVLESS(sawEncrypted *bool) (string, bool) {
 	k, err := registry.OpenKey(registry.CURRENT_USER, "Software", registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer k.Close()
 	names, err := k.ReadSubKeyNames(-1)
 	if err != nil {
-		return ""
+		return "", false
 	}
+	fallback := ""
 	for _, n := range names {
 		if !happNameRe.MatchString(n) {
 			continue
 		}
-		if u := scanRegKeyForVless(registry.CURRENT_USER, `Software\`+n, 0, sawEncrypted); u != "" {
-			return u
+		if u, usable := scanRegKeyForVless(registry.CURRENT_USER, `Software\`+n, 0, sawEncrypted); u != "" {
+			if usable {
+				return u, true
+			}
+			if fallback == "" {
+				fallback = u
+			}
 		}
 	}
-	return ""
+	return fallback, false
 }
 
-func scanRegKeyForVless(root registry.Key, path string, depth int, sawEncrypted *bool) string {
+func scanRegKeyForVless(root registry.Key, path string, depth int, sawEncrypted *bool) (string, bool) {
 	k, err := registry.OpenKey(root, path, registry.QUERY_VALUE|registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer k.Close()
+	fallback := ""
 	if valNames, err := k.ReadValueNames(-1); err == nil {
 		for _, vn := range valNames {
 			if s, _, err := k.GetStringValue(vn); err == nil && s != "" {
@@ -1086,7 +1405,14 @@ func scanRegKeyForVless(root registry.Key, path string, depth int, sawEncrypted 
 					*sawEncrypted = true
 				}
 				if nodes := ExtractAllVless(s); len(nodes) > 0 {
-					return nodes[0].Raw
+					for _, n := range nodes {
+						if IsUsableNode(n) {
+							return n.Raw, true
+						}
+					}
+					if fallback == "" {
+						fallback = nodes[0].Raw
+					}
 				}
 			}
 		}
@@ -1094,34 +1420,118 @@ func scanRegKeyForVless(root registry.Key, path string, depth int, sawEncrypted 
 	if depth < 2 {
 		if subs, err := k.ReadSubKeyNames(-1); err == nil {
 			for _, sub := range subs {
-				if u := scanRegKeyForVless(root, path+`\`+sub, depth+1, sawEncrypted); u != "" {
-					return u
+				if u, usable := scanRegKeyForVless(root, path+`\`+sub, depth+1, sawEncrypted); u != "" {
+					if usable {
+						return u, true
+					}
+					if fallback == "" {
+						fallback = u
+					}
 				}
 			}
 		}
 	}
-	return ""
+	return fallback, false
 }
 
-func findHappSubscriptionURLs(roots []string) []string {
+const maxSubLogBytes = 2 * 1024 * 1024
+
+var nonSubAssetExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".svg": true, ".ico": true, ".bmp": true, ".avif": true,
+	".css": true, ".js": true, ".mjs": true, ".map": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".otf": true, ".eot": true,
+	".mp4": true, ".webm": true, ".mp3": true,
+	".pdf": true, ".exe": true, ".msi": true, ".dmg": true, ".apk": true, ".zip": true,
+}
+
+func isLikelySubscriptionURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "" || isLoopbackOrPrivateHost(host) {
+		return false
+	}
+	if host == "t.me" || strings.HasSuffix(host, ".t.me") ||
+		host == "telegram.me" || strings.HasSuffix(host, ".telegram.me") ||
+		host == "telegram.org" || strings.HasSuffix(host, ".telegram.org") {
+		return false
+	}
+	pathLow := strings.ToLower(u.Path)
+	if (host == "github.com" || host == "www.github.com") && !strings.Contains(pathLow, "/raw/") {
+		return false
+	}
+	if nonSubAssetExts[path.Ext(pathLow)] {
+		return false
+	}
+	return true
+}
+
+func readTailCapped(filePath string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		_, _ = f.Seek(info.Size()-maxBytes, io.SeekStart)
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func readFileCapped(filePath string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds limit of %d bytes", info.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds limit of %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func findHappSubscriptionURLs(roots []string, includeSystemDirs bool) []string {
 	var logPaths []string
+	seenPaths := make(map[string]struct{})
 	addLog := func(p string) {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			logPaths = append(logPaths, p)
+		clean := filepath.Clean(p)
+		low := strings.ToLower(clean)
+		if _, dup := seenPaths[low]; dup {
+			return
+		}
+		if st, err := os.Stat(clean); err == nil && !st.IsDir() {
+			seenPaths[low] = struct{}{}
+			logPaths = append(logPaths, clean)
 		}
 	}
 	for _, r := range roots {
 		addLog(filepath.Join(r, "subscription_log.txt"))
 		addLog(filepath.Join(r, "logs", "subscription_log.txt"))
 	}
-	for _, b := range appDataDirs() {
-		addLog(filepath.Join(b, "Happ", "logs", "subscription_log.txt"))
+	if includeSystemDirs {
+		for _, b := range appDataDirs() {
+			addLog(filepath.Join(b, "Happ", "logs", "subscription_log.txt"))
+		}
 	}
 
 	var urls []string
 	seen := make(map[string]struct{})
 	for _, lp := range logPaths {
-		raw, err := os.ReadFile(lp)
+		raw, err := readTailCapped(lp, maxSubLogBytes)
 		if err != nil {
 			continue
 		}
@@ -1129,6 +1539,9 @@ func findHappSubscriptionURLs(roots []string) []string {
 		for i := len(lines) - 1; i >= 0; i-- {
 			for _, m := range httpURLRe.FindAllString(lines[i], -1) {
 				u := strings.TrimRight(m, ",;.")
+				if !isLikelySubscriptionURL(u) {
+					continue
+				}
 				if _, ok := seen[u]; !ok {
 					seen[u] = struct{}{}
 					urls = append(urls, u)
@@ -1166,16 +1579,38 @@ func collectFilesMaxDepth(dir string, depth, maxDepth int, maxBytes int64, exts 
 }
 
 func bytesToPrintableUTF8(b []byte) string {
-	cp := make([]byte, len(b))
-	for i, c := range b {
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			cp[i] = ' '
-		} else {
-			cp[i] = c
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			c := b[i]
+			if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7F {
+				sb.WriteByte(' ')
+			} else {
+				sb.WriteByte(c)
+			}
+			i++
+			continue
 		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			sb.WriteByte(' ')
+			i++
+			continue
+		}
+		if r == '\uFEFF' {
+			i += size
+			continue
+		}
+		if !unicode.IsPrint(r) {
+			sb.WriteByte(' ')
+			i += size
+			continue
+		}
+		sb.WriteRune(r)
+		i += size
 	}
-	s := string(cp)
-	return strings.TrimPrefix(s, "\uFEFF")
+	return sb.String()
 }
 
 func cleanEndpointRaw(raw string) string {
@@ -1195,7 +1630,7 @@ func firstQueryValues(rawQuery string) map[string]string {
 			continue
 		}
 		kv := strings.SplitN(pair, "=", 2)
-		k, err := url.QueryUnescape(kv[0])
+		k, err := url.PathUnescape(kv[0])
 		if err != nil {
 			k = kv[0]
 		}
@@ -1208,7 +1643,7 @@ func firstQueryValues(rawQuery string) map[string]string {
 		}
 		v := ""
 		if len(kv) > 1 {
-			if uv, err := url.QueryUnescape(kv[1]); err == nil {
+			if uv, err := url.PathUnescape(kv[1]); err == nil {
 				v = uv
 			} else {
 				v = kv[1]
@@ -1220,8 +1655,9 @@ func firstQueryValues(rawQuery string) map[string]string {
 }
 
 func tryDecodeBase64(s string) (string, bool) {
+	s = strings.TrimPrefix(s, "\xEF\xBB\xBF")
 	b := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '\uFEFF' {
 			return -1
 		}
 		return r
@@ -1237,7 +1673,7 @@ func tryDecodeBase64(s string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return string(raw), true
+	return strings.TrimPrefix(string(raw), "\xEF\xBB\xBF"), true
 }
 
 func extractVlessFromJSON(raw string) []string {
@@ -1278,6 +1714,30 @@ func extractVlessFromJSON(raw string) []string {
 	return uris
 }
 
+func joinStringList(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		var parts []string
+		for _, item := range x {
+			if s := strVal(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ",")
+	case []string:
+		var parts []string
+		for _, item := range x {
+			if s := strings.TrimSpace(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ",")
+	}
+	return ""
+}
+
 func vlessFromSingBoxMap(ob map[string]any) string {
 	server := strVal(ob["server"])
 	uuid := strVal(ob["uuid"])
@@ -1304,6 +1764,9 @@ func vlessFromSingBoxMap(ob map[string]any) string {
 		if v := strVal(tlsMap["server_name"]); v != "" {
 			params.Set("sni", v)
 		}
+		if alpn := joinStringList(tlsMap["alpn"]); alpn != "" {
+			params.Set("alpn", alpn)
+		}
 		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok {
 			if v := strVal(utlsMap["fingerprint"]); v != "" {
 				params.Set("fp", v)
@@ -1321,7 +1784,7 @@ func vlessFromSingBoxMap(ob map[string]any) string {
 			params.Set("path", v)
 		}
 	}
-	return buildVlessURI(uuid, server, port, params)
+	return buildVlessURI(uuid, server, port, params, strVal(ob["tag"]))
 }
 
 func vlessFromXrayMap(ob map[string]any) string {
@@ -1350,10 +1813,11 @@ func vlessFromXrayMap(ob map[string]any) string {
 		if t := strVal(stream["network"]); t != "" {
 			params.Set("type", t)
 		}
-		if s := strVal(stream["security"]); s != "" {
-			params.Set("security", s)
+		sec := strings.ToLower(strVal(stream["security"]))
+		if sec != "" {
+			params.Set("security", sec)
 		}
-		if rs, ok := stream["realitySettings"].(map[string]any); ok {
+		applyReality := func(rs map[string]any) {
 			if v := strVal(rs["serverName"]); v != "" {
 				params.Set("sni", v)
 			}
@@ -1366,75 +1830,379 @@ func vlessFromXrayMap(ob map[string]any) string {
 			if v := strVal(rs["shortId"]); v != "" {
 				params.Set("sid", v)
 			}
-		} else if ts, ok := stream["tlsSettings"].(map[string]any); ok {
+		}
+		applyTLS := func(ts map[string]any) {
 			if v := strVal(ts["serverName"]); v != "" {
 				params.Set("sni", v)
 			}
 			if v := strVal(ts["fingerprint"]); v != "" {
 				params.Set("fp", v)
 			}
+			if alpn := joinStringList(ts["alpn"]); alpn != "" {
+				params.Set("alpn", alpn)
+			}
 		}
-		if gs, ok := stream["grpcSettings"].(map[string]any); ok {
+		switch sec {
+		case "reality":
+			if rs, ok := stream["realitySettings"].(map[string]any); ok {
+				applyReality(rs)
+			}
+		case "tls":
+			if ts, ok := stream["tlsSettings"].(map[string]any); ok {
+				applyTLS(ts)
+			}
+		case "":
+			if rs, ok := stream["realitySettings"].(map[string]any); ok && len(rs) > 0 {
+				params.Set("security", "reality")
+				applyReality(rs)
+			} else if ts, ok := stream["tlsSettings"].(map[string]any); ok && len(ts) > 0 {
+				params.Set("security", "tls")
+				applyTLS(ts)
+			}
+		}
+		applyGRPC := func() bool {
+			gs, ok := stream["grpcSettings"].(map[string]any)
+			if !ok {
+				return false
+			}
 			if v := strVal(gs["serviceName"]); v != "" {
 				params.Set("serviceName", v)
+				return true
 			}
+			return false
 		}
-		if ws, ok := stream["wsSettings"].(map[string]any); ok {
+		applyWS := func() bool {
+			ws, ok := stream["wsSettings"].(map[string]any)
+			if !ok {
+				return false
+			}
+			set := false
 			if v := strVal(ws["path"]); v != "" {
 				params.Set("path", v)
+				set = true
 			}
+			wsHost := ""
+			if hdrs, ok := ws["headers"].(map[string]any); ok {
+				for k, hv := range hdrs {
+					if strings.EqualFold(strings.TrimSpace(k), "host") {
+						if v := strVal(hv); v != "" {
+							wsHost = v
+							break
+						}
+					}
+				}
+			}
+			if wsHost == "" {
+				wsHost = strVal(ws["host"])
+			}
+			if wsHost != "" {
+				params.Set("host", wsHost)
+				set = true
+			}
+			return set
 		}
-		for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
-			if xs, ok := stream[key].(map[string]any); ok {
+		applyXHTTP := func() bool {
+			for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+				xs, ok := stream[key].(map[string]any)
+				if !ok || len(xs) == 0 {
+					continue
+				}
+				set := false
 				if v := strVal(xs["path"]); v != "" {
 					params.Set("path", v)
+					set = true
 				}
 				if v := strVal(xs["host"]); v != "" {
 					params.Set("host", v)
+					set = true
 				}
 				if v := strVal(xs["mode"]); v != "" {
 					params.Set("mode", v)
+					set = true
 				}
 				if ex, ok := xs["extra"]; ok && ex != nil {
-					if b, err := json.Marshal(ex); err == nil && len(b) > 2 {
-						params.Set("extra", string(b))
+					switch s := ex.(type) {
+					case string:
+						s = strings.TrimSpace(s)
+						if s != "" && s != "{}" && s != "null" {
+							params.Set("extra", s)
+							set = true
+						}
+					default:
+						if b, err := json.Marshal(ex); err == nil && len(b) > 2 && string(b) != "null" {
+							params.Set("extra", string(b))
+							set = true
+						}
 					}
 				}
-				break
+				if set {
+					return true
+				}
+			}
+			return false
+		}
+		netType := strings.ToLower(strings.TrimSpace(strVal(stream["network"])))
+		switch netType {
+		case "grpc":
+			applyGRPC()
+		case "ws":
+			applyWS()
+		case "xhttp", "splithttp":
+			applyXHTTP()
+		case "":
+			applyGRPC()
+			if !applyWS() {
+				applyXHTTP()
 			}
 		}
 	}
-	return buildVlessURI(uuid, server, port, params)
+	return buildVlessURI(uuid, server, port, params, strVal(ob["tag"]))
 }
 
-func buildVlessURI(uuid, server string, port int, params url.Values) string {
+func buildVlessURI(uuid, server string, port int, params url.Values, name string) string {
 	hostPart := formatHostURI(server)
-	q := params.Encode()
+	q := strings.ReplaceAll(params.Encode(), "+", "%20")
+	base := fmt.Sprintf("vless://%s@%s:%d", url.PathEscape(uuid), hostPart, port)
 	if q != "" {
-		return fmt.Sprintf("vless://%s@%s:%d?%s", url.PathEscape(uuid), hostPart, port, q)
+		base += "?" + q
 	}
-	return fmt.Sprintf("vless://%s@%s:%d", url.PathEscape(uuid), hostPart, port)
+	if name != "" {
+		base += "#" + url.PathEscape(name)
+	}
+	return base
 }
 
-func httpGetText(ctx context.Context, targetURL, ua string, proxyFn func(*http.Request) (*url.URL, error)) (string, error) {
+func isBlockedPrivateIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		if v4[0] == 0 {
+			return true
+		}
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		if v4[0] == 255 && v4[1] == 255 && v4[2] == 255 && v4[3] == 255 {
+			return true
+		}
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func looksLikeNonCanonicalIPv4(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if strings.HasPrefix(p, "0x") {
+			if len(p) == 2 {
+				return false
+			}
+			for i := 2; i < len(p); i++ {
+				c := p[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLoopbackOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return isBlockedPrivateIP(ip)
+	}
+	return looksLikeNonCanonicalIPv4(h)
+}
+
+func canonicalProxyAddr(u *url.URL) string {
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5", "socks5h", "socks":
+			port = "1080"
+		default:
+			return ""
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func checkSafeSubscriptionControlAddr(address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if idx := strings.IndexByte(cleanHost, '%'); idx >= 0 {
+		cleanHost = cleanHost[:idx]
+	}
+	ip := net.ParseIP(cleanHost)
+	if ip == nil || isBlockedPrivateIP(ip) {
+		return fmt.Errorf("refused connection to private or loopback IP %s", host)
+	}
+	return nil
+}
+
+func safeSubscriptionDialContext(baseDialer *net.Dialer, resolver *net.Resolver) func(context.Context, string, string) (net.Conn, error) {
+	var d net.Dialer
+	if baseDialer != nil {
+		d = *baseDialer
+	} else {
+		d = net.Dialer{Timeout: 5 * time.Second}
+	}
+	if resolver != nil {
+		d.Resolver = resolver
+	}
+	if d.ControlContext != nil {
+		prev := d.ControlContext
+		d.ControlContext = func(ctx context.Context, network, address string, c syscall.RawConn) error {
+			if err := checkSafeSubscriptionControlAddr(address); err != nil {
+				return err
+			}
+			return prev(ctx, network, address, c)
+		}
+	} else {
+		prev := d.Control
+		d.Control = func(network, address string, c syscall.RawConn) error {
+			if err := checkSafeSubscriptionControlAddr(address); err != nil {
+				return err
+			}
+			if prev != nil {
+				return prev(network, address, c)
+			}
+			return nil
+		}
+	}
+	return func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if isLoopbackOrPrivateHost(host) {
+			return nil, fmt.Errorf("refused connection to private or loopback host %q", host)
+		}
+		return d.DialContext(dialCtx, network, addr)
+	}
+}
+
+func checkSubscriptionRedirect(req *http.Request, via []*http.Request, ua string) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	nextScheme := strings.ToLower(req.URL.Scheme)
+	if nextScheme != "http" && nextScheme != "https" {
+		return fmt.Errorf("redirect to unsupported scheme %q", req.URL.Scheme)
+	}
+	if len(via) > 0 {
+		prevScheme := strings.ToLower(via[len(via)-1].URL.Scheme)
+		if prevScheme == "https" && nextScheme == "http" {
+			return fmt.Errorf("refused HTTPS to HTTP redirect downgrade")
+		}
+	}
+	if !allowPrivateRedirects && isLoopbackOrPrivateHost(req.URL.Hostname()) {
+		return fmt.Errorf("refused redirect to private or loopback host %q", req.URL.Hostname())
+	}
+	req.Header.Set("User-Agent", ua)
+	return nil
+}
+
+func httpGetTextWithDNS(ctx context.Context, targetURL, ua string, proxyFn func(*http.Request) (*url.URL, error), dnsServer string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", err
+	}
+	if !allowPrivateRedirects && isLoopbackOrPrivateHost(req.URL.Hostname()) {
+		return "", fmt.Errorf("refused request to private or loopback host %q", req.URL.Hostname())
+	}
 	jar, _ := cookiejar.New(nil)
-	tr := &http.Transport{Proxy: proxyFn}
+	tr := &http.Transport{}
+	var proxyMu sync.Mutex
+	proxyAddrs := make(map[string]struct{})
+	if proxyFn != nil {
+		origProxy := proxyFn
+		tr.Proxy = func(r *http.Request) (*url.URL, error) {
+			pURL, err := origProxy(r)
+			if err == nil && pURL != nil {
+				if h := canonicalProxyAddr(pURL); h != "" {
+					proxyMu.Lock()
+					proxyAddrs[h] = struct{}{}
+					proxyMu.Unlock()
+				}
+			}
+			return pURL, err
+		}
+	}
+	var resolver *net.Resolver
+	if dnsServer != "" && proxyFn == nil {
+		resolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(dCtx context.Context, network, _ string) (net.Conn, error) {
+				if network == "" {
+					network = "udp"
+				}
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dCtx, network, dnsServer)
+			},
+		}
+	} else if proxyFn == nil && subscriptionDirectResolver != nil {
+		resolver = subscriptionDirectResolver
+	}
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second, Resolver: resolver}
+	if !allowPrivateRedirects {
+		safeDial := safeSubscriptionDialContext(baseDialer, resolver)
+		tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			if proxyFn != nil {
+				if h, p, err := net.SplitHostPort(addr); err == nil {
+					key := net.JoinHostPort(strings.ToLower(strings.Trim(h, "[]")), p)
+					proxyMu.Lock()
+					_, isProxy := proxyAddrs[key]
+					proxyMu.Unlock()
+					if isProxy {
+						return baseDialer.DialContext(dCtx, network, addr)
+					}
+				}
+			}
+			return safeDial(dCtx, network, addr)
+		}
+	} else if resolver != nil {
+		tr.DialContext = baseDialer.DialContext
+	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   7 * time.Second,
 		Jar:       jar,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			req.Header.Set("User-Agent", ua)
-			return nil
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			return checkSubscriptionRedirect(r, via, ua)
 		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return "", err
 	}
 	req.Header.Set("User-Agent", ua)
 	resp, err := client.Do(req)
@@ -1501,15 +2269,33 @@ func boolVal(v any) bool {
 }
 
 func intVal(v any, def int) int {
+	if v == nil {
+		return def
+	}
 	switch x := v.(type) {
 	case float64:
-		if int(x) > 0 {
-			return int(x)
+		if x != float64(int(x)) {
+			return 0
 		}
+		return int(x)
 	case int:
-		if x > 0 {
-			return x
+		return x
+	case int64:
+		return int(x)
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return int(n)
 		}
+		return 0
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return def
+		}
+		if n, err := strconv.Atoi(s); err == nil {
+			return n
+		}
+		return 0
 	}
-	return def
+	return 0
 }

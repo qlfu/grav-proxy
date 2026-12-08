@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
+	"github.com/qlfu/grav-proxy/internal/pac"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -19,8 +21,6 @@ const (
 	browserPACBackupFile = "browser-pac-backup.json"
 	proxyPacArgPrefix    = "--proxy-pac-url="
 )
-
-var gravPacArgRe = regexp.MustCompile(`(?i)(?:^|\s)--proxy-pac-url=(?:"http://127\.0\.0\.1:\d+/[^"]*"|http://127\.0\.0\.1:\d+/\S*)`)
 
 type BrowserPACShortcutBackup struct {
 	ShortcutPath string `json:"shortcutPath"`
@@ -31,11 +31,13 @@ type BrowserPACHandlerBackup struct {
 	ProgID  string `json:"progId"`
 	HadHKCU bool   `json:"hadHkcu"`
 	OrigCmd string `json:"origCmd"`
+	ValType uint32 `json:"valType,omitempty"`
 }
 
 type BrowserPACRunBackup struct {
 	ValueName string `json:"valueName"`
 	OrigCmd   string `json:"origCmd"`
+	ValType   uint32 `json:"valType,omitempty"`
 }
 
 type browserPACBackup struct {
@@ -50,6 +52,113 @@ type BrowserPACSummary struct {
 	Handlers   int  `json:"handlers"`
 	RunEntries int  `json:"runEntries"`
 	Active     bool `json:"active"`
+}
+
+type cmdToken struct {
+	raw      string
+	unquoted string
+}
+
+func tokenizeWindowsCmd(s string) []cmdToken {
+	var tokens []cmdToken
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		inQuotes := false
+		var buf strings.Builder
+		for i < n {
+			c := s[i]
+			if !inQuotes && (c == ' ' || c == '\t') {
+				break
+			}
+			if c == '\\' {
+				bsStart := i
+				for i < n && s[i] == '\\' {
+					i++
+				}
+				bsCount := i - bsStart
+				if i < n && s[i] == '"' {
+					for j := 0; j < bsCount/2; j++ {
+						buf.WriteByte('\\')
+					}
+					if bsCount%2 == 1 {
+						buf.WriteByte('"')
+					} else {
+						inQuotes = !inQuotes
+					}
+					i++
+				} else {
+					for j := 0; j < bsCount; j++ {
+						buf.WriteByte('\\')
+					}
+				}
+				continue
+			}
+			if c == '"' {
+				inQuotes = !inQuotes
+				i++
+				continue
+			}
+			buf.WriteByte(c)
+			i++
+		}
+		tokens = append(tokens, cmdToken{
+			raw:      s[start:i],
+			unquoted: buf.String(),
+		})
+	}
+	return tokens
+}
+
+func pacURLPort(raw string) int {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func isGravProxyPacArgForPort(unquoted string, pacPort int) bool {
+	if len(unquoted) <= len(proxyPacArgPrefix) {
+		return false
+	}
+	if !strings.EqualFold(unquoted[:len(proxyPacArgPrefix)], proxyPacArgPrefix) {
+		return false
+	}
+	return pac.IsOurPACURL(unquoted[len(proxyPacArgPrefix):], pacPort)
+}
+
+func isGravProxyPacArg(unquoted string) bool {
+	return isGravProxyPacArgForPort(unquoted, 0)
+}
+
+func formatProxyPacFlag(pacURL string) string {
+	u := strings.TrimSpace(pacURL)
+	if strings.ContainsAny(u, " \t\"") {
+		return proxyPacArgPrefix + `"` + strings.ReplaceAll(u, `"`, `\"`) + `"`
+	}
+	return proxyPacArgPrefix + u
+}
+
+func hasExpectedPacFlag(cmdOrArgs, pacURL string) bool {
+	want := proxyPacArgPrefix + strings.TrimSpace(pacURL)
+	for _, tok := range tokenizeWindowsCmd(cmdOrArgs) {
+		if strings.EqualFold(tok.unquoted, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSupportedBrowserExe(targetPath string) bool {
@@ -71,82 +180,109 @@ func isSupportedBrowserExe(targetPath string) bool {
 }
 
 func extractExeFromCommand(cmd string) string {
-	s := strings.TrimSpace(cmd)
-	if s == "" {
+	tokens := tokenizeWindowsCmd(cmd)
+	if len(tokens) == 0 {
 		return ""
 	}
-	if strings.HasPrefix(s, `"`) {
-		if end := strings.Index(s[1:], `"`); end >= 0 {
-			return s[1 : 1+end]
+	return tokens[0].unquoted
+}
+
+func hasGravProxyPacArg(s string) bool {
+	for _, tok := range tokenizeWindowsCmd(s) {
+		if isGravProxyPacArg(tok.unquoted) {
+			return true
 		}
-		return strings.Trim(s, `"`)
 	}
-	if sp := strings.IndexAny(s, " \t"); sp >= 0 {
-		return s[:sp]
+	return false
+}
+
+func buildHandlerBackup(progID, cmd string, valType uint32, hadHKCU bool, hklmCmd string) BrowserPACHandlerBackup {
+	stripped := stripProxyPacArg(cmd)
+	bakHadHKCU := hadHKCU
+	orig := ""
+	if hadHKCU {
+		orig = stripped
+		if hasGravProxyPacArg(cmd) && cmd != stripped && strings.TrimSpace(hklmCmd) != "" &&
+			strings.EqualFold(strings.TrimSpace(stripped), strings.TrimSpace(hklmCmd)) {
+			bakHadHKCU = false
+			orig = ""
+		}
 	}
-	return s
+	return BrowserPACHandlerBackup{
+		ProgID:  progID,
+		HadHKCU: bakHadHKCU,
+		OrigCmd: orig,
+		ValType: valType,
+	}
+}
+
+func buildRunBackup(valueName, rawCmd string, valType uint32) BrowserPACRunBackup {
+	return BrowserPACRunBackup{
+		ValueName: valueName,
+		OrigCmd:   stripProxyPacArg(rawCmd),
+		ValType:   valType,
+	}
 }
 
 func stripProxyPacArg(s string) string {
-	cleaned := gravPacArgRe.ReplaceAllString(s, " ")
-	return strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
+	tokens := tokenizeWindowsCmd(s)
+	if len(tokens) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if isGravProxyPacArg(tok.unquoted) {
+			continue
+		}
+		kept = append(kept, tok.raw)
+	}
+	return strings.Join(kept, " ")
+}
+
+func insertPacFlagInTokens(tokens []cmdToken, pacURL string) []string {
+	flag := formatProxyPacFlag(pacURL)
+	pacPort := pacURLPort(pacURL)
+	cleaned := make([]cmdToken, 0, len(tokens))
+	for _, tok := range tokens {
+		if isGravProxyPacArgForPort(tok.unquoted, pacPort) {
+			continue
+		}
+		cleaned = append(cleaned, tok)
+	}
+
+	insertAt := len(cleaned)
+	for i, tok := range cleaned {
+		low := strings.ToLower(tok.unquoted)
+		if low == "--single-argument" || low == "--" || low == "%1" {
+			insertAt = i
+			break
+		}
+	}
+
+	out := make([]string, 0, len(cleaned)+1)
+	for i := 0; i < insertAt; i++ {
+		out = append(out, cleaned[i].raw)
+	}
+	out = append(out, flag)
+	for i := insertAt; i < len(cleaned); i++ {
+		out = append(out, cleaned[i].raw)
+	}
+	return out
 }
 
 func upsertProxyPacArg(args, pacURL string) string {
-	flag := proxyPacArgPrefix + strings.TrimSpace(pacURL)
-	base := stripProxyPacArg(args)
-	if base == "" {
-		return flag
-	}
-	low := strings.ToLower(base)
-	if idx := strings.Index(low, "--single-argument"); idx >= 0 {
-		before := strings.TrimSpace(base[:idx])
-		after := strings.TrimSpace(base[idx:])
-		if before == "" {
-			return flag + " " + after
-		}
-		return before + " " + flag + " " + after
-	}
-	return base + " " + flag
+	tokens := tokenizeWindowsCmd(args)
+	return strings.Join(insertPacFlagInTokens(tokens, pacURL), " ")
 }
 
 func upsertCommandPacArg(cmd, pacURL string) string {
-	trimmed := strings.TrimSpace(cmd)
-	if trimmed == "" {
+	tokens := tokenizeWindowsCmd(cmd)
+	if len(tokens) == 0 {
 		return ""
 	}
-	var exePart, rest string
-	if strings.HasPrefix(trimmed, `"`) {
-		if end := strings.Index(trimmed[1:], `"`); end >= 0 {
-			exePart = trimmed[:end+2]
-			rest = strings.TrimSpace(trimmed[end+2:])
-		} else {
-			exePart = trimmed
-		}
-	} else if sp := strings.IndexAny(trimmed, " \t"); sp >= 0 {
-		exePart = trimmed[:sp]
-		rest = strings.TrimSpace(trimmed[sp+1:])
-	} else {
-		exePart = trimmed
-	}
-
-	flag := proxyPacArgPrefix + strings.TrimSpace(pacURL)
-	rest = stripProxyPacArg(rest)
-	if rest == "" {
-		return exePart + " " + flag
-	}
-	low := strings.ToLower(rest)
-	for _, marker := range []string{"--single-argument", `"%1"`, "%1", "--"} {
-		if idx := strings.Index(low, marker); idx >= 0 {
-			before := strings.TrimSpace(rest[:idx])
-			after := strings.TrimSpace(rest[idx:])
-			if before == "" {
-				return exePart + " " + flag + " " + after
-			}
-			return exePart + " " + before + " " + flag + " " + after
-		}
-	}
-	return exePart + " " + rest + " " + flag
+	exePart := tokens[0].raw
+	argParts := insertPacFlagInTokens(tokens[1:], pacURL)
+	return exePart + " " + strings.Join(argParts, " ")
 }
 
 func isFileWritable(path string) bool {
@@ -237,6 +373,9 @@ func loadBrowserPACBackup(dataDir string) (browserPACBackup, error) {
 }
 
 func saveBrowserPACBackup(dataDir string, b browserPACBackup) error {
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return err
+	}
 	raw, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
@@ -249,6 +388,25 @@ func ApplyBrowserPACFlags(dataDir, pacURL string) (BrowserPACSummary, error) {
 }
 
 func applyBrowserPACFlagsIn(dataDir, pacURL string, touchRegistry bool, extraShortcutDirs []string) (BrowserPACSummary, error) {
+	return applyBrowserPACFlagsWith(dataDir, pacURL, touchRegistry, extraShortcutDirs, withWScriptShell)
+}
+
+func applyBrowserPACFlagsWith(
+	dataDir, pacURL string,
+	touchRegistry bool,
+	extraShortcutDirs []string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+) (BrowserPACSummary, error) {
+	return applyBrowserPACFlagsWithReg(dataDir, pacURL, touchRegistry, extraShortcutDirs, wscriptFn, defaultRegStore)
+}
+
+func applyBrowserPACFlagsWithReg(
+	dataDir, pacURL string,
+	touchRegistry bool,
+	extraShortcutDirs []string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+	reg regStore,
+) (BrowserPACSummary, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return BrowserPACSummary{}, fmt.Errorf("dataDir is empty")
 	}
@@ -274,92 +432,115 @@ func applyBrowserPACFlagsIn(dataDir, pacURL string, touchRegistry bool, extraSho
 		lnkPaths = collectBrowserShortcuts()
 	}
 
-	patchedShortcuts := 0
-	_ = withWScriptShell(func(wshell *ole.IDispatch) error {
-		for _, lnkPath := range lnkPaths {
-			if !isFileWritable(lnkPath) {
-				continue
-			}
-			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", lnkPath)
-			if err != nil {
-				continue
-			}
-			sc := scVar.ToIDispatch()
-			target := oleStrProp(sc, "TargetPath")
-			if !isSupportedBrowserExe(target) {
+	type shortcutPlan struct {
+		key      string
+		path     string
+		curArgs  string
+		newArgs  string
+		addedNew bool
+	}
+	var scPlans []shortcutPlan
+	var errs []error
+	if len(lnkPaths) > 0 {
+		if scanErr := wscriptFn(func(wshell *ole.IDispatch) error {
+			for _, lnkPath := range lnkPaths {
+				if !isFileWritable(lnkPath) {
+					continue
+				}
+				scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", lnkPath)
+				if err != nil {
+					continue
+				}
+				sc := scVar.ToIDispatch()
+				if sc == nil {
+					_ = scVar.Clear()
+					continue
+				}
+				target := oleStrProp(sc, "TargetPath")
+				if !isSupportedBrowserExe(target) {
+					sc.Release()
+					continue
+				}
+				args := oleStrProp(sc, "Arguments")
 				sc.Release()
-				continue
-			}
-			args := oleStrProp(sc, "Arguments")
-			key := strings.ToLower(filepath.Clean(lnkPath))
-			if _, exists := scMap[key]; !exists {
-				scMap[key] = BrowserPACShortcutBackup{
-					ShortcutPath: lnkPath,
-					Arguments:    stripProxyPacArg(args),
-				}
-			}
-			newArgs := upsertProxyPacArg(args, pacURL)
-			if newArgs != args {
-				_, _ = oleutil.PutProperty(sc, "Arguments", newArgs)
-				if _, saveErr := oleutil.CallMethod(sc, "Save"); saveErr == nil {
-					patchedShortcuts++
-				}
-			} else {
-				patchedShortcuts++
-			}
-			sc.Release()
-		}
-		return nil
-	})
 
-	bak.Shortcuts = make([]BrowserPACShortcutBackup, 0, len(scMap))
-	for _, s := range scMap {
-		bak.Shortcuts = append(bak.Shortcuts, s)
+				key := strings.ToLower(filepath.Clean(lnkPath))
+				addedNew := false
+				if _, exists := scMap[key]; !exists {
+					scMap[key] = BrowserPACShortcutBackup{
+						ShortcutPath: lnkPath,
+						Arguments:    stripProxyPacArg(args),
+					}
+					addedNew = true
+				}
+				scPlans = append(scPlans, shortcutPlan{
+					key:      key,
+					path:     lnkPath,
+					curArgs:  args,
+					newArgs:  upsertProxyPacArg(args, pacURL),
+					addedNew: addedNew,
+				})
+			}
+			return nil
+		}); scanErr != nil {
+			errs = append(errs, fmt.Errorf("scan browser shortcuts: %w", scanErr))
+		}
 	}
 
-	patchedHandlers := 0
-	patchedRuns := 0
+	type handlerPlan struct {
+		key      string
+		progID   string
+		newCmd   string
+		valType  uint32
+		addedNew bool
+	}
+	type runPlan struct {
+		key       string
+		valueName string
+		newCmd    string
+		valType   uint32
+		addedNew  bool
+	}
+	hMap := make(map[string]BrowserPACHandlerBackup, len(bak.Handlers))
+	for _, h := range bak.Handlers {
+		hMap[strings.ToLower(h.ProgID)] = h
+	}
+	rMap := make(map[string]BrowserPACRunBackup, len(bak.RunEntries))
+	for _, r := range bak.RunEntries {
+		rMap[strings.ToLower(r.ValueName)] = r
+	}
+
+	var hPlans []handlerPlan
+	var rPlans []runPlan
 	if touchRegistry {
-		hMap := make(map[string]BrowserPACHandlerBackup, len(bak.Handlers))
-		for _, h := range bak.Handlers {
-			hMap[strings.ToLower(h.ProgID)] = h
-		}
-		for _, progID := range discoverChromiumProgIDs() {
-			cmd, hadHKCU := readProgIDCommand(progID)
+		for _, progID := range discoverChromiumProgIDsWith(reg) {
+			cmd, valType, hadHKCU := readProgIDCommandWith(reg, progID)
 			if cmd == "" || !isSupportedBrowserExe(extractExeFromCommand(cmd)) {
 				continue
 			}
 			key := strings.ToLower(progID)
+			addedNew := false
 			if _, exists := hMap[key]; !exists {
-				orig := ""
+				hklmCmd := ""
 				if hadHKCU {
-					orig = cmd
+					hklmCmd, _, _ = readProgIDCommandFromWith(reg, registry.LOCAL_MACHINE, progID)
 				}
-				hMap[key] = BrowserPACHandlerBackup{
-					ProgID:  progID,
-					HadHKCU: hadHKCU,
-					OrigCmd: orig,
-				}
+				hMap[key] = buildHandlerBackup(progID, cmd, valType, hadHKCU, hklmCmd)
+				addedNew = true
 			}
-			newCmd := upsertCommandPacArg(cmd, pacURL)
-			if err := writeHKCUProgIDCommand(progID, newCmd); err == nil {
-				patchedHandlers++
-			}
-		}
-		bak.Handlers = make([]BrowserPACHandlerBackup, 0, len(hMap))
-		for _, h := range hMap {
-			bak.Handlers = append(bak.Handlers, h)
+			hPlans = append(hPlans, handlerPlan{
+				key:      key,
+				progID:   progID,
+				newCmd:   upsertCommandPacArg(cmd, pacURL),
+				valType:  valType,
+				addedNew: addedNew,
+			})
 		}
 
-		rMap := make(map[string]BrowserPACRunBackup, len(bak.RunEntries))
-		for _, r := range bak.RunEntries {
-			rMap[strings.ToLower(r.ValueName)] = r
-		}
-		if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE|registry.SET_VALUE); err == nil {
-			defer k.Close()
+		if k, err := reg.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE); err == nil {
 			if valNames, err := k.ReadValueNames(-1); err == nil {
 				for _, vn := range valNames {
-					rawCmd, _, err := k.GetStringValue(vn)
+					rawCmd, valType, err := k.GetStringValue(vn)
 					if err != nil || strings.TrimSpace(rawCmd) == "" {
 						continue
 					}
@@ -368,18 +549,32 @@ func applyBrowserPACFlagsIn(dataDir, pacURL string, touchRegistry bool, extraSho
 						continue
 					}
 					key := strings.ToLower(vn)
+					addedNew := false
 					if _, exists := rMap[key]; !exists {
-						rMap[key] = BrowserPACRunBackup{
-							ValueName: vn,
-							OrigCmd:   rawCmd,
-						}
+						rMap[key] = buildRunBackup(vn, rawCmd, valType)
+						addedNew = true
 					}
-					newCmd := upsertCommandPacArg(rawCmd, pacURL)
-					if err := k.SetStringValue(vn, newCmd); err == nil {
-						patchedRuns++
-					}
+					rPlans = append(rPlans, runPlan{
+						key:       key,
+						valueName: vn,
+						newCmd:    upsertCommandPacArg(rawCmd, pacURL),
+						valType:   valType,
+						addedNew:  addedNew,
+					})
 				}
 			}
+			_ = k.Close()
+		}
+	}
+
+	syncBackupSlices := func() {
+		bak.Shortcuts = make([]BrowserPACShortcutBackup, 0, len(scMap))
+		for _, s := range scMap {
+			bak.Shortcuts = append(bak.Shortcuts, s)
+		}
+		bak.Handlers = make([]BrowserPACHandlerBackup, 0, len(hMap))
+		for _, h := range hMap {
+			bak.Handlers = append(bak.Handlers, h)
 		}
 		bak.RunEntries = make([]BrowserPACRunBackup, 0, len(rMap))
 		for _, r := range rMap {
@@ -387,18 +582,123 @@ func applyBrowserPACFlagsIn(dataDir, pacURL string, touchRegistry bool, extraSho
 		}
 	}
 
+	syncBackupSlices()
 	if err := saveBrowserPACBackup(dataDir, bak); err != nil {
 		return BrowserPACSummary{}, err
 	}
-	return BrowserPACSummary{
+
+	backupDirty := false
+	patchedShortcuts := 0
+	if len(scPlans) > 0 {
+		patchedKeys := make(map[string]bool, len(scPlans))
+		scErr := wscriptFn(func(wshell *ole.IDispatch) error {
+			for _, p := range scPlans {
+				if p.newArgs == p.curArgs {
+					patchedShortcuts++
+					patchedKeys[p.key] = true
+					continue
+				}
+				scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", p.path)
+				if err != nil {
+					continue
+				}
+				sc := scVar.ToIDispatch()
+				if sc == nil {
+					_ = scVar.Clear()
+					continue
+				}
+				_, putErr := oleutil.PutProperty(sc, "Arguments", p.newArgs)
+				var saveErr error
+				if putErr == nil {
+					_, saveErr = oleutil.CallMethod(sc, "Save")
+				}
+				sc.Release()
+				if putErr == nil && saveErr == nil {
+					patchedShortcuts++
+					patchedKeys[p.key] = true
+				}
+			}
+			return nil
+		})
+		if scErr != nil {
+			errs = append(errs, fmt.Errorf("patch browser shortcuts: %w", scErr))
+		}
+		for _, p := range scPlans {
+			if p.addedNew && !patchedKeys[p.key] {
+				delete(scMap, p.key)
+				backupDirty = true
+			}
+		}
+	}
+
+	patchedHandlers := 0
+	for _, p := range hPlans {
+		if err := writeHKCUProgIDCommandWith(reg, p.progID, p.newCmd, p.valType); err == nil {
+			patchedHandlers++
+		} else {
+			errs = append(errs, fmt.Errorf("patch browser handler %s: %w", p.progID, err))
+			if p.addedNew {
+				delete(hMap, p.key)
+				backupDirty = true
+			}
+		}
+	}
+
+	patchedRuns := 0
+	if len(rPlans) > 0 {
+		if k, err := reg.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE); err == nil {
+			for _, p := range rPlans {
+				if err := setRegKeyStringValue(k, p.valueName, p.newCmd, p.valType); err == nil {
+					patchedRuns++
+				} else {
+					errs = append(errs, fmt.Errorf("patch browser run entry %s: %w", p.valueName, err))
+					if p.addedNew {
+						delete(rMap, p.key)
+						backupDirty = true
+					}
+				}
+			}
+			_ = k.Close()
+		} else {
+			errs = append(errs, fmt.Errorf("open browser run registry key: %w", err))
+			for _, p := range rPlans {
+				if p.addedNew {
+					delete(rMap, p.key)
+					backupDirty = true
+				}
+			}
+		}
+	}
+
+	if backupDirty {
+		syncBackupSlices()
+		if err := saveBrowserPACBackup(dataDir, bak); err != nil {
+			errs = append(errs, err)
+			return BrowserPACSummary{}, errors.Join(errs...)
+		}
+	}
+
+	sum := BrowserPACSummary{
 		Shortcuts:  patchedShortcuts,
 		Handlers:   patchedHandlers,
 		RunEntries: patchedRuns,
 		Active:     patchedShortcuts > 0 || patchedHandlers > 0 || patchedRuns > 0,
-	}, nil
+	}
+	if len(errs) > 0 {
+		return sum, errors.Join(errs...)
+	}
+	return sum, nil
 }
 
 func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
+	return restoreBrowserPACFlagsWith(dataDir, withWScriptShell, defaultRegStore)
+}
+
+func restoreBrowserPACFlagsWith(
+	dataDir string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+	reg regStore,
+) (BrowserPACSummary, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return BrowserPACSummary{}, nil
 	}
@@ -421,7 +721,7 @@ func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 	var remShortcuts []BrowserPACShortcutBackup
 	if len(bak.Shortcuts) > 0 {
 		restoredIdx := make(map[int]bool, len(bak.Shortcuts))
-		wErr := withWScriptShell(func(wshell *ole.IDispatch) error {
+		wErr := wscriptFn(func(wshell *ole.IDispatch) error {
 			for i, s := range bak.Shortcuts {
 				if _, statErr := os.Stat(s.ShortcutPath); os.IsNotExist(statErr) {
 					restoredIdx[i] = true
@@ -437,9 +737,21 @@ func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 					continue
 				}
 				sc := scVar.ToIDispatch()
-				_, _ = oleutil.PutProperty(sc, "Arguments", s.Arguments)
-				_, saveErr := oleutil.CallMethod(sc, "Save")
+				if sc == nil {
+					_ = scVar.Clear()
+					recordErr(fmt.Errorf("nil IDispatch for shortcut: %s", s.ShortcutPath))
+					continue
+				}
+				_, putErr := oleutil.PutProperty(sc, "Arguments", s.Arguments)
+				var saveErr error
+				if putErr == nil {
+					_, saveErr = oleutil.CallMethod(sc, "Save")
+				}
 				sc.Release()
+				if putErr != nil {
+					recordErr(putErr)
+					continue
+				}
 				if saveErr != nil {
 					recordErr(saveErr)
 					continue
@@ -460,14 +772,14 @@ func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 	var remHandlers []BrowserPACHandlerBackup
 	for _, h := range bak.Handlers {
 		if h.HadHKCU {
-			if err := writeHKCUProgIDCommand(h.ProgID, h.OrigCmd); err == nil {
+			if err := writeHKCUProgIDCommandWith(reg, h.ProgID, h.OrigCmd, h.ValType); err == nil {
 				sum.Handlers++
 			} else {
 				recordErr(err)
 				remHandlers = append(remHandlers, h)
 			}
 		} else {
-			if err := deleteHKCUProgIDCommand(h.ProgID); err == nil {
+			if err := deleteHKCUProgIDCommandWith(reg, h.ProgID); err == nil {
 				sum.Handlers++
 			} else {
 				recordErr(err)
@@ -478,13 +790,13 @@ func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 
 	var remRuns []BrowserPACRunBackup
 	if len(bak.RunEntries) > 0 {
-		k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+		k, err := reg.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
 		if err != nil {
 			recordErr(err)
 			remRuns = append(remRuns, bak.RunEntries...)
 		} else {
 			for _, r := range bak.RunEntries {
-				if err := k.SetStringValue(r.ValueName, r.OrigCmd); err == nil {
+				if err := setRegKeyStringValue(k, r.ValueName, r.OrigCmd, r.ValType); err == nil {
 					sum.RunEntries++
 				} else {
 					recordErr(err)
@@ -528,7 +840,7 @@ func QueryBrowserPACState(dataDir string) BrowserPACSummary {
 	}
 }
 
-func discoverChromiumProgIDs() []string {
+func discoverChromiumProgIDsWith(reg regStore) []string {
 	candidates := []string{
 		"ChromeHTML",
 		"MSEdgeHTM",
@@ -537,11 +849,16 @@ func discoverChromiumProgIDs() []string {
 		"OperaStable",
 		"YandexHTML",
 	}
-	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice`, registry.QUERY_VALUE); err == nil {
-		if p, _, err := k.GetStringValue("ProgId"); err == nil && strings.TrimSpace(p) != "" {
-			candidates = append(candidates, strings.TrimSpace(p))
+	for _, assocPath := range []string{
+		`Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice`,
+		`Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice`,
+	} {
+		if k, err := reg.OpenKey(registry.CURRENT_USER, assocPath, registry.QUERY_VALUE); err == nil {
+			if p, _, err := k.GetStringValue("ProgId"); err == nil && strings.TrimSpace(p) != "" {
+				candidates = append(candidates, strings.TrimSpace(p))
+			}
+			_ = k.Close()
 		}
-		_ = k.Close()
 	}
 	seen := make(map[string]struct{}, len(candidates))
 	out := make([]string, 0, len(candidates))
@@ -556,47 +873,90 @@ func discoverChromiumProgIDs() []string {
 	return out
 }
 
-func readProgIDCommand(progID string) (cmd string, hadHKCU bool) {
-	sub := fmt.Sprintf(`Software\Classes\%s\shell\open\command`, progID)
-	if k, err := registry.OpenKey(registry.CURRENT_USER, sub, registry.QUERY_VALUE); err == nil {
-		v, _, gErr := k.GetStringValue("")
-		_ = k.Close()
-		if gErr == nil && strings.TrimSpace(v) != "" {
-			return v, true
-		}
+func setRegKeyStringValue(k regKey, name, val string, valType uint32) error {
+	if valType == registry.EXPAND_SZ {
+		return k.SetExpandStringValue(name, val)
 	}
-	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, sub, registry.QUERY_VALUE); err == nil {
-		v, _, gErr := k.GetStringValue("")
-		_ = k.Close()
-		if gErr == nil && strings.TrimSpace(v) != "" {
-			return v, false
-		}
-	}
-	return "", false
+	return k.SetStringValue(name, val)
 }
 
-func writeHKCUProgIDCommand(progID, cmd string) error {
+func readProgIDCommandFromWith(reg regStore, root registry.Key, progID string) (cmd string, valType uint32, ok bool) {
 	sub := fmt.Sprintf(`Software\Classes\%s\shell\open\command`, progID)
-	k, _, err := registry.CreateKey(registry.CURRENT_USER, sub, registry.SET_VALUE)
+	k, err := reg.OpenKey(root, sub, registry.QUERY_VALUE)
+	if err != nil {
+		return "", 0, false
+	}
+	v, vt, gErr := k.GetStringValue("")
+	_ = k.Close()
+	if gErr == nil && strings.TrimSpace(v) != "" {
+		return v, vt, true
+	}
+	return "", 0, false
+}
+
+func readProgIDCommandWith(reg regStore, progID string) (cmd string, valType uint32, hadHKCU bool) {
+	if v, vt, ok := readProgIDCommandFromWith(reg, registry.CURRENT_USER, progID); ok {
+		return v, vt, true
+	}
+	if v, vt, ok := readProgIDCommandFromWith(reg, registry.LOCAL_MACHINE, progID); ok {
+		return v, vt, false
+	}
+	return "", 0, false
+}
+
+func writeHKCUProgIDCommandWith(reg regStore, progID, cmd string, valType uint32) error {
+	sub := fmt.Sprintf(`Software\Classes\%s\shell\open\command`, progID)
+	k, _, err := reg.CreateKey(registry.CURRENT_USER, sub, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-	return k.SetStringValue("", cmd)
+	return setRegKeyStringValue(k, "", cmd, valType)
 }
 
-func deleteHKCUProgIDCommand(progID string) error {
+func deleteKeyIfEmptyWith(reg regStore, root registry.Key, subKey string) {
+	k, err := reg.OpenKey(root, subKey, registry.QUERY_VALUE|registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return
+	}
+	subCount, valCount, err := k.StatCounts()
+	_ = k.Close()
+	if err != nil {
+		return
+	}
+	if subCount == 0 && valCount == 0 {
+		_ = reg.DeleteKey(root, subKey)
+	}
+}
+
+func deleteHKCUProgIDCommandWith(reg regStore, progID string) error {
 	base := fmt.Sprintf(`Software\Classes\%s`, progID)
 	cmdSub := base + `\shell\open\command`
-	if err := registry.DeleteKey(registry.CURRENT_USER, cmdSub); err != nil && !errors.Is(err, registry.ErrNotExist) {
-		return err
+	k, err := reg.OpenKey(registry.CURRENT_USER, cmdSub, registry.QUERY_VALUE|registry.SET_VALUE|registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		if !errors.Is(err, registry.ErrNotExist) {
+			return err
+		}
+	} else {
+		delErr := k.DeleteValue("")
+		if delErr != nil && !errors.Is(delErr, registry.ErrNotExist) {
+			_ = k.Close()
+			return delErr
+		}
+		subCount, valCount, statErr := k.StatCounts()
+		_ = k.Close()
+		if statErr == nil && subCount == 0 && valCount == 0 {
+			if err := reg.DeleteKey(registry.CURRENT_USER, cmdSub); err != nil && !errors.Is(err, registry.ErrNotExist) {
+				return err
+			}
+		}
 	}
 	for _, sub := range []string{
 		base + `\shell\open`,
 		base + `\shell`,
 		base,
 	} {
-		_ = registry.DeleteKey(registry.CURRENT_USER, sub)
+		deleteKeyIfEmptyWith(reg, registry.CURRENT_USER, sub)
 	}
 	return nil
 }
@@ -621,7 +981,28 @@ func IsAnyProcessRunning(names ...string) bool {
 }
 
 func IsAnyChromiumBrowserRunning() bool {
-	return IsAnyProcessRunning("chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "gemini.exe")
+	return isAnyChromiumBrowserRunningWith(enumProcesses, queryProcessImagePath)
+}
+
+func isAnyChromiumBrowserRunningWith(
+	enumFn func(func(pid, parentPID uint32, exeLower string) bool) bool,
+	queryPathFn func(uint32) string,
+) bool {
+	found := false
+	enumFn(func(pid, _ uint32, exe string) bool {
+		switch exe {
+		case "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe", "chromium.exe", "gemini.exe", "geminiapplauncher.exe":
+			found = true
+			return false
+		case "browser.exe", "launcher.exe":
+			if pid != 0 && isSupportedBrowserExe(queryPathFn(pid)) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func BrowserPACTrackedShortcuts(dataDir string) []string {
@@ -639,23 +1020,75 @@ func BrowserPACTrackedShortcuts(dataDir string) []string {
 }
 
 func BrowserPACNeedsReapply(dataDir, pacURL string) bool {
+	return browserPACNeedsReapplyWith(dataDir, pacURL, withWScriptShell, defaultRegStore)
+}
+
+func browserPACNeedsReapplyWith(
+	dataDir, pacURL string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+	reg regStore,
+) bool {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(pacURL) == "" {
 		return false
 	}
 	bak, err := loadBrowserPACBackup(dataDir)
-	if err != nil || (len(bak.Shortcuts) == 0 && len(bak.RunEntries) == 0) {
+	if err != nil || (len(bak.Shortcuts) == 0 && len(bak.Handlers) == 0 && len(bak.RunEntries) == 0) {
 		return false
 	}
+	if !strings.EqualFold(strings.TrimSpace(bak.PACURL), strings.TrimSpace(pacURL)) {
+		return true
+	}
 	if len(bak.RunEntries) > 0 {
-		if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE); err == nil {
+		if k, err := reg.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE); err == nil {
 			defer k.Close()
 			for _, r := range bak.RunEntries {
 				if v, _, err := k.GetStringValue(r.ValueName); err == nil {
-					if !strings.Contains(strings.ToLower(v), strings.ToLower(proxyPacArgPrefix+pacURL)) {
+					if !hasExpectedPacFlag(v, pacURL) {
 						return true
 					}
 				}
 			}
+		}
+	}
+	for _, h := range bak.Handlers {
+		sub := fmt.Sprintf(`Software\Classes\%s\shell\open\command`, h.ProgID)
+		k, err := reg.OpenKey(registry.CURRENT_USER, sub, registry.QUERY_VALUE)
+		if err != nil {
+			return true
+		}
+		v, _, gErr := k.GetStringValue("")
+		_ = k.Close()
+		if gErr != nil || !hasExpectedPacFlag(v, pacURL) {
+			return true
+		}
+	}
+	if len(bak.Shortcuts) > 0 {
+		needsShortcut := false
+		_ = wscriptFn(func(wshell *ole.IDispatch) error {
+			for _, s := range bak.Shortcuts {
+				if _, statErr := os.Stat(s.ShortcutPath); os.IsNotExist(statErr) {
+					continue
+				}
+				scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", s.ShortcutPath)
+				if err != nil {
+					continue
+				}
+				sc := scVar.ToIDispatch()
+				if sc == nil {
+					_ = scVar.Clear()
+					continue
+				}
+				args := oleStrProp(sc, "Arguments")
+				sc.Release()
+				if !hasExpectedPacFlag(args, pacURL) {
+					needsShortcut = true
+					return nil
+				}
+			}
+			return nil
+		})
+		if needsShortcut {
+			return true
 		}
 	}
 	return false

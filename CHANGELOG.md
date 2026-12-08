@@ -2,6 +2,22 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.3.1` — Аудит безопасности, усиление автообновителя, TUN VPN, стабильности и UI
+
+- **Безопасность автообновителя, elevated-путей, control-API и автозапуска (`internal/updater`, `internal/pac`, `internal/patcher`, `app.go`, `SECURITY.md`, `.github/workflows/release.yml`)**:
+  - Автообновитель переведён в режим fail-closed: строгий HTTPS allowlist доменов и путей GitHub (порт 443, запрет non-ASCII, userinfo, path traversal и CDN как начального URL), проверка каждого шага редиректов (блокировка downgrade `HTTPS → HTTP`, лимит 10), лимит размера `256 MiB`, обязательная верификация `SHA-256` (`digest` API, `GravProxy.exe.sha256` / `SHA256SUMS.txt` или fallback из release notes при отсутствии checksum-ассетов) и заголовка `PE/EXE` перед заменой бинарника, перепроверка и откат вторичных копий без TOCTOU.
+  - Закрыты elevated LPE/TOCTOU-векторы: рестарт обновлённого бинарника вне `Program Files` и перезапуск Happ GUI из elevated-режима выполняются строго через де-элевацию (`StartProcessDeElevated`); handle-based ACL (`CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT)` + `SetSecurityInfo`), строгая проверка `IsAdminProtectedPath` (`DRIVE_FIXED` + `FILE_PERSISTENT_ACLS` + `\Device\Harddisk*` + запрет корня тома), защита от Over-The-Shoulder UAC, изоляция elevated `CleanupStalePartFiles` в `.staging`, запрет `MOVEFILE_DELAY_UNTIL_REBOOT` и `Remove-Item -Recurse` на пользовательских каталогах.
+  - Токен локального HTTP control-API усилен до 256 бит (32 байта CSPRNG, 64 hex-символа) с блокировкой `LockFileEx` от split-brain; в режиме **VPN (TUN)** копия бинарника устанавливается в `%ProgramFiles%\GravProxy\GravProxy.exe` с DACL только для администраторов/SYSTEM и запускается через XML-задачу Планировщика заданий (`GravProxyTray`, `LogonTrigger` текущего пользователя, `InteractiveToken`, `RunLevel: HighestAvailable`).
+  - CI-сборка фронтенда переведена на строгий `npm ci` с запуском JS-тестов (`node --test`) и явной проверкой `$LASTEXITCODE`.
+- **Надёжность движка, TUN VPN, трея, парсеров и тестов (`internal/engine`, `internal/tray`, `internal/happ`, `internal/config`, `app.go`, `main.go`)**:
+  - В TUN и пробах `sing-box` прямой DNS переведён с захардкоженного `77.88.8.8:53` на системный `local-dns` (`type: "local"`), добавлен кэш валидации `.srs` (`IsValidSRSFile`), динамическая привязка физического NIC для Xray (`RegisterDialerController` + переподключение TUN при смене адаптера без бана узла), защита от паники `xray-core` на невалидном IDNA/UTF-8 в XHTTP и закрытие гонки глобального `internet.dnsClient`.
+  - Усилены `SmartDNSRelay` (обработка `NOERROR`/NODATA, очистка кэша при смене `deadIPs`), `ResolveIPv4BypassTUN` (параллельный опрос DNS), `Тест 68с` (TTL-защита `MergeStabilityCache`, обработка ошибок чтения), парсер `happ.go` (JSON-экранированные `vless://`, `.ini` `key=vless://`, Happy Eyeballs через `Dialer.Control`).
+  - В трее: отменяемый семафор `recoverSem` для `/_ctl/*`, проброс `stopCtx` в `StartWithOptionsContext`, немедленное восстановление System PAC в `WM_ENDSESSION` и корректное восстановление корпоративного PAC при активном `PROXY_TYPE_PROXY`, `ChangeWindowMessageFilterEx` для `TaskbarCreated` в elevated-режиме, синхронизация `Shell_NotifyIconW` (`trayIconMu`) и полная изоляция юнит-тестов (без записи в `HKCU`, живых портов и DNS).
+- **Исправления интерфейса установщика (`frontend/`)**:
+  - Синхронизирован парсер источников `frontend/src/sources.js` с `happ.go` (корректная обработка `;` внутри XHTTP `extra`/фрагментов/паролей и `isDirectEndpointInput`), сохранение закреплённого узла при переключении вкладок `VLESS ↔ SmartDNS`, проверки результатов `RunConnectivityTest`/`DownloadAndApplyUpdate`, контраст `--danger-text` по WCAG AA (`5.73:1`), сохранение `localStorage['gravproxy.pacPrefs']`, стили `:disabled` и синхронизация версии `frontend/package-lock.json` (`2.3.1`).
+
+---
+
 ## `v2.3.0` — Встроенный режим Split-Tunnel TUN VPN (обход блокировок РФ для всех приложений)
 
 - **Встроенный виртуальный сетевой адаптер `Wintun` без внешних DLL (`internal/engine/tun.go`, `internal/engine/engine.go`, `internal/engine/xray.go`)**:

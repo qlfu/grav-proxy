@@ -27,13 +27,36 @@ var (
 	}
 )
 
+type netIfaceSnapshot struct {
+	Name string
+	IPs  []string
+}
+
+func isNonVPNVirtualInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, skip := range nonVPNVirtualIfaces {
+		if strings.Contains(low, skip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOwnTUNIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 172 && v4[1] == 19 && v4[2] == 0 && v4[3] == 1
+}
+
 func matchVPNTunnelInterface(name string, ipv4s []net.IP) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
 	if low == strings.ToLower(engine.DefaultTUNInterfaceName) || strings.HasPrefix(low, "gravproxy") {
 		return false
 	}
-	for _, skip := range nonVPNVirtualIfaces {
-		if strings.Contains(low, skip) {
+	if isNonVPNVirtualInterface(name) {
+		return false
+	}
+	for _, ip := range ipv4s {
+		if isOwnTUNIP(ip) {
 			return false
 		}
 	}
@@ -85,6 +108,18 @@ func detectExternalVPNTunnel() string {
 }
 
 func checkDirectVPNRoute(ctx context.Context) (bool, string) {
+	return checkDirectVPNRouteURLs(
+		ctx,
+		"https://policies.google.com/terms?hl=en",
+		"https://daily-cloudcode-pa.googleapis.com/",
+		"https://api.anthropic.com",
+	)
+}
+
+func checkDirectVPNRouteURLs(ctx context.Context, geoURL, agURL, anthURL string) (bool, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tr := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
@@ -110,7 +145,7 @@ func checkDirectVPNRoute(ctx context.Context) (bool, string) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://policies.google.com/terms?hl=en", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, geoURL, nil)
 		if err != nil {
 			return
 		}
@@ -121,11 +156,15 @@ func checkDirectVPNRoute(ctx context.Context) (bool, string) {
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 		_ = resp.Body.Close()
-		geoOK, _, geoDetail = engine.EvalGoogleGeo(resp.StatusCode, resp.Header.Get("Location"), string(raw))
+		loc := resp.Header.Get("Location")
+		if loc == "" && resp.Request != nil && resp.Request.URL != nil {
+			loc = resp.Request.URL.String()
+		}
+		geoOK, _, geoDetail = engine.EvalGoogleGeo(resp.StatusCode, loc, string(raw))
 	}()
 	go func() {
 		defer wg.Done()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://daily-cloudcode-pa.googleapis.com/", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, agURL, nil)
 		if err != nil {
 			return
 		}
@@ -139,7 +178,7 @@ func checkDirectVPNRoute(ctx context.Context) (bool, string) {
 	}()
 	go func() {
 		defer wg.Done()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, anthURL, nil)
 		if err != nil {
 			return
 		}
@@ -149,7 +188,7 @@ func checkDirectVPNRoute(ctx context.Context) (bool, string) {
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		anthOK = resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound
+		anthOK = resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound
 	}()
 	wg.Wait()
 
@@ -159,12 +198,39 @@ func checkDirectVPNRoute(ctx context.Context) (bool, string) {
 	return false, geoDetail
 }
 
+func isOwnTUNInterface(name string, ips []string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == strings.ToLower(engine.DefaultTUNInterfaceName) || strings.HasPrefix(low, "gravproxy") {
+		return true
+	}
+	for _, ip := range ips {
+		if ip == "172.19.0.1" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildNetworkFingerprint(snaps []netIfaceSnapshot) string {
+	var parts []string
+	for _, s := range snaps {
+		if len(s.IPs) == 0 || isOwnTUNInterface(s.Name, s.IPs) || isNonVPNVirtualInterface(s.Name) {
+			continue
+		}
+		ips := append([]string(nil), s.IPs...)
+		sort.Strings(ips)
+		parts = append(parts, s.Name+"="+strings.Join(ips, ","))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
 func networkFingerprint() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
-	var parts []string
+	var snaps []netIfaceSnapshot
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
@@ -188,18 +254,22 @@ func networkFingerprint() string {
 		if len(ips) == 0 {
 			continue
 		}
-		sort.Strings(ips)
-		parts = append(parts, ifc.Name+"="+strings.Join(ips, ","))
+		snaps = append(snaps, netIfaceSnapshot{Name: ifc.Name, IPs: ips})
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, ";")
+	return buildNetworkFingerprint(snaps)
 }
 
-func quickProxyCheck(proxyPort int) (bool, int, string) {
-	return quickProxyCheckURLs(proxyPort, "https://cloudcode-pa.googleapis.com", "https://www.google.com/generate_204")
+func quickProxyCheck(ctx context.Context, proxyPort int) (bool, int, string) {
+	return quickProxyCheckURLs(ctx, proxyPort, "https://cloudcode-pa.googleapis.com", "https://www.google.com/generate_204")
 }
 
-func quickProxyCheckURLs(proxyPort int, primaryURL, fallbackURL string) (bool, int, string) {
+func quickProxyCheckURLs(ctx context.Context, proxyPort int, primaryURL, fallbackURL string) (bool, int, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, err.Error()
+	}
 	if proxyPort <= 0 {
 		proxyPort = 28080
 	}
@@ -222,7 +292,7 @@ func quickProxyCheckURLs(proxyPort int, primaryURL, fallbackURL string) (bool, i
 
 	probe := func(target string) (int, int, error) {
 		start := time.Now()
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -240,11 +310,17 @@ func quickProxyCheckURLs(proxyPort int, primaryURL, fallbackURL string) (bool, i
 	if err == nil && (code == http.StatusOK || code == http.StatusUnauthorized || code == http.StatusNotFound) {
 		return true, lat, fmt.Sprintf("HTTP %d", code)
 	}
+	if err == nil && code == http.StatusForbidden {
+		return false, lat, "HTTP 403"
+	}
 	primaryDetail := ""
 	if err != nil {
 		primaryDetail = err.Error()
 	} else {
 		primaryDetail = fmt.Sprintf("HTTP %d", code)
+	}
+	if ctx.Err() != nil {
+		return false, lat, primaryDetail
 	}
 
 	fbCode, fbLat, fbErr := probe(fallbackURL)

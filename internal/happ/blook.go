@@ -11,6 +11,8 @@ import (
 
 const BlookAutoURL = "blook://auto"
 
+var maxBlookSyncFileBytes int64 = 16 * 1024 * 1024
+
 func IsBlookAutoURL(raw string) bool {
 	return strings.EqualFold(strings.TrimSpace(raw), BlookAutoURL)
 }
@@ -56,6 +58,9 @@ var blookPreferredZones = map[string]int{
 func isBlookBlockedRegion(zone, countryCode string) bool {
 	z := strings.ToLower(strings.TrimSpace(zone))
 	cc := strings.ToLower(strings.TrimSpace(countryCode))
+	if strings.HasSuffix(z, "rr") || strings.HasSuffix(cc, "rr") {
+		return true
+	}
 	for _, pfx := range []string{"ru", "by", "cn", "ir", "kp", "sy", "cu"} {
 		if cc == pfx || cc == pfx+"wl" || cc == pfx+"rr" {
 			return true
@@ -165,10 +170,11 @@ func ParseBlookSyncKeys(data []byte) ([]Endpoint, error) {
 			if !ok || !IsUsableNode(ep) || isBlookCustomXHTTP(ep) {
 				continue
 			}
-			if _, dup := seen[ep.Raw]; dup {
+			dedupKey := endpointDedupKey(ep)
+			if _, dup := seen[dedupKey]; dup {
 				continue
 			}
-			seen[ep.Raw] = struct{}{}
+			seen[dedupKey] = struct{}{}
 			ep.Name = label
 			zoneEps = append(zoneEps, ep)
 		}
@@ -236,7 +242,7 @@ func LoadBlookNodes(extraRoots ...string) ([]Endpoint, string, error) {
 	if p == "" {
 		return nil, "", fmt.Errorf("конфигурация Blook VPN (sync-keys.json) не найдена")
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := readFileCapped(p, maxBlookSyncFileBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("не удалось прочитать Blook sync-keys.json: %w", err)
 	}

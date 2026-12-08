@@ -9,7 +9,8 @@ Starting with `v2.0.0`, the full source code of `GravProxy` is open in `qlfu/gra
 All user configuration and credentials stay strictly local on your machine:
 
 - Main configuration (`mode`, `endpointUrl`, `subscriptionUrl`, `smartDnsUrl`, selected components) — stored in `%LOCALAPPDATA%\GravProxy\config.json` (legacy `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL` user env vars from `v1.x` are read for migration and removed on uninstall).
-- Loopback HTTP control token (`/_ctl/status`, `/_ctl/toggle`, `/_ctl/reload`, `/_ctl/recheck`, `/_ctl/stop` on `127.0.0.1:28081`, header `X-GravProxy-Token`) — stored in `%LOCALAPPDATA%\GravProxy\control.token` (128-bit locally generated CSPRNG token).
+- Loopback HTTP control token (`/_ctl/status`, `/_ctl/logs`, `/_ctl/toggle`, `/_ctl/reload`, `/_ctl/recheck`, `/_ctl/switch`, `/_ctl/stop` on `127.0.0.1:28081`, header `X-GravProxy-Token`) — stored in `%LOCALAPPDATA%\GravProxy\control.token` (256-bit locally generated CSPRNG token: 32 random bytes, 64 hex chars).
+- Autostart: standard tray mode uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`%LOCALAPPDATA%\GravProxy\GravProxy.exe --tray`); when **VPN (TUN)** mode is enabled, a copy is installed under `%ProgramFiles%\GravProxy\GravProxy.exe` with an admin/SYSTEM-only write DACL and launched via a Windows Task Scheduler XML logon task (`GravProxyTray`, current-user `LogonTrigger`, `InteractiveToken`, `RunLevel: HighestAvailable`).
 - Claude Desktop `3p` profile and API keys — stored in `%LOCALAPPDATA%\Claude-3p\configLibrary\` (and MSIX VFS `Packages\Claude_*\LocalCache\Local\Claude-3p`).
 
 ## Integrity Verification (`GravProxy.exe`)
@@ -20,14 +21,18 @@ Always verify the digest of downloaded binaries before running:
 Get-FileHash .\GravProxy.exe -Algorithm SHA256
 ```
 
-Verified `v2.0.0` SHA-256: `8A0253712D29F45E1FB0374EB7E5D194ADA83BFF4D6F2434EA69F10130F522E7` (also posted on [Releases](https://github.com/qlfu/grav-proxy/releases/latest)). The built-in auto-updater verifies GitHub HTTPS origin, `PE/EXE` (`MZ`) header, and `SHA-256` before replacing the running binary.
+Per-release `SHA-256` checksums are published in `GravProxy.exe.sha256` alongside each release on [Releases](https://github.com/qlfu/grav-proxy/releases/latest). The built-in auto-updater is fail-closed:
+- enforces a strict GitHub HTTPS URL allowlist (`api.github.com/repos/qlfu/grav-proxy/...`, `github.com/qlfu/grav-proxy/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, port 443, clean canonical paths without userinfo or traversal);
+- validates every redirect hop (blocks `HTTPS → HTTP` downgrades, caps chains at 10 redirects, and re-checks each target URL against the allowlist);
+- requires a verified `SHA-256` from the GitHub Releases API asset `digest` or release checksum assets (`GravProxy.exe.sha256` / `SHA256SUMS.txt`) — falling back to extracting the expected `SHA-256` from the GitHub release notes (`shaNoteRe`) only when no structured checksum asset is attached — while still enforcing strict `SHA-256` verification before execution and refusing to apply any update when no valid digest is available;
+- verifies the `PE/EXE` (`MZ`) header, minimum size, and `SHA-256` of the downloaded file on disk before replacing the binary.
 
 You can also build an identical binary directly from this repository (see "Building from Source" in [README.en.md](./README.en.md)) or inspect GitHub Actions build artifacts.
 
 ## SmartScreen & Antivirus False Positives
 
 - `GravProxy.exe` is not signed with a commercial EV/Authenticode certificate, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch — click **More info → Run anyway** after verifying the `SHA-256` checksum.
-- Starting with `v2.0.0`, `GravProxy.exe` **no longer** extracts SFX packages into `%TEMP%`, invokes PowerShell, or runs `csc.exe` at runtime, sharply reducing heuristic detections. If any AV flags `HKCU\...\Run` registration or in-place binary patching, verify `SHA-256` and whitelist `%LOCALAPPDATA%\GravProxy` if desired.
+- Starting with `v2.0.0`, `GravProxy.exe` **no longer** extracts SFX packages into `%TEMP%` or runs `csc.exe`, and all runtime proxy, PAC, TUN, and patching operations use pure Go / Win32 APIs with zero PowerShell (the only exception is a single static, env-var-isolated `-LiteralPath` hidden PowerShell cleanup helper invoked solely on uninstall to remove the running binary and data directory after process exit), sharply reducing heuristic detections. If any AV flags `HKCU\...\Run` registration, the elevated `GravProxyTray` Task Scheduler entry (`%ProgramFiles%\GravProxy\GravProxy.exe`), or in-place binary patching, verify `SHA-256` and whitelist `%LOCALAPPDATA%\GravProxy` (and `%ProgramFiles%\GravProxy` when using TUN) if desired.
 
 ## Privacy in SmartDNS Mode (No-VPN)
 

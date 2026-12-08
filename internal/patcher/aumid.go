@@ -23,8 +23,12 @@ func SetProcessAppUserModelID(appID string) error {
 		return err
 	}
 	hr, _, _ := procSetCurrentProcessExplicitAppUserModelID.Call(uintptr(unsafe.Pointer(u16)))
-	if hr != 0 {
-		return fmt.Errorf("SetCurrentProcessExplicitAppUserModelID(0x%x)", hr)
+	if hresultFailed(hr) {
+		return fmt.Errorf("SetCurrentProcessExplicitAppUserModelID(0x%08x)", uint32(hr))
 	}
 	return nil
+}
+
+func hresultFailed(hr uintptr) bool {
+	return int32(hr) < 0
 }

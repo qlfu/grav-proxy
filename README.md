@@ -2,13 +2,13 @@
 
 **Русский** · [English](./README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.3.0-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.3.1-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Полностью открытый (**Open Source**) нативный однофайловый установщик локального прокси (`127.0.0.1:28080`), PAC-маршрутизатора (`127.0.0.1:28081`) и **системного Split-Tunnel TUN VPN (`Wintun`)** на **Go + Wails v2 (WebView2)** со встроенными в процесс ядрами `sing-box` (`v1.14.4`) и `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`) для **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, **Claude Desktop** и обхода блокировок РФ во всех приложениях Windows 10/11 x64 — с поддержкой **VLESS / Happ / Blook VPN (`XHTTP`)** и встроенным **SmartDNS (без VPN)**.
 
-Готовый бинарник `GravProxy.exe` доступен на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest) (`v2.3.0` SHA-256: `ADA4BBDDADA8A43F33D898E17ECEB5750366B7320D3B347F3EFED4A93D73DB5B`, размер `35 494 912` байт).
+Готовый бинарник `GravProxy.exe` (актуальная версия `v2.3.1`) и контрольная сумма `GravProxy.exe.sha256` доступны на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest).
 
-> **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4` + `xray-core v1.260327.0`** (zero external `.exe` downloads, zero PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ / Blook VPN (`XHTTP`)** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
+> **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4` + `xray-core v1.260327.0`** (zero external `.exe` downloads, zero runtime PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ / Blook VPN (`XHTTP`)** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
 
 <p align="center">
   <img src="./docs/installer-ui.png" alt="Интерфейс установщика GravProxy" width="760">
@@ -37,12 +37,12 @@
 | Режим запуска | Как вызывается | Что делает |
 | --- | --- | --- |
 | **GUI-установщик** | `GravProxy.exe` | Безрамочное окно Wails v2 (WebView2), автоматическое закрытие предыдущего окна GUI (single-instance) |
-| **Системный трей** | `GravProxy.exe --tray` | Чистый Win32-значок трея + встроенный `sing-box v1.14.4` (`:28080`) + PAC/control HTTP-сервер (`:28081`) + failover + автообновление |
-| **Лаунчер приложений** | `GravProxy.exe --launch antigravity\|opencode\|claude` | Поднимает трей при необходимости, автопроверяет патч и запускает приложение с прокси-флагами/env |
+| **Системный трей** | `GravProxy.exe --tray` | Чистый Win32-значок трея + встроенные `sing-box v1.14.4` и `xray-core v1.260327.0` (`:28080`, опциональный `Wintun` TUN) + PAC/control HTTP-сервер (`:28081`) + failover + автообновление |
+| **Лаунчер приложений** | `GravProxy.exe --launch antigravity\|antigravity-ide\|opencode\|claude` | Поднимает трей при необходимости, автопроверяет патч и запускает приложение (включая `Antigravity IDE`) с прокси-флагами/env |
 | **Консольный CLI** | `GravProxy.exe --cli <команда>` | Автоматизация и диагностика в терминале без запуска GUI |
 
 Ключевые улучшения `v2.0.0`:
-- **Нулевая распаковка во временные папки**: никакого `%TEMP%\ag-proxy-sfx-*`, никакого `csc.exe`, никакого `PowerShell` или внешнего `sing-box.exe`.
+- **Нулевая распаковка во временные папки и чистый Go/Win32 в рантайме**: никакого `%TEMP%\ag-proxy-sfx-*`, никакого `csc.exe` или внешнего `sing-box.exe`; все рабочие операции прокси, PAC, TUN и патчинга выполняются на чистом Go и Win32 API без PowerShell (единственное исключение — статичный скрытый PowerShell-помощник с передачей путей через переменные окружения и `-LiteralPath`, вызываемый только при удалении для очистки запущенного бинарника и каталога данных после завершения процесса).
 - **Умный локальный DNS-релей в режиме SmartDNS (`SmartDNSRelay`)**: гоняет запросы по всем IP DoH/DoT-сервера, пробивает возвращаемый пул SNI-прокси реальным `TLS + SNI` хендшейком и отсекает заблокированные/чёрнодырные IP на российских провайдерах (включая пресет **`DNS-AI`** — `https://dns.dns-ai.ru/dns-query`, **`GeoHide EU`**, **`GeoHide US`**, **`MalwDNS`**, **`CommonNet`** или свой DoH/DoT/IPv4).
 - **Быстрый VLESS без 5-секундных AAAA-задержек**: `domain_resolver` с `strategy: "ipv4_only"` вешается только на исходящий VLESS/upstream outbound, не ломая удалённый DNS AI-доменов.
 - **Проверка подписки без обрезки 256 КБ и редирект-куки**: поддержка 307/cookie challenge в подписках (`cookiejar`), параллельный опрос узлов на 2 МБ HTML + ранжирование `clean + NotebookLM + Gemini`.
@@ -64,9 +64,9 @@
 
 1. Скачайте `GravProxy.exe` со страницы [Releases](https://github.com/qlfu/grav-proxy/releases/latest) и запустите.
 2. Выберите режим:
-   - **VLESS / Happ / Blook**: оставьте поле пустым для автоподхвата (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), нажмите **«Happ»** или **«Blook»** (`blook://auto`), либо вставьте `vless://...` (включая `type=xhttp`), подписку `https://...` или `socks5://127.0.0.1:10808`. В выпадающем списке ниже можно выбрать **«★ Авто (лучший стабильный)»** или закрепить конкретный сервер на лету; кнопка **«Тест 65с»** проверяет удержание длинных стримов и поднимает самые стабильные серверы наверх.
+   - **VLESS / Happ / Blook**: оставьте поле пустым для автоподхвата (Happ / Blook / `AG_PROXY_VLESS` / `AG_PROXY_SUB_URL`), нажмите **«Happ»**, **«Blook»** (`blook://auto`) или **«Все»** (объединение всех найденных источников в один пул), либо вставьте `vless://...` (включая `type=xhttp`), подписку `https://...` или `socks5://127.0.0.1:10808`. В выпадающем списке ниже можно выбрать **«★ Авто (лучший стабильный)»** или закрепить конкретный сервер на лету; кнопка **«Тест 68с»** проверяет удержание длинных стримов и поднимает самые стабильные серверы наверх.
    - **SmartDNS (без VPN)**: выберите **«Авто»**, **`DNS-AI`**, **`GeoHide EU`** или свой DoH/DoT/IPv4; кнопкой **«Проверить DNS»** можно сразу увидеть, какие AI-сервисы открываются без VPN.
-3. Отметьте нужные компоненты (`Значок в трее и автозапуск`, `Antigravity 2.0`, `v0.app / Gemini Desktop / NotebookLM (PAC)`, `OpenCode Desktop и CLI`, `Claude Desktop`).
+3. Отметьте нужные компоненты (`Значок в трее и автозапуск`, `Antigravity 2.0`, `v0.app / Gemini Desktop / NotebookLM (PAC)`, `Режим VPN (TUN — обход блокировок РФ)`, `OpenCode Desktop и CLI`, `Claude Desktop`).
 4. Нажмите **«Установить»** — активные приложения из выбранных компонентов будут аккуратно закрыты перед патчем, запущен встроенный прокси `:28080`, пропатчены бинарники и ярлыки, и выполнена проверка всех 9 эндпоинтов.
 
 > Поддерживаются темы **Авто / Светлая / Тёмная** (сохраняются в `config.json`).
@@ -85,17 +85,26 @@
 # Проверка подключения через локальный прокси 127.0.0.1:28080
 .\GravProxy.exe --cli test
 
-# Автоустановка (по умолчанию VLESS / Happ или с флагами VPN TUN / SmartDNS / YouTube PAC)
+# Запуск приложений через локальный прокси (antigravity, antigravity-ide, opencode, claude)
+.\GravProxy.exe --launch antigravity-ide
+
+# Автоустановка (по умолчанию VLESS / Happ или с флагами VPN TUN / PAC / SmartDNS)
 .\GravProxy.exe --cli install
 .\GravProxy.exe --cli install --vpn-tun
+.\GravProxy.exe --cli install --no-vpn-tun
+.\GravProxy.exe --cli install --vpn-mode=ru-blocked
 .\GravProxy.exe --cli install --vpn-mode=global
+.\GravProxy.exe --cli install --pac-mode=browser
+.\GravProxy.exe --cli install --pac-mode=system
 .\GravProxy.exe --cli install --youtube-pac
+.\GravProxy.exe --cli install --no-youtube-pac
 .\GravProxy.exe --cli install --smartdns
 .\GravProxy.exe --cli install --smartdns-url=smartdns://https://dns.dns-ai.ru/dns-query
 
 # Повторно перепатчить Antigravity, OpenCode, Claude Desktop и ярлыки
 .\GravProxy.exe --cli repatch
-.\GravProxy.exe --cli repatch --youtube-pac
+.\GravProxy.exe --cli repatch --pac-mode=browser --youtube-pac
+.\GravProxy.exe --cli repatch --no-youtube-pac
 
 # Полное удаление, откат патчей/ярлыков/PAC и очистка %LOCALAPPDATA%\GravProxy
 .\GravProxy.exe --cli uninstall
@@ -108,7 +117,7 @@
 - `%LOCALAPPDATA%\GravProxy\`:
   - `GravProxy.exe` — единый бинарник (GUI + `--tray` + `--launch` + `--cli`).
   - `config.json` — сохранённый режим, узел/подписка, тема и список компонентов.
-  - `control.token` — локальный случайный 128-битный токен для `/_ctl/*` на `127.0.0.1:28081`.
+  - `control.token` — локальный случайный 256-битный токен (32 байта, 64 hex-символа) для `/_ctl/*` на `127.0.0.1:28081`.
   - `backups\` — оригинальные копии `agy.exe` / `language_server*.exe` и `manifest.json` (`SHA-256`).
   - `shortcuts-backup.json`, `pac-backup.json`, `app.ico`, `opencode.cmd`, `oc.cmd`.
 - `%LOCALAPPDATA%\Claude-3p\configLibrary\` — локальный профиль `3p` для Claude Desktop.
@@ -124,18 +133,22 @@
 # 1. Установка Wails CLI (один раз)
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
-# 2. Юнит-тесты (без CGO)
-$env:CGO_ENABLED = '0'
-go test -short -count=1 -tags "with_utls" ./...
+# 2. Сборка фронтенда (требуется до go test из-за //go:embed all:frontend/dist)
+npm --prefix frontend ci
+npm --prefix frontend run build
 
-# 3. Сборка единого GravProxy.exe
-wails build -clean -platform windows/amd64 -tags "with_utls" -ldflags "-s -w" -skipbindings
+# 3. Юнит-тесты (без CGO)
+$env:CGO_ENABLED = '0'
+go test -short -count=1 -tags "with_utls with_quic" ./...
+
+# 4. Сборка единого GravProxy.exe
+wails build -clean -platform windows/amd64 -tags "with_utls with_quic" -ldflags "-s -w" -skipbindings
 ```
 
 Структура проекта:
 - [`main.go`](./main.go) — точка входа и маршрутизация GUI / `--tray` / `--launch` / `--cli`.
 - [`app.go`](./app.go) — Wails-бэкенд для установки, перепатча, проверок и чистого удаления.
-- [`internal/engine/`](./internal/engine) — встроенный `sing-box v1.14.4`, `SmartDNSRelay`, пробы узлов и проверка связности.
+- [`internal/engine/`](./internal/engine) — встроенные `sing-box v1.14.4` и `xray-core v1.260327.0` (`XHTTP`), `Wintun` TUN VPN, автообновляемые `.srs`-наборы правил, `SmartDNSRelay`, пробы узлов и проверка связности.
 - [`internal/happ/`](./internal/happ) — парсеры VLESS / Reality / gRPC / WS / SmartDNS / Upstream, работа с подписками и Happ.
 - [`internal/pac/`](./internal/pac) — локальный HTTP PAC/control сервер (`:28081`) и настройка WinINet PAC.
 - [`internal/patcher/`](./internal/patcher) — атомарный патч Antigravity, ярлыки (COM), Claude Desktop `3p`, OpenCode, single-instance GUI, безопасное закрытие процессов.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/netip"
 	"strings"
 	"time"
@@ -141,12 +140,21 @@ var VPNRussianDirectSuffixes = []string{
 	"habr.com",
 }
 
+func parseIPLiteral(host string) (netip.Addr, bool) {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = strings.TrimSpace(h[1 : len(h)-1])
+	}
+	addr, err := netip.ParseAddr(h)
+	return addr, err == nil
+}
+
 func resolveServerDirectCIDRs(host string) []string {
 	h := strings.TrimSpace(host)
 	if h == "" {
 		return nil
 	}
-	if addr, err := netip.ParseAddr(h); err == nil {
+	if addr, ok := parseIPLiteral(h); ok {
 		if addr.Is4() {
 			return []string{addr.String() + "/32"}
 		}
@@ -155,25 +163,50 @@ func resolveServerDirectCIDRs(host string) []string {
 		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, h)
-	if err != nil {
+	return directCIDRsFromIPs(h, resolveIPv4BypassTUNFn(ctx, h))
+}
+
+func directCIDRsFromIPs(host string, ips []string) []string {
+	if h := strings.TrimSpace(host); h != "" {
+		if addr, ok := parseIPLiteral(h); ok {
+			if addr.Is4() {
+				return []string{addr.String() + "/32"}
+			}
+			if addr.Is6() {
+				return []string{addr.String() + "/128"}
+			}
+			return nil
+		}
+	}
+	if len(ips) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(ips))
-	var out []string
-	for _, ipAddr := range ips {
-		v4 := ipAddr.IP.To4()
-		if v4 == nil {
+	out := make([]string, 0, len(ips))
+	for _, s := range ips {
+		addr, ok := parseIPLiteral(s)
+		if !ok {
 			continue
 		}
-		cidr := v4.String() + "/32"
-		if _, dup := seen[cidr]; dup {
-			continue
+		if addr.Is4() {
+			out = append(out, addr.String()+"/32")
+		} else if addr.Is6() {
+			out = append(out, addr.String()+"/128")
 		}
-		seen[cidr] = struct{}{}
-		out = append(out, cidr)
+	}
+	return out
+}
+
+func cidrsToIPs(cidrs []string) []string {
+	if len(cidrs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cidrs))
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(c)); err == nil {
+			out = append(out, p.Addr().String())
+		}
 	}
 	return out
 }
@@ -200,9 +233,73 @@ func mergedInlineBlockedDomains() []string {
 	return out
 }
 
-func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xraySocksPort int, logLevel string) ([]byte, error) {
+var resolveServerDirectCIDRsFn = resolveServerDirectCIDRs
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSuffix(h, "."))
+	if low == "localhost" || strings.HasSuffix(low, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.WithZone("").Unmap()
+		return addr.IsLoopback() || addr.IsUnspecified()
+	}
+	return false
+}
+
+func allLoopbackOrUnspecifiedCIDRs(cidrs []string) bool {
+	if len(cidrs) == 0 {
+		return false
+	}
+	for _, c := range cidrs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			return false
+		}
+		addr := p.Addr().Unmap()
+		if !addr.IsLoopback() && !addr.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+func loopbackUpstreamTUNError(host string) error {
+	return fmt.Errorf(
+		"локальный upstream-прокси (%s) нельзя использовать в режиме TUN VPN (Wintun): трафик внешнего прокси-клиента попадёт в петлю маршрутизации (routing loop) — отключите TUN VPN или используйте VLESS / удалённый upstream",
+		strings.TrimSpace(host),
+	)
+}
+
+func validateTUNEndpoint(ep happ.Endpoint) error {
 	if ep.Kind != happ.KindVLESS && ep.Kind != happ.KindUpstream {
-		return nil, fmt.Errorf("TUN VPN mode requires VLESS or upstream proxy (got %s)", ep.Kind)
+		return fmt.Errorf("TUN VPN mode requires VLESS or upstream proxy (got %s)", ep.Kind)
+	}
+	// Loopback upstream causes Wintun to recapture the external proxy process's own remote traffic.
+	if ep.Kind == happ.KindUpstream && isLoopbackHost(ep.Server) {
+		return loopbackUpstreamTUNError(ep.Server)
+	}
+	return nil
+}
+
+func isHTTPUpstreamEndpoint(ep happ.Endpoint) bool {
+	return ep.Kind == happ.KindUpstream && strings.EqualFold(strings.TrimSpace(ep.Protocol), "http")
+}
+
+func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xraySocksPort int, logLevel string) ([]byte, error) {
+	return buildSingBoxTUNConfigWithResolved(ep, listenPort, vpn, xraySocksPort, nil, false, logLevel)
+}
+
+func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPNOptions, xraySocksPort int, resolvedIPs []string, hasResolved bool, logLevel string) ([]byte, error) {
+	if err := validateTUNEndpoint(ep); err != nil {
+		return nil, err
 	}
 	if logLevel == "" {
 		logLevel = "warn"
@@ -215,6 +312,17 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 		ifName = DefaultTUNInterfaceName
 	}
 	mode := NormalizeVPNMode(vpn.Mode)
+
+	inlineBlocked := mergedInlineBlockedDomains()
+	var serverDirectCIDRs []string
+	if hasResolved {
+		serverDirectCIDRs = directCIDRsFromIPs(ep.Server, resolvedIPs)
+	} else {
+		serverDirectCIDRs = resolveServerDirectCIDRsFn(ep.Server)
+	}
+	if ep.Kind == happ.KindUpstream && allLoopbackOrUnspecifiedCIDRs(serverDirectCIDRs) {
+		return nil, loopbackUpstreamTUNError(ep.Server)
+	}
 
 	var vpsOut map[string]any
 	if xraySocksPort > 0 {
@@ -230,7 +338,36 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 		if vpsOut == nil {
 			return nil, fmt.Errorf("unsupported endpoint kind for TUN: %s", ep.Kind)
 		}
-		vpsOut["domain_resolver"] = map[string]any{"server": "direct-dns", "strategy": "ipv4_only"}
+		if len(serverDirectCIDRs) > 0 {
+			if _, ok := parseIPLiteral(ep.Server); !ok {
+				resolvedIP := strings.TrimSuffix(strings.TrimSuffix(serverDirectCIDRs[0], "/32"), "/128")
+				if ep.Kind == happ.KindUpstream && isLoopbackHost(resolvedIP) {
+					return nil, loopbackUpstreamTUNError(ep.Server)
+				}
+				if trMap, ok := vpsOut["transport"].(map[string]any); ok && strings.TrimSpace(ep.Host) == "" {
+					fallbackHost := strings.TrimSpace(ep.SNI)
+					if fallbackHost == "" {
+						fallbackHost = strings.TrimSpace(ep.Server)
+					}
+					switch trMap["type"] {
+					case "ws":
+						if _, has := trMap["headers"]; !has {
+							trMap["headers"] = map[string]any{"Host": fallbackHost}
+						}
+					case "httpupgrade":
+						if _, has := trMap["host"]; !has {
+							trMap["host"] = fallbackHost
+						}
+					case "http":
+						if _, has := trMap["host"]; !has {
+							trMap["host"] = []string{fallbackHost}
+						}
+					}
+				}
+				vpsOut["server"] = resolvedIP
+			}
+		}
+		vpsOut["domain_resolver"] = map[string]any{"server": "local-dns", "strategy": "ipv4_only"}
 	}
 
 	available := AvailableRuleSets(vpn.DataDir)
@@ -248,9 +385,6 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 		})
 		return true
 	}
-
-	inlineBlocked := mergedInlineBlockedDomains()
-	serverDirectCIDRs := resolveServerDirectCIDRs(ep.Server)
 
 	tunRouteExcludes := append([]string{
 		"127.0.0.0/8",
@@ -272,36 +406,61 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 			"detour":      "vps-out",
 		},
 		map[string]any{
-			"tag":         "direct-dns",
-			"type":        "udp",
-			"server":      "77.88.8.8",
-			"server_port": 53,
-			"detour":      "direct-out",
+			"tag":  "local-dns",
+			"type": "local",
 		},
 	}
 
 	dnsRules := []any{
 		map[string]any{
 			"domain_suffix": []string{"localhost", "local", "lan", "home.arpa"},
-			"server":        "direct-dns",
+			"server":        "local-dns",
 		},
 	}
 	if serverHost := strings.TrimSpace(ep.Server); serverHost != "" {
-		if _, err := netip.ParseAddr(serverHost); err != nil {
+		if _, ok := parseIPLiteral(serverHost); !ok {
 			dnsRules = append(dnsRules, map[string]any{
 				"domain": []string{serverHost},
-				"server": "direct-dns",
+				"server": "local-dns",
 			})
 		}
 	}
 
+	// sing-box http outbound supports TCP only (ListenPacket returns os.ErrInvalid); reject proxied UDP for fast TCP fallback.
+	isHTTPUpstream := xraySocksPort == 0 && isHTTPUpstreamEndpoint(ep)
 	routeRules := []any{
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
-		map[string]any{"inbound": []string{"ag-in"}, "outbound": "vps-out"},
-		map[string]any{"domain_suffix": []string{"localhost", "local", "lan", "home.arpa"}, "outbound": "direct-out"},
+		map[string]any{"domain_suffix": []string{"localhost", "local", "lan", "home.arpa"}, "outbound": "local-out"},
 		map[string]any{"ip_is_private": true, "outbound": "direct-out"},
 	}
+	appendProxiedRule := func(match map[string]any) {
+		if isHTTPUpstream {
+			udpReject := make(map[string]any, len(match)+2)
+			for k, v := range match {
+				udpReject[k] = v
+			}
+			udpReject["network"] = "udp"
+			udpReject["action"] = "reject"
+			routeRules = append(routeRules, udpReject)
+		} else if xraySocksPort > 0 {
+			quicReject := make(map[string]any, len(match)+3)
+			for k, v := range match {
+				quicReject[k] = v
+			}
+			quicReject["network"] = "udp"
+			quicReject["port"] = 443
+			quicReject["action"] = "reject"
+			routeRules = append(routeRules, quicReject)
+		}
+		route := make(map[string]any, len(match)+1)
+		for k, v := range match {
+			route[k] = v
+		}
+		route["outbound"] = "vps-out"
+		routeRules = append(routeRules, route)
+	}
+	appendProxiedRule(map[string]any{"inbound": []string{"ag-in"}})
 	if len(serverDirectCIDRs) > 0 {
 		routeRules = append(routeRules, map[string]any{
 			"ip_cidr":  serverDirectCIDRs,
@@ -309,7 +468,7 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 		})
 	}
 	if serverHost := strings.TrimSpace(ep.Server); serverHost != "" {
-		if _, err := netip.ParseAddr(serverHost); err != nil {
+		if _, ok := parseIPLiteral(serverHost); !ok {
 			routeRules = append(routeRules, map[string]any{
 				"domain":   []string{serverHost},
 				"outbound": "direct-out",
@@ -335,12 +494,12 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 
 		dnsRules = append(dnsRules, map[string]any{
 			"domain_suffix": VPNRussianDirectSuffixes,
-			"server":        "direct-dns",
+			"server":        "local-dns",
 		})
 		if len(ruDomainRS) > 0 {
 			dnsRules = append(dnsRules, map[string]any{
 				"rule_set": ruDomainRS,
-				"server":   "direct-dns",
+				"server":   "local-dns",
 			})
 		}
 
@@ -360,8 +519,20 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 				"outbound": "direct-out",
 			})
 		}
+		if isHTTPUpstream {
+			routeRules = append(routeRules, map[string]any{
+				"network": "udp",
+				"action":  "reject",
+			})
+		} else if xraySocksPort > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"network": "udp",
+				"port":    443,
+				"action":  "reject",
+			})
+		}
 	} else {
-		dnsFinal = "direct-dns"
+		dnsFinal = "local-dns"
 		routeFinal = "direct-out"
 
 		var blockedDomainRS []string
@@ -387,27 +558,18 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 			})
 		}
 
-		routeRules = append(routeRules, map[string]any{
-			"domain_suffix": inlineBlocked,
-			"outbound":      "vps-out",
-		})
+		appendProxiedRule(map[string]any{"domain_suffix": inlineBlocked})
 		if len(blockedDomainRS) > 0 {
-			routeRules = append(routeRules, map[string]any{
-				"rule_set": blockedDomainRS,
-				"outbound": "vps-out",
-			})
+			appendProxiedRule(map[string]any{"rule_set": blockedDomainRS})
 		}
 		if len(blockedIPRS) > 0 {
-			routeRules = append(routeRules, map[string]any{
-				"rule_set": blockedIPRS,
-				"outbound": "vps-out",
-			})
+			appendProxiedRule(map[string]any{"rule_set": blockedIPRS})
 		}
 	}
 
 	routeObj := map[string]any{
 		"auto_detect_interface":   true,
-		"default_domain_resolver": map[string]any{"server": "direct-dns", "strategy": "ipv4_only"},
+		"default_domain_resolver": map[string]any{"server": "local-dns", "strategy": "ipv4_only"},
 		"rules":                   routeRules,
 		"final":                   routeFinal,
 	}
@@ -418,10 +580,11 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 	cfg := map[string]any{
 		"log": map[string]any{"level": logLevel, "timestamp": true},
 		"dns": map[string]any{
-			"servers":  dnsServers,
-			"rules":    dnsRules,
-			"final":    dnsFinal,
-			"strategy": "ipv4_only",
+			"servers":         dnsServers,
+			"rules":           dnsRules,
+			"final":           dnsFinal,
+			"strategy":        "ipv4_only",
+			"reverse_mapping": true,
 		},
 		"inbounds": []any{
 			map[string]any{
@@ -430,6 +593,7 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 				"listen":      "127.0.0.1",
 				"listen_port": listenPort,
 			},
+			// strict_route enables sing-tun's Windows WFP filters blocking non-TUN port-53 DNS (SMHNR) and IPv6 leaks while permitting GravProxy.exe by AppID; without IPv6 TUN this also blocks local [::1] for other Windows processes.
 			map[string]any{
 				"type":                  "tun",
 				"tag":                   "tun-in",
@@ -437,7 +601,7 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 				"address":               []string{DefaultTUNAddress},
 				"mtu":                   DefaultTUNMTU,
 				"auto_route":            true,
-				"strict_route":          false,
+				"strict_route":          true,
 				"stack":                 "system",
 				"route_exclude_address": tunRouteExcludes,
 			},
@@ -449,6 +613,13 @@ func BuildSingBoxTUNConfig(ep happ.Endpoint, listenPort int, vpn VPNOptions, xra
 				"tag":                     "direct-out",
 				"tcp_keep_alive":          "15s",
 				"tcp_keep_alive_interval": "10s",
+			},
+			map[string]any{
+				"type":                    "direct",
+				"tag":                     "local-out",
+				"tcp_keep_alive":          "15s",
+				"tcp_keep_alive_interval": "10s",
+				"domain_resolver":         map[string]any{"server": "local-dns", "strategy": "ipv4_only"},
 			},
 		},
 		"route": routeObj,

@@ -86,3 +86,67 @@ func TestLogBufferConcurrentAddAndRotation(t *testing.T) {
 		t.Fatalf("expected rotated .prev log file after >512KB writes, err=%v", err)
 	}
 }
+
+func TestLogBufferZeroValueSafe(t *testing.T) {
+	var lb LogBuffer
+	for i := 0; i < defaultZeroLogCap+25; i++ {
+		lb.Add("info", fmt.Sprintf("msg-%d", i))
+	}
+	entries, seq := lb.Since(0)
+	if seq != uint64(defaultZeroLogCap+25) {
+		t.Fatalf("expected seq=%d, got %d", defaultZeroLogCap+25, seq)
+	}
+	if len(entries) != defaultZeroLogCap {
+		t.Fatalf("expected capped len=%d, got %d", defaultZeroLogCap, len(entries))
+	}
+	if entries[0].Msg != "msg-25" || entries[len(entries)-1].Msg != fmt.Sprintf("msg-%d", defaultZeroLogCap+24) {
+		t.Fatalf("unexpected ring bounds: first=%q last=%q", entries[0].Msg, entries[len(entries)-1].Msg)
+	}
+}
+
+func TestLogBufferNewlineSanitizationAndFileOrder(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "order.log")
+	lb := NewLogBuffer(logPath, 200)
+
+	lb.Add("warn\nfake", "line1\r\nline2\rline3\nline4")
+	entries, _ := lb.Since(0)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if strings.ContainsAny(entries[0].Msg, "\r\n") || strings.ContainsAny(entries[0].Level, "\r\n") {
+		t.Fatalf("sanitization failed: %+v", entries[0])
+	}
+	if entries[0].Msg != "line1 line2 line3 line4" {
+		t.Fatalf("unexpected sanitized msg: %q", entries[0].Msg)
+	}
+
+	const workers = 6
+	const perWorker = 20
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				lb.Add("info", fmt.Sprintf("tag-%d-%d", id, i))
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	all, _ := lb.Since(0)
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) != len(all) {
+		t.Fatalf("expected %d file lines matching %d ring entries, got %d", len(all), len(all), len(lines))
+	}
+	for i, ent := range all {
+		suffix := fmt.Sprintf("[%s] %s", ent.Level, ent.Msg)
+		if !strings.HasSuffix(lines[i], suffix) {
+			t.Fatalf("file/ring order mismatch at %d: line=%q want suffix=%q", i, lines[i], suffix)
+		}
+	}
+}

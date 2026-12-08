@@ -6,13 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
+	box "github.com/sagernet/sing-box"
+	sblog "github.com/sagernet/sing-box/log"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
 )
@@ -120,8 +129,8 @@ func TestProbeURLReadsLargeBodyBeyond256KB(t *testing.T) {
 }
 
 func TestLiveInProcessSmartDNSProbe(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live SmartDNS network test in -short mode")
+	if testing.Short() || os.Getenv("GRAVPROXY_LIVE_TESTS") != "1" {
+		t.Skip("set GRAVPROXY_LIVE_TESTS=1 to run live SmartDNS network test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -234,8 +243,8 @@ func TestSmartDNSRelayFiltersDeadIPs(t *testing.T) {
 }
 
 func TestSmartDNSLiveManagerConnectivity(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live SmartDNS manager test in -short mode")
+	if testing.Short() || os.Getenv("GRAVPROXY_LIVE_TESTS") != "1" {
+		t.Skip("set GRAVPROXY_LIVE_TESTS=1 to run live SmartDNS manager test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
@@ -266,5 +275,565 @@ func TestSmartDNSLiveManagerConnectivity(t *testing.T) {
 		if !ok || !it.OK {
 			t.Fatalf("expected %s to succeed in SmartDNS mode, got %+v", req, it)
 		}
+	}
+}
+
+func TestNormalizeVLESSAndResolveTLSParams(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"CHROME", "chrome"},
+		{"Edge", "edge"},
+		{"firefox", "firefox"},
+		{"safari", "safari"},
+		{"ios", "ios"},
+		{"android", "android"},
+		{"360", "360"},
+		{"qq", "qq"},
+		{"random", "random"},
+		{"randomized", "randomized"},
+		{"chrome120", "chrome"},
+		{"unknown-fp", "chrome"},
+		{"", "chrome"},
+	} {
+		if got := normalizeSingBoxUTLSFingerprint(tc.in); got != tc.want {
+			t.Errorf("normalizeSingBoxUTLSFingerprint(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	ep := happ.Endpoint{
+		Kind:      happ.KindVLESS,
+		Server:    "edge.example.com",
+		Port:      443,
+		UUID:      "11111111-2222-3333-4444-555555555555",
+		Security:  "reality",
+		PBK:       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		SID:       "abcd",
+		FP:        "SAFARI",
+		Flow:      "xtls-rprx-vision-udp443",
+		Transport: "tcp",
+		SNI:       "www.google.com",
+	}
+	out := BuildOutboundMap(ep, "vps-out")
+	if out["flow"] != "xtls-rprx-vision" {
+		t.Fatalf("expected stripped flow xtls-rprx-vision, got %v", out["flow"])
+	}
+	tlsObj := out["tls"].(map[string]any)
+	utlsObj := tlsObj["utls"].(map[string]any)
+	if utlsObj["fingerprint"] != "safari" {
+		t.Fatalf("expected normalized fp=safari, got %v", utlsObj["fingerprint"])
+	}
+	realObj := tlsObj["reality"].(map[string]any)
+	if realObj["public_key"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("expected trimmed pbk without '=', got %v", realObj["public_key"])
+	}
+
+	wsEp := ep
+	wsEp.Transport = "ws"
+	wsOut := BuildOutboundMap(wsEp, "vps-out")
+	if _, hasFlow := wsOut["flow"]; hasFlow {
+		t.Fatalf("expected flow cleared on ws transport, got %v", wsOut["flow"])
+	}
+
+	tlsEp := happ.Endpoint{
+		Kind:     happ.KindVLESS,
+		Security: "tls",
+		Server:   "edge.example.com",
+		Host:     "cdn.example.com:8443",
+		SNI:      "",
+		FP:       "bogus",
+	}
+	sni, fp := resolveTLSParams(tlsEp)
+	if sni != "cdn.example.com" || fp != "chrome" {
+		t.Fatalf("TLS resolveTLSParams = (%q, %q), want (cdn.example.com, chrome)", sni, fp)
+	}
+	tlsEp.Host = "[2001:db8::1]:8443"
+	sni, _ = resolveTLSParams(tlsEp)
+	if sni != "2001:db8::1" {
+		t.Fatalf("TLS resolveTLSParams IPv6 host:port = %q, want 2001:db8::1", sni)
+	}
+	tlsEp.Host = ""
+	sni, _ = resolveTLSParams(tlsEp)
+	if sni != "edge.example.com" {
+		t.Fatalf("TLS resolveTLSParams server fallback = %q, want edge.example.com", sni)
+	}
+	realEp := happ.Endpoint{
+		Kind:     happ.KindVLESS,
+		Security: "reality",
+		PBK:      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		Server:   "edge.example.com",
+		Host:     "cdn.example.com",
+		SNI:      "",
+	}
+	sni, _ = resolveTLSParams(realEp)
+	if sni != "edge.example.com" {
+		t.Fatalf("Reality resolveTLSParams must not fall back to Host, got %q", sni)
+	}
+
+	padded := happ.Endpoint{
+		Kind:      happ.KindVLESS,
+		Server:    "  edge.example.com  ",
+		Port:      443,
+		UUID:      "  11111111-2222-3333-4444-555555555555  ",
+		Security:  "tls",
+		SNI:       "edge.example.com",
+		Transport: "tcp",
+	}
+	norm := normalizeVLESSEndpoint(padded)
+	if norm.Server != "edge.example.com" || norm.UUID != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("normalizeVLESSEndpoint did not trim Server/UUID: server=%q uuid=%q", norm.Server, norm.UUID)
+	}
+	if err := validateSingBoxNode(padded); err != nil {
+		t.Fatalf("validateSingBoxNode(padded) failed: %v", err)
+	}
+	paddedOut := BuildOutboundMap(padded, "vps-out")
+	if paddedOut["server"] != "edge.example.com" || paddedOut["uuid"] != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("BuildOutboundMap(padded) emitted untrimmed server/uuid: server=%q uuid=%q", paddedOut["server"], paddedOut["uuid"])
+	}
+}
+
+func TestSmartDNSConfigDirectOutUsesBootstrapResolver(t *testing.T) {
+	ep, ok := happ.ParseSmartDNSURL("smartdns://https://eu.geohide.ru/dns-query")
+	if !ok {
+		t.Fatal("ParseSmartDNSURL failed")
+	}
+	for _, localPort := range []int{0, 53535} {
+		cfgBytes, err := BuildConfigJSONWithLocalDNS(ep, 28901, localPort, "error")
+		if err != nil {
+			t.Fatalf("BuildConfigJSONWithLocalDNS(localPort=%d): %v", localPort, err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(cfgBytes, &raw); err != nil {
+			t.Fatal(err)
+		}
+		outs := raw["outbounds"].([]any)
+		foundDirect := false
+		for _, item := range outs {
+			m := item.(map[string]any)
+			if m["tag"] == "direct-out" {
+				foundDirect = true
+				if m["domain_resolver"] != "bootstrap" {
+					t.Fatalf("localPort=%d: direct-out domain_resolver=%v, want bootstrap", localPort, m["domain_resolver"])
+				}
+			}
+		}
+		if !foundDirect {
+			t.Fatalf("localPort=%d: direct-out not found", localPort)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions(localPort=%d): %v", localPort, err)
+		}
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New(localPort=%d): %v", localPort, err)
+		}
+		_ = inst.Close()
+	}
+}
+
+func TestStartSingBoxBatchRejectsNilOutboundAndFiltersInvalidNodes(t *testing.T) {
+	bad := happ.Endpoint{Kind: happ.KindDirect, Name: "bad"}
+	if _, err := startSingBoxBatch([]happ.Endpoint{bad}, []int{28999}); err == nil {
+		t.Fatal("expected error when BuildOutboundMap returns nil")
+	}
+
+	invalidNode := happ.Endpoint{
+		Kind:      happ.KindVLESS,
+		Server:    "example.com",
+		Port:      443,
+		UUID:      "not-a-uuid",
+		Security:  "reality",
+		PBK:       "short",
+		Transport: "tcp",
+	}
+	res, err := probeVlessBatch(context.Background(), []happ.Endpoint{invalidNode}, 0)
+	if err != nil {
+		t.Fatalf("probeVlessBatch should return diagnostic without batch error: %v", err)
+	}
+	if len(res) != 1 || res[0].Reachable || res[0].Diagnostics == "" {
+		t.Fatalf("expected 1 failed diagnostic result, got %+v", res)
+	}
+}
+
+func TestTruncateRunesAndLogAdapterPerKeyThrottle(t *testing.T) {
+	cyr := strings.Repeat("ПриветМир", 40)
+	trunc := truncateRunes(cyr, 240)
+	if !utf8.ValidString(trunc) {
+		t.Fatalf("truncateRunes produced invalid UTF-8: %q", trunc)
+	}
+	if got := utf8.RuneCountInString(trunc); got != 241 {
+		t.Fatalf("truncateRunes rune count = %d, want 241", got)
+	}
+
+	var mu sync.Mutex
+	var got []string
+	adapter := &singBoxLogAdapter{
+		sink: func(_, msg string) {
+			mu.Lock()
+			got = append(got, msg)
+			mu.Unlock()
+		},
+	}
+	adapter.WriteMessage(sblog.LevelError, "[101 2ms] dial tcp 1.2.3.4:443: i/o timeout")
+	adapter.WriteMessage(sblog.LevelError, "[102 5ms] dial tcp 1.2.3.4:443: i/o timeout")
+	adapter.WriteMessage(sblog.LevelError, "[103 1ms] tls: handshake failure")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 distinct errors emitted (and duplicate throttled), got %d: %v", len(got), got)
+	}
+}
+
+func TestProbeURLRedirectFinalURLAndGemini302AndIpifyFallback(t *testing.T) {
+	var sorrySrv *httptest.Server
+	sorrySrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, sorrySrv.URL+"/sorry/index?continue=x", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<p>Country version:</a> Netherlands</p>`))
+	}))
+	defer sorrySrv.Close()
+
+	res := probeURLWithLimit(context.Background(), sorrySrv.Client(), http.MethodGet, sorrySrv.URL+"/start", "", 64*1024)
+	if !strings.Contains(res.finalURL, "/sorry/index") {
+		t.Fatalf("expected finalURL to contain /sorry/index, got %q", res.finalURL)
+	}
+	if allowed, _, _ := EvalGoogleGeo(res.code, res.redirectOrFinalURL(), res.body); allowed {
+		t.Fatalf("expected EvalGoogleGeo to reject redirected /sorry URL (finalURL=%q)", res.finalURL)
+	}
+
+	if !isGeminiProbeOK(httpProbeOut{code: 302, loc: "https://gemini.google.com/app"}) {
+		t.Fatal("expected 302 -> /app without /sorry to be accepted for Gemini")
+	}
+	if !isGeminiProbeOK(httpProbeOut{code: 200, body: `<script>const unsupportedBrowser = false;</script>`}) {
+		t.Fatal("expected benign JS containing 'unsupported' not to false-negative Gemini probe")
+	}
+	if isGeminiProbeOK(httpProbeOut{code: 200, body: `Gemini isn't currently supported in your country`}) {
+		t.Fatal("expected Gemini geo-block body phrase to be rejected")
+	}
+	if isGeminiProbeOK(httpProbeOut{code: 302, loc: "https://www.google.com/sorry/index"}) {
+		t.Fatal("expected 302 -> /sorry to be rejected for Gemini")
+	}
+	if isGeminiProbeOK(httpProbeOut{code: 200, finalURL: "https://www.google.com/sorry/index"}) {
+		t.Fatal("expected 200 with finalURL /sorry to be rejected for Gemini")
+	}
+
+	origConnTr := newConnectivityTransportFn
+	t.Cleanup(func() { newConnectivityTransportFn = origConnTr })
+
+	var gemBody atomic.Value
+	gemBody.Store(`<html><body>Gemini isn't currently supported in your country</body></html>`)
+	newConnectivityTransportFn = func(string) (http.RoundTripper, func(), error) {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Host {
+			case "ipinfo.io":
+				time.Sleep(60 * time.Millisecond)
+				return nil, errors.New("ipinfo reset")
+			case "api.ipify.org":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(`{"ip":"198.51.100.77"}`)),
+					Request:    req,
+				}, nil
+			case "gemini.google.com":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(gemBody.Load().(string))),
+					Request:    req,
+				}, nil
+			case "policies.google.com":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(`<p>Country version:</a> Netherlands</p>`)),
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    req,
+				}, nil
+			}
+		}), func() {}, nil
+	}
+
+	items := TestConnectivity(context.Background(), "http://127.0.0.1:28080", false)
+	byName := make(map[string]ConnectivityCheckItem, len(items))
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	ipItem := byName["Внешний IP (ipinfo.io)"]
+	if !ipItem.OK || ipItem.StatusCode != 200 || ipItem.Detail != "198.51.100.77 (ipify)" {
+		t.Fatalf("expected ipify fallback success, got %+v", ipItem)
+	}
+	if ipItem.LatencyMs >= 50 {
+		t.Fatalf("expected LatencyMs updated to fast ipify fallback (<50ms, not 60ms ipinfo), got %d ms", ipItem.LatencyMs)
+	}
+	gemItem := byName["Gemini"]
+	if gemItem.OK {
+		t.Fatalf("expected Gemini geo-blocked body to fail TestConnectivity, got %+v", gemItem)
+	}
+
+	gemBody.Store(`<html><script>var unsupportedFeature = 1;</script></html>`)
+	items2 := TestConnectivity(context.Background(), "http://127.0.0.1:28080", false)
+	for _, it := range items2 {
+		if it.Name == "Gemini" && !it.OK {
+			t.Fatalf("expected benign 'unsupported' in Gemini JS to pass TestConnectivity, got %+v", it)
+		}
+	}
+
+	errCli := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(errReader{err: io.ErrUnexpectedEOF}),
+				Request:    req,
+			}, nil
+		}),
+	}
+	readOut := probeURLWithLimit(context.Background(), errCli, http.MethodGet, "https://example.test/", "", 64*1024)
+	if readOut.code != 0 || !errors.Is(readOut.rawErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected probeURLWithLimit to report io.ReadAll error (code=0), got %+v", readOut)
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestProbeNodeBatchOmitsEarlyStopCanceledAndGroupDecrementsRemaining(t *testing.T) {
+	origProbe := probeSingleVlessNodeFn
+	t.Cleanup(func() { probeSingleVlessNodeFn = origProbe })
+
+	nodes := []happ.Endpoint{
+		{Kind: happ.KindVLESS, Server: "fast.example.com", Port: 443, Name: "fast"},
+		{Kind: happ.KindVLESS, Server: "slow.example.com", Port: 443, Name: "slow"},
+		{Kind: happ.KindVLESS, Server: "dead.example.com", Port: 443, Name: "dead"},
+	}
+
+	deadDone := make(chan struct{})
+	probeSingleVlessNodeFn = func(ctx context.Context, ep happ.Endpoint, port int) (VlessProbeResult, bool) {
+		switch ep.Name {
+		case "dead":
+			close(deadDone)
+			return VlessProbeResult{Endpoint: ep, Reachable: false, Diagnostics: "connection refused"}, false
+		case "fast":
+			<-deadDone
+			return VlessProbeResult{
+				Endpoint:    ep,
+				Reachable:   true,
+				GoogleClean: true,
+				GeminiClean: true,
+				NotebookOk:  true,
+				Country:     "Netherlands",
+				LatencyMs:   50,
+			}, false
+		default:
+			<-ctx.Done()
+			return VlessProbeResult{Endpoint: ep, Diagnostics: ctx.Err().Error()}, errors.Is(ctx.Err(), context.Canceled)
+		}
+	}
+
+	res, err := probeNodeBatch(context.Background(), nodes, 1, func(ports []int) (func(), error) {
+		lns := make([]net.Listener, 0, len(ports))
+		for _, p := range ports {
+			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+			if err != nil {
+				for _, prev := range lns {
+					_ = prev.Close()
+				}
+				return nil, err
+			}
+			lns = append(lns, l)
+		}
+		return func() {
+			for _, l := range lns {
+				_ = l.Close()
+			}
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("probeNodeBatch failed: %v", err)
+	}
+	for _, r := range res {
+		if r.Endpoint.Name == "slow" {
+			t.Fatalf("expected early-stop canceled node 'slow' to be omitted from results, got %+v", res)
+		}
+	}
+	if len(res) != 2 {
+		t.Fatalf("expected 2 results (fast + dead, omitting canceled slow), got %d: %+v", len(res), res)
+	}
+
+	batchNodes := make([]happ.Endpoint, 0, 22)
+	for i := 0; i < 22; i++ {
+		ep := happ.Endpoint{
+			Kind:      happ.KindVLESS,
+			Raw:       fmt.Sprintf("vless://11111111-2222-3333-4444-555555555555@node-%02d.example.com:443?security=tls&sni=node-%02d.example.com#N%02d", i, i, i),
+			Name:      fmt.Sprintf("N%02d", i),
+			Server:    fmt.Sprintf("node-%02d.example.com", i),
+			Port:      443,
+			UUID:      "11111111-2222-3333-4444-555555555555",
+			Security:  "tls",
+			SNI:       fmt.Sprintf("node-%02d.example.com", i),
+			Transport: "tcp",
+		}
+		if i == 0 {
+			ep.UUID = "not-a-valid-uuid-at-all-exceeding-30-bytes"
+		}
+		batchNodes = append(batchNodes, ep)
+	}
+
+	var b2Hit atomic.Int32
+	var n00Probed atomic.Int32
+	probeSingleVlessNodeFn = func(ctx context.Context, ep happ.Endpoint, port int) (VlessProbeResult, bool) {
+		switch ep.Name {
+		case "N00":
+			n00Probed.Add(1)
+			return VlessProbeResult{Endpoint: ep, Reachable: false, Diagnostics: "should have been filtered"}, false
+		case "N01", "N02":
+			return VlessProbeResult{
+				Endpoint: ep, Reachable: true, GoogleClean: true, GeminiClean: true, NotebookOk: true, Country: "Germany", LatencyMs: 40,
+			}, false
+		case "N20":
+			b2Hit.Add(1)
+			return VlessProbeResult{
+				Endpoint: ep, Reachable: true, GoogleClean: true, GeminiClean: true, NotebookOk: true, Country: "Netherlands", LatencyMs: 30,
+			}, false
+		case "N21":
+			<-ctx.Done()
+			return VlessProbeResult{Endpoint: ep, Diagnostics: ctx.Err().Error()}, errors.Is(ctx.Err(), context.Canceled)
+		default:
+			return VlessProbeResult{Endpoint: ep, Reachable: false, Diagnostics: "timeout"}, false
+		}
+	}
+
+	allRes, err := ProbeVlessNodesWithOptions(context.Background(), batchNodes, nil, 3)
+	if err != nil {
+		t.Fatalf("ProbeVlessNodesWithOptions failed: %v", err)
+	}
+	if n00Probed.Load() != 0 {
+		t.Fatalf("expected invalid UUID node N00 to be filtered before probing, probed=%d", n00Probed.Load())
+	}
+	if b2Hit.Load() != 1 {
+		t.Fatalf("expected batch 2 node N20 to be probed after invalid N00 in batch 1, b2Hit=%d", b2Hit.Load())
+	}
+	topCount := 0
+	foundInvalidN00 := false
+	for _, r := range allRes {
+		if r.Endpoint.Name == "N00" && !r.Reachable && strings.Contains(r.Diagnostics, "UUID") {
+			foundInvalidN00 = true
+		}
+		if r.Endpoint.Name == "N21" {
+			t.Fatalf("expected N21 canceled by decremented earlyStopTopHits (remaining=1) to be omitted")
+		}
+		if vlessProbeRank(r) >= 5 {
+			topCount++
+		}
+	}
+	if !foundInvalidN00 {
+		t.Fatalf("expected N00 invalid UUID diagnostic result in allRes")
+	}
+	if topCount != 3 {
+		t.Fatalf("expected exactly 3 top-rank hits across 2 batches, got %d", topCount)
+	}
+}
+
+func TestLoopbackAddrInUseDetectionAndRetry(t *testing.T) {
+	if !isAddrInUseError(syscall.Errno(10048)) {
+		t.Fatal("expected WSAEADDRINUSE (10048) to be detected")
+	}
+	if !isAddrInUseError(errors.New("listen tcp 127.0.0.1:28080: bind: address already in use")) {
+		t.Fatal("expected address already in use text to be detected")
+	}
+	if isAddrInUseError(errors.New("permission denied")) {
+		t.Fatal("did not expect permission denied to match addr-in-use")
+	}
+
+	var attempts atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := probeNodeBatch(ctx, []happ.Endpoint{{Kind: happ.KindVLESS}}, 0, func(ports []int) (func(), error) {
+		if attempts.Add(1) == 1 {
+			return nil, fmt.Errorf("bind: %w", syscall.Errno(10048))
+		}
+		cancel()
+		return func() {}, nil
+	})
+	if attempts.Load() != 2 {
+		t.Fatalf("expected probeNodeBatch to retry once on WSAEADDRINUSE, got attempts=%d err=%v", attempts.Load(), err)
+	}
+
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	var preCalls atomic.Int32
+	_, err = probeNodeBatch(preCanceled, []happ.Endpoint{{Kind: happ.KindVLESS}}, 0, func(ports []int) (func(), error) {
+		preCalls.Add(1)
+		return func() {}, nil
+	})
+	if !errors.Is(err, context.Canceled) || preCalls.Load() != 0 {
+		t.Fatalf("expected pre-canceled probeNodeBatch to return context.Canceled without starting batch, calls=%d err=%v", preCalls.Load(), err)
+	}
+}
+
+func TestSingBoxBatchUsesLocalDNSAndReserveTCPUDPPorts(t *testing.T) {
+	ep := sampleVlessEndpoint()
+	cfgBytes, err := buildSingBoxBatchConfig([]happ.Endpoint{ep}, []int{28991})
+	if err != nil {
+		t.Fatalf("buildSingBoxBatchConfig failed: %v", err)
+	}
+	if strings.Contains(string(cfgBytes), "77.88.8.8") {
+		t.Fatalf("sing-box batch config must not hardcode 77.88.8.8: %s", string(cfgBytes))
+	}
+	_, opts, err := ParseSingBoxOptions(cfgBytes)
+	if err != nil {
+		t.Fatalf("ParseSingBoxOptions failed: %v", err)
+	}
+	if opts.DNS == nil || opts.DNS.Final != "local-dns" || len(opts.DNS.Servers) != 1 || opts.DNS.Servers[0].Type != "local" {
+		t.Fatalf("expected sing-box batch DNS to use local-dns type=local, got %+v", opts.DNS)
+	}
+
+	ports, err := reserveLoopbackTCPUDPPorts(2)
+	if err != nil {
+		t.Fatalf("reserveLoopbackTCPUDPPorts failed: %v", err)
+	}
+	if len(ports) != 2 || ports[0] == ports[1] {
+		t.Fatalf("expected 2 distinct TCP+UDP ports, got %v", ports)
+	}
+	for _, p := range ports {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			t.Fatalf("reserved port %d TCP bind failed: %v", p, err)
+		}
+		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", p))
+		_ = ln.Close()
+		if err != nil {
+			t.Fatalf("reserved port %d UDP bind failed: %v", p, err)
+		}
+		_ = pc.Close()
+	}
+}
+
+func TestStartWithOptionsContextRespectsCancel(t *testing.T) {
+	mgr := NewManager()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ep := happ.Endpoint{
+		Kind:   happ.KindSmartDNS,
+		Server: "198.51.100.1",
+		Raw:    "smartdns://198.51.100.1",
+	}
+	err := mgr.StartWithOptionsContext(ctx, ep, 28995, VPNOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if mgr.Running() {
+		t.Fatal("manager must not be running after canceled StartWithOptionsContext")
 	}
 }

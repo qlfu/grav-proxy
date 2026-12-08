@@ -2,12 +2,14 @@ package patcher
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestUpsertAndStripProxyPacArg(t *testing.T) {
@@ -168,4 +170,414 @@ func TestBrowserPACCorruptJSONPreservation(t *testing.T) {
 	if err != nil || !bytes.Equal(afterRestore, corrupt) {
 		t.Fatalf("corrupt backup was removed or modified during restore: err=%v content=%q", err, afterRestore)
 	}
+}
+
+func TestUpsertCommandPacArgTokenizerEdgeCases(t *testing.T) {
+	pacURL := "http://127.0.0.1:28081/proxy.pac?v=2"
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "double_dash_before_percent1",
+			in:   `"C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1"`,
+			want: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 -- "%1"`,
+		},
+		{
+			name: "compound_token_with_double_dash_and_separator",
+			in:   `"C:\Program Files\Google\Chrome\Application\chrome.exe" -profile="my--profile" -- "%1"`,
+			want: `"C:\Program Files\Google\Chrome\Application\chrome.exe" -profile="my--profile" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 -- "%1"`,
+		},
+		{
+			name: "compound_token_with_double_dash_no_separator",
+			in:   `"C:\Program Files\Google\Chrome\Application\chrome.exe" -profile="my--profile" "%1"`,
+			want: `"C:\Program Files\Google\Chrome\Application\chrome.exe" -profile="my--profile" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 "%1"`,
+		},
+		{
+			name: "quoted_double_spaces_and_single_argument",
+			in:   `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile  1" --single-argument %1`,
+			want: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile  1" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 --single-argument %1`,
+		},
+		{
+			name: "marker_inside_quoted_value_ignored",
+			in:   `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile="a --single-argument b" -- "%1"`,
+			want: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile="a --single-argument b" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 -- "%1"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := upsertCommandPacArg(tc.in, pacURL)
+			if got != tc.want {
+				t.Fatalf("upsertCommandPacArg:\ngot:  %q\nwant: %q", got, tc.want)
+			}
+			got2 := upsertCommandPacArg(got, pacURL)
+			if got2 != tc.want {
+				t.Fatalf("upsertCommandPacArg not idempotent:\ngot:  %q\nwant: %q", got2, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripProxyPacArgPreservesQuotedSpacesAndThirdPartyPAC(t *testing.T) {
+	in := `--profile-directory="My  Profile" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 --proxy-pac-url=http://127.0.0.1:9999/other.pac --user-data-dir="C:\My  Dir"`
+	got := stripProxyPacArg(in)
+	want := `--profile-directory="My  Profile" --proxy-pac-url=http://127.0.0.1:9999/other.pac --user-data-dir="C:\My  Dir"`
+	if got != want {
+		t.Fatalf("stripProxyPacArg:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	inQuoted := `--profile-directory="Work  Space" --proxy-pac-url="http://127.0.0.1:28081/proxy.pac"`
+	gotQuoted := stripProxyPacArg(inQuoted)
+	wantQuoted := `--profile-directory="Work  Space"`
+	if gotQuoted != wantQuoted {
+		t.Fatalf("stripProxyPacArg quoted:\ngot:  %q\nwant: %q", gotQuoted, wantQuoted)
+	}
+}
+
+func TestBrowserPACNeedsReapplyChecksAllSources(t *testing.T) {
+	dataDir := t.TempDir()
+	lnkDir := t.TempDir()
+	chromeLnk := filepath.Join(lnkDir, "Chrome.lnk")
+	pacURL := "http://127.0.0.1:28081/proxy.pac?v=2"
+
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", chromeLnk)
+		if err != nil {
+			return err
+		}
+		sc := scVar.ToIDispatch()
+		_, _ = oleutil.PutProperty(sc, "TargetPath", `C:\Program Files\Google\Chrome\Application\chrome.exe`)
+		_, _ = oleutil.PutProperty(sc, "Arguments", `--profile-directory="Default"`)
+		_, err = oleutil.CallMethod(sc, "Save")
+		sc.Release()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := applyBrowserPACFlagsIn(dataDir, pacURL, false, []string{lnkDir}); err != nil {
+		t.Fatal(err)
+	}
+	if BrowserPACNeedsReapply(dataDir, pacURL) {
+		t.Fatal("expected BrowserPACNeedsReapply=false immediately after apply")
+	}
+	if !BrowserPACNeedsReapply(dataDir, "http://127.0.0.1:29999/proxy.pac?v=2") {
+		t.Fatal("expected BrowserPACNeedsReapply=true when PACURL changes")
+	}
+
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", chromeLnk)
+		if err != nil {
+			return err
+		}
+		sc := scVar.ToIDispatch()
+		_, _ = oleutil.PutProperty(sc, "Arguments", `--profile-directory="Default"`)
+		_, err = oleutil.CallMethod(sc, "Save")
+		sc.Release()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !BrowserPACNeedsReapply(dataDir, pacURL) {
+		t.Fatal("expected BrowserPACNeedsReapply=true when shortcut loses PAC flag")
+	}
+
+	reg := newMemRegStore()
+	progID := "TestPACChromeHTML"
+	if err := writeHKCUProgIDCommandWith(reg, progID, `"C:\Chrome\chrome.exe" --proxy-pac-url=`+pacURL+` -- "%1"`, registry.SZ); err != nil {
+		t.Fatal(err)
+	}
+	handlerDataDir := t.TempDir()
+	if err := saveBrowserPACBackup(handlerDataDir, browserPACBackup{
+		PACURL: pacURL,
+		Handlers: []BrowserPACHandlerBackup{
+			{ProgID: progID, HadHKCU: false},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if browserPACNeedsReapplyWith(handlerDataDir, pacURL, withWScriptShell, reg) {
+		t.Fatal("expected browserPACNeedsReapplyWith=false when handler has expected PAC flag")
+	}
+	if err := writeHKCUProgIDCommandWith(reg, progID, `"C:\Chrome\chrome.exe" -- "%1"`, registry.SZ); err != nil {
+		t.Fatal(err)
+	}
+	if !browserPACNeedsReapplyWith(handlerDataDir, pacURL, withWScriptShell, reg) {
+		t.Fatal("expected browserPACNeedsReapplyWith=true when handler loses PAC flag")
+	}
+}
+
+func TestDeleteHKCUProgIDPreservesNonEmptyParentAndExpandSZ(t *testing.T) {
+	reg := newMemRegStore()
+	progID := "TestPACPreserveHTML"
+	progRoot := `Software\Classes\` + progID
+
+	k, _, err := reg.CreateKey(registry.CURRENT_USER, progRoot, registry.SET_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.SetStringValue("CustomUserValue", "keep-me"); err != nil {
+		_ = k.Close()
+		t.Fatal(err)
+	}
+	_ = k.Close()
+
+	expandCmd := `"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" -- "%1"`
+	if err := writeHKCUProgIDCommandWith(reg, progID, expandCmd, registry.EXPAND_SZ); err != nil {
+		t.Fatal(err)
+	}
+	gotCmd, gotType, hadHKCU := readProgIDCommandWith(reg, progID)
+	if !hadHKCU || gotCmd != expandCmd || gotType != registry.EXPAND_SZ {
+		t.Fatalf("readProgIDCommandWith mismatch: cmd=%q type=%d hadHKCU=%v", gotCmd, gotType, hadHKCU)
+	}
+
+	if err := deleteHKCUProgIDCommandWith(reg, progID); err != nil {
+		t.Fatalf("deleteHKCUProgIDCommandWith failed: %v", err)
+	}
+
+	rk, err := reg.OpenKey(registry.CURRENT_USER, progRoot, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("parent ProgID key with user value was deleted: %v", err)
+	}
+	val, _, vErr := rk.GetStringValue("CustomUserValue")
+	_ = rk.Close()
+	if vErr != nil || val != "keep-me" {
+		t.Fatalf("expected CustomUserValue=keep-me to survive, got %q err=%v", val, vErr)
+	}
+	if cmdK, cErr := reg.OpenKey(registry.CURRENT_USER, progRoot+`\shell\open\command`, registry.QUERY_VALUE); cErr == nil {
+		_ = cmdK.Close()
+		t.Fatal("expected empty shell\\open\\command key to be removed")
+	}
+}
+
+func TestBuildHandlerAndRunBackupStripsPreExistingGravProxyPAC(t *testing.T) {
+	baseCmd := `"C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1`
+	patchedCmd := `"C:\Program Files\Google\Chrome\Application\chrome.exe" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 --single-argument %1`
+
+	sameAsHKLM := buildHandlerBackup("ChromeHTML", patchedCmd, registry.SZ, true, baseCmd)
+	if sameAsHKLM.HadHKCU || sameAsHKLM.OrigCmd != "" {
+		t.Fatalf("expected HadHKCU=false OrigCmd=\"\" when stripped HKCU matches HKLM, got %+v", sameAsHKLM)
+	}
+
+	customHKCU := `"C:\Program Files\Google\Chrome\Application\chrome.exe" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac --profile-directory="Work" --single-argument %1`
+	diffFromHKLM := buildHandlerBackup("ChromeHTML", customHKCU, registry.EXPAND_SZ, true, baseCmd)
+	wantOrig := `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Work" --single-argument %1`
+	if !diffFromHKLM.HadHKCU || diffFromHKLM.OrigCmd != wantOrig || diffFromHKLM.ValType != registry.EXPAND_SZ {
+		t.Fatalf("expected HadHKCU=true with stripped OrigCmd, got %+v", diffFromHKLM)
+	}
+
+	unpatchedHKCU := buildHandlerBackup("ChromeHTML", baseCmd, registry.SZ, true, baseCmd)
+	if !unpatchedHKCU.HadHKCU || unpatchedHKCU.OrigCmd != baseCmd {
+		t.Fatalf("expected pre-existing unpatched HKCU override to keep HadHKCU=true, got %+v", unpatchedHKCU)
+	}
+
+	hklmOnly := buildHandlerBackup("ChromeHTML", baseCmd, registry.SZ, false, baseCmd)
+	if hklmOnly.HadHKCU || hklmOnly.OrigCmd != "" {
+		t.Fatalf("expected HKLM-only backup to have HadHKCU=false OrigCmd=\"\", got %+v", hklmOnly)
+	}
+
+	runBak := buildRunBackup("Gemini", `"C:\Users\User\AppData\Local\Google\Gemini\Gemini.exe" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2 --autostart`, registry.EXPAND_SZ)
+	wantRun := `"C:\Users\User\AppData\Local\Google\Gemini\Gemini.exe" --autostart`
+	if runBak.OrigCmd != wantRun || runBak.ValType != registry.EXPAND_SZ {
+		t.Fatalf("expected Run backup OrigCmd=%q type=%d, got %+v", wantRun, registry.EXPAND_SZ, runBak)
+	}
+}
+
+func TestApplyBrowserPACSecondWScriptFailureRollsBackNewEntries(t *testing.T) {
+	dataDir := t.TempDir()
+	lnkDir := t.TempDir()
+	oldLnk := filepath.Join(lnkDir, "OldChrome.lnk")
+	newLnk := filepath.Join(lnkDir, "NewChrome.lnk")
+
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		for _, p := range []string{oldLnk, newLnk} {
+			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", p)
+			if err != nil {
+				return err
+			}
+			sc := scVar.ToIDispatch()
+			_, _ = oleutil.PutProperty(sc, "TargetPath", `C:\Program Files\Google\Chrome\Application\chrome.exe`)
+			_, _ = oleutil.PutProperty(sc, "Arguments", `--profile-directory="Default"`)
+			_, err = oleutil.CallMethod(sc, "Save")
+			sc.Release()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("create test shortcuts: %v", err)
+	}
+
+	if err := saveBrowserPACBackup(dataDir, browserPACBackup{
+		PACURL: "http://127.0.0.1:28081/proxy.pac?v=2",
+		Shortcuts: []BrowserPACShortcutBackup{
+			{ShortcutPath: oldLnk, Arguments: `--profile-directory="Default"`},
+		},
+	}); err != nil {
+		t.Fatalf("seed backup: %v", err)
+	}
+
+	calls := 0
+	simErr := errors.New("simulated WScript.Shell failure")
+	wscriptFailSecond := func(fn func(*ole.IDispatch) error) error {
+		calls++
+		if calls == 1 {
+			return withWScriptShell(fn)
+		}
+		return simErr
+	}
+
+	sum, err := applyBrowserPACFlagsWith(dataDir, "http://127.0.0.1:28099/proxy.pac?v=2", false, []string{lnkDir}, wscriptFailSecond)
+	if err == nil || !errors.Is(err, simErr) {
+		t.Fatalf("expected wrapped simulated error, got sum=%+v err=%v", sum, err)
+	}
+	if sum.Shortcuts != 0 {
+		t.Fatalf("expected 0 patched shortcuts on COM failure, got %+v", sum)
+	}
+
+	bak, loadErr := loadBrowserPACBackup(dataDir)
+	if loadErr != nil {
+		t.Fatalf("load rolled-back backup: %v", loadErr)
+	}
+	if len(bak.Shortcuts) != 1 || filepath.Clean(bak.Shortcuts[0].ShortcutPath) != filepath.Clean(oldLnk) {
+		t.Fatalf("expected only pre-existing shortcut %q in rolled-back backup, got %+v", oldLnk, bak.Shortcuts)
+	}
+}
+
+func TestStripProxyPacArgUsesIsOurPACURL(t *testing.T) {
+	in := `--proxy-pac-url=http://127.0.0.1:1080/proxy.pac --proxy-pac-url=http://127.0.0.1:28081/proxy.pac --proxy-pac-url=http://127.0.0.1:29000/proxy.pac?v=2 --proxy-pac-url=http://127.0.0.1:29001/proxy.pac?gravproxy=1`
+	got := stripProxyPacArg(in)
+	want := `--proxy-pac-url=http://127.0.0.1:1080/proxy.pac`
+	if got != want {
+		t.Fatalf("stripProxyPacArg must preserve unrelated loopback /proxy.pac:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestIsAnyChromiumBrowserRunningVendorPathCheck(t *testing.T) {
+	makeEnum := func(procs []struct {
+		pid  uint32
+		name string
+	}) func(func(uint32, uint32, string) bool) bool {
+		return func(fn func(uint32, uint32, string) bool) bool {
+			for _, p := range procs {
+				if !fn(p.pid, 0, p.name) {
+					break
+				}
+			}
+			return true
+		}
+	}
+
+	if isAnyChromiumBrowserRunningWith(
+		makeEnum([]struct {
+			pid  uint32
+			name string
+		}{{10, "browser.exe"}, {11, "launcher.exe"}}),
+		func(pid uint32) string {
+			if pid == 10 {
+				return `C:\SomeApp\browser.exe`
+			}
+			return `C:\Games\GameLauncher\launcher.exe`
+		},
+	) {
+		t.Fatal("unrelated browser.exe / launcher.exe must not be detected as Chromium browsers")
+	}
+
+	if isAnyChromiumBrowserRunningWith(
+		makeEnum([]struct {
+			pid  uint32
+			name string
+		}{{10, "browser.exe"}}),
+		func(uint32) string { return "" },
+	) {
+		t.Fatal("browser.exe with unreadable image path must not trigger false positive")
+	}
+
+	if !isAnyChromiumBrowserRunningWith(
+		makeEnum([]struct {
+			pid  uint32
+			name string
+		}{{20, "browser.exe"}}),
+		func(uint32) string { return `C:\Users\U\AppData\Local\Yandex\YandexBrowser\Application\browser.exe` },
+	) {
+		t.Fatal("expected Yandex browser.exe to match")
+	}
+
+	if !isAnyChromiumBrowserRunningWith(
+		makeEnum([]struct {
+			pid  uint32
+			name string
+		}{{21, "launcher.exe"}}),
+		func(uint32) string { return `C:\Users\U\AppData\Local\Programs\Opera\launcher.exe` },
+	) {
+		t.Fatal("expected Opera launcher.exe to match")
+	}
+
+	if !isAnyChromiumBrowserRunningWith(
+		makeEnum([]struct {
+			pid  uint32
+			name string
+		}{{22, "chrome.exe"}}),
+		func(uint32) string { return "" },
+	) {
+		t.Fatal("expected chrome.exe to match directly")
+	}
+}
+
+func TestApplyBrowserPACPropagatesScanAndRegistryErrors(t *testing.T) {
+	t.Run("first COM scan pass error propagated", func(t *testing.T) {
+		dataDir := t.TempDir()
+		lnkDir := t.TempDir()
+		dummyLnk := filepath.Join(lnkDir, "Chrome.lnk")
+		if err := os.WriteFile(dummyLnk, []byte("lnk"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		scanErr := errors.New("COM scan init failed")
+		_, err := applyBrowserPACFlagsWithReg(
+			dataDir,
+			"http://127.0.0.1:28081/proxy.pac?v=2",
+			false,
+			[]string{lnkDir},
+			func(func(*ole.IDispatch) error) error { return scanErr },
+			newMemRegStore(),
+		)
+		if !errors.Is(err, scanErr) {
+			t.Fatalf("expected first COM pass error to propagate, got %v", err)
+		}
+	})
+
+	t.Run("handler and run registry write errors propagated", func(t *testing.T) {
+		reg := newMemRegStore()
+		if err := writeHKCUProgIDCommandWith(reg, "ChromeHTML", `"C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1"`, registry.SZ); err != nil {
+			t.Fatal(err)
+		}
+		rk, _, err := reg.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rk.SetStringValue("Gemini", `"C:\Users\U\AppData\Local\Google\Gemini\Gemini.exe" --autostart`)
+		_ = rk.Close()
+
+		writeErr := errors.New("simulated reg write denied")
+		reg.setStringErr = func(path, name string) error {
+			return writeErr
+		}
+
+		sum, err := applyBrowserPACFlagsWithReg(
+			t.TempDir(),
+			"http://127.0.0.1:28081/proxy.pac?v=2",
+			true,
+			[]string{t.TempDir()},
+			func(fn func(*ole.IDispatch) error) error { return nil },
+			reg,
+		)
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("expected registry write error to propagate, got sum=%+v err=%v", sum, err)
+		}
+		if sum.Handlers != 0 || sum.RunEntries != 0 {
+			t.Fatalf("expected 0 patched handlers/runs on write error, got %+v", sum)
+		}
+	})
 }

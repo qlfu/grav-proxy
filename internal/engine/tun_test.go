@@ -3,8 +3,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +15,10 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/common/srs"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
 
 	"github.com/qlfu/grav-proxy/internal/happ"
 )
@@ -86,7 +91,7 @@ func TestBuildSingBoxTUNConfig_RUBlockedAndGlobal(t *testing.T) {
 			name:         "ru-blocked-direct-vless",
 			mode:         VPNModeRUBlocked,
 			wantFinal:    "direct-out",
-			wantDNSFinal: "direct-dns",
+			wantDNSFinal: "local-dns",
 			wantRuleSets: []string{RuleSetRefilterDomains, RuleSetItdogRUInside, RuleSetRefilterIPs},
 		},
 		{
@@ -94,7 +99,7 @@ func TestBuildSingBoxTUNConfig_RUBlockedAndGlobal(t *testing.T) {
 			mode:          VPNModeRUBlocked,
 			xraySocksPort: 38111,
 			wantFinal:     "direct-out",
-			wantDNSFinal:  "direct-dns",
+			wantDNSFinal:  "local-dns",
 			wantRuleSets:  []string{RuleSetRefilterDomains, RuleSetItdogRUInside, RuleSetRefilterIPs},
 		},
 		{
@@ -129,8 +134,45 @@ func TestBuildSingBoxTUNConfig_RUBlockedAndGlobal(t *testing.T) {
 			if opts.DNS == nil || opts.DNS.Final != tc.wantDNSFinal {
 				t.Fatalf("dns.final = %v, want %q", opts.DNS, tc.wantDNSFinal)
 			}
+			if opts.DNS.Strategy != option.DomainStrategy(C.DomainStrategyIPv4Only) {
+				t.Fatalf("dns.strategy = %v, want ipv4_only", opts.DNS.Strategy)
+			}
 			if len(opts.Inbounds) != 2 {
 				t.Fatalf("expected 2 inbounds (mixed + tun), got %d", len(opts.Inbounds))
+			}
+			var tunOpts *option.TunInboundOptions
+			for _, in := range opts.Inbounds {
+				if in.Type == C.TypeTun {
+					tunOpts, _ = in.Options.(*option.TunInboundOptions)
+				}
+			}
+			if tunOpts == nil {
+				t.Fatalf("missing tun inbound options in parsed config")
+			}
+			if !tunOpts.AutoRoute || !tunOpts.StrictRoute {
+				t.Fatalf("tun auto_route=%v strict_route=%v, want both true", tunOpts.AutoRoute, tunOpts.StrictRoute)
+			}
+			if tunOpts.DNSMode != "" && tunOpts.DNSMode != "hijack" {
+				t.Fatalf("tun dns_mode = %q, want empty (default hijack) or hijack", tunOpts.DNSMode)
+			}
+			wantTUNPrefix := netip.MustParsePrefix(DefaultTUNAddress)
+			if len(tunOpts.Address) != 1 || tunOpts.Address[0] != wantTUNPrefix {
+				t.Fatalf("tun address = %v, want IPv4-only [%s]", tunOpts.Address, wantTUNPrefix)
+			}
+			excludes := make(map[netip.Prefix]bool, len(tunOpts.RouteExcludeAddress))
+			for _, p := range tunOpts.RouteExcludeAddress {
+				excludes[p] = true
+			}
+			for _, want := range []string{
+				"127.0.0.0/8",
+				"10.0.0.0/8",
+				"172.16.0.0/12",
+				"192.168.0.0/16",
+				"89.124.93.100/32",
+			} {
+				if !excludes[netip.MustParsePrefix(want)] {
+					t.Fatalf("tun route_exclude_address missing %s (got %v)", want, tunOpts.RouteExcludeAddress)
+				}
 			}
 
 			var raw map[string]any
@@ -140,6 +182,25 @@ func TestBuildSingBoxTUNConfig_RUBlockedAndGlobal(t *testing.T) {
 			rawStr := string(cfgBytes)
 			if !strings.Contains(rawStr, `"89.124.93.100/32"`) {
 				t.Fatalf("expected VPS IP anti-loop exclusion 89.124.93.100/32 in TUN config")
+			}
+			if strings.Contains(rawStr, `"77.88.8.8"`) {
+				t.Fatalf("TUN config must not hardcode UDP DNS 77.88.8.8")
+			}
+			if opts.Route.DefaultDomainResolver == nil || opts.Route.DefaultDomainResolver.Server != "local-dns" {
+				t.Fatalf("expected route.default_domain_resolver=local-dns, got %+v", opts.Route.DefaultDomainResolver)
+			}
+			for _, srv := range opts.DNS.Servers {
+				if srv.Tag == "direct-dns" {
+					t.Fatalf("unexpected hardcoded direct-dns server in TUN config: %+v", opts.DNS.Servers)
+				}
+			}
+			if tc.xraySocksPort == 0 {
+				outs := raw["outbounds"].([]any)
+				vps := outs[0].(map[string]any)
+				dr, _ := vps["domain_resolver"].(map[string]any)
+				if dr == nil || dr["server"] != "local-dns" {
+					t.Fatalf("expected vpsOut domain_resolver=local-dns, got %+v", vps["domain_resolver"])
+				}
 			}
 			for _, rsTag := range tc.wantRuleSets {
 				if !strings.Contains(rawStr, `"`+rsTag+`"`) {
@@ -182,6 +243,17 @@ func TestBuildSingBoxTUNConfig_FallbackWithoutSRS(t *testing.T) {
 }
 
 func TestBuildXraySocksConfig_Valid(t *testing.T) {
+	origDefault := defaultPhysicalInterfaceFn
+	origByName := interfaceByNameFn
+	t.Cleanup(func() {
+		defaultPhysicalInterfaceFn = origDefault
+		interfaceByNameFn = origByName
+	})
+	defaultPhysicalInterfaceFn = func() (string, int) { return "Ethernet", 5 }
+	interfaceByNameFn = func(name string) (*net.Interface, error) {
+		return &net.Interface{Index: 5, Name: name, Flags: net.FlagUp}, nil
+	}
+
 	ep := sampleVlessEndpoint()
 	ep.Transport = "xhttp"
 	ep.Path = "/xhttp"
@@ -192,6 +264,271 @@ func TestBuildXraySocksConfig_Valid(t *testing.T) {
 	}
 	if len(cfg.Inbound) != 1 || cfg.Inbound[0].Tag != "socks-in" {
 		t.Fatalf("unexpected xray socks inbound: %+v", cfg.Inbound)
+	}
+}
+
+func TestDefaultPhysicalInterfaceSkipsGravProxyTUN(t *testing.T) {
+	name, idx := DefaultPhysicalInterface()
+	if name == "" && idx == 0 {
+		t.Skip("no default IPv4 route on host")
+	}
+	if strings.EqualFold(name, DefaultTUNInterfaceName) || strings.Contains(strings.ToLower(name), "wintun") {
+		t.Fatalf("DefaultPhysicalInterface must skip TUN adapter, got %q (idx=%d)", name, idx)
+	}
+}
+
+func TestBuildXrayOutboundPreservesHostWithResolvedIP(t *testing.T) {
+	extractHost := func(t *testing.T, ep happ.Endpoint, resolvedIP string) string {
+		t.Helper()
+		ob, err := buildXrayOutboundWithOpts(ep, "vps-out", "Wi-Fi", resolvedIP)
+		if err != nil {
+			t.Fatalf("buildXrayOutboundWithOpts failed: %v", err)
+		}
+		if ob.Tag != "vps-out" {
+			t.Fatalf("unexpected tag: %q", ob.Tag)
+		}
+		scInst, err := ob.SenderSettings.GetInstance()
+		if err != nil {
+			t.Fatalf("SenderSettings.GetInstance: %v", err)
+		}
+		sc := scInst.(*proxyman.SenderConfig)
+		shInst, err := sc.StreamSettings.TransportSettings[0].Settings.GetInstance()
+		if err != nil {
+			t.Fatalf("TransportSettings[0].Settings.GetInstance: %v", err)
+		}
+		return shInst.(*splithttp.Config).Host
+	}
+
+	t.Run("no-host-no-sni-uses-server", func(t *testing.T) {
+		ep := sampleVlessEndpoint()
+		ep.Server = "se-arn-15.never-ever.auction"
+		ep.SNI = ""
+		ep.Host = ""
+		ep.Security = "tls"
+		ep.PBK = ""
+		ep.SID = ""
+		ep.Flow = ""
+		ep.Transport = "xhttp"
+		ep.Path = "/xhttp"
+
+		if got := extractHost(t, ep, "84.32.106.35"); got != "se-arn-15.never-ever.auction" {
+			t.Fatalf("splithttp.Config.Host = %q, want %q", got, "se-arn-15.never-ever.auction")
+		}
+	})
+
+	t.Run("cdn-sni-preserved-over-edge-server", func(t *testing.T) {
+		ep := sampleVlessEndpoint()
+		ep.Server = "edge-01.cdn-node.net"
+		ep.SNI = "app.cdn.example.com"
+		ep.Host = ""
+		ep.Security = "tls"
+		ep.PBK = ""
+		ep.SID = ""
+		ep.Flow = ""
+		ep.Transport = "xhttp"
+		ep.Path = "/xhttp"
+
+		if got := extractHost(t, ep, "84.32.106.35"); got != "app.cdn.example.com" {
+			t.Fatalf("splithttp.Config.Host = %q, want CDN SNI %q", got, "app.cdn.example.com")
+		}
+	})
+
+	t.Run("explicit-host-preserved", func(t *testing.T) {
+		ep := sampleVlessEndpoint()
+		ep.Server = "edge-01.cdn-node.net"
+		ep.SNI = "sni.example.com"
+		ep.Host = "custom.example.com"
+		ep.Security = "tls"
+		ep.PBK = ""
+		ep.SID = ""
+		ep.Flow = ""
+		ep.Transport = "xhttp"
+		ep.Path = "/xhttp"
+
+		if got := extractHost(t, ep, "84.32.106.35"); got != "custom.example.com" {
+			t.Fatalf("splithttp.Config.Host = %q, want explicit host %q", got, "custom.example.com")
+		}
+	})
+}
+
+func TestTUNConfig_ReverseMappingLocalDNSAndScopedXHTTPQUICReject(t *testing.T) {
+	tmp := t.TempDir()
+	rsDir := RuleSetsDir(tmp)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "refilter-domains.srs"), []string{"instagram.com"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "refilter-ips.srs"), nil, []string{"157.240.0.0/16"})
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "itdog-ru-inside.srs"), []string{"youtube.com"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "geosite-ru.srs"), []string{"sberbank.ru"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "geoip-ru.srs"), nil, []string{"77.88.0.0/18"})
+
+	ep := sampleVlessEndpoint()
+	isUDP443Reject := func(d option.DefaultRule) bool {
+		if d.Action != C.RuleActionTypeReject {
+			return false
+		}
+		hasUDP := false
+		for _, n := range d.Network {
+			if n == "udp" {
+				hasUDP = true
+			}
+		}
+		has443 := false
+		for _, p := range d.Port {
+			if p == 443 {
+				has443 = true
+			}
+		}
+		return hasUDP && has443
+	}
+
+	t.Run("ru-blocked-xhttp-scoped-quic-reject-and-dns", func(t *testing.T) {
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeRUBlocked,
+			DataDir: tmp,
+		}, 38111, "warn")
+		if err != nil {
+			t.Fatalf("BuildSingBoxTUNConfig: %v", err)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions: %v", err)
+		}
+		if !opts.DNS.ReverseMapping {
+			t.Fatal("expected dns.reverse_mapping=true")
+		}
+		foundLocalDNS := false
+		for _, srv := range opts.DNS.Servers {
+			if srv.Tag == "local-dns" && srv.Type == C.DNSTypeLocal {
+				foundLocalDNS = true
+			}
+		}
+		if !foundLocalDNS {
+			t.Fatalf("expected local-dns server with type=local in %+v", opts.DNS.Servers)
+		}
+		foundLocalRule := false
+		for _, r := range opts.DNS.Rules {
+			if r.Type == C.RuleTypeDefault && r.DefaultOptions.RouteOptions.Server == "local-dns" {
+				for _, suf := range r.DefaultOptions.DomainSuffix {
+					if suf == "home.arpa" {
+						foundLocalRule = true
+					}
+				}
+			}
+		}
+		if !foundLocalRule {
+			t.Fatalf("expected local domains DNS rule targeting local-dns")
+		}
+
+		vpsRules := 0
+		for i, r := range opts.Route.Rules {
+			d := r.DefaultOptions
+			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 {
+				t.Fatalf("ru-blocked mode must not contain blanket udp/443 reject (index %d)", i)
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" {
+				vpsRules++
+				if i == 0 || !isUDP443Reject(opts.Route.Rules[i-1].DefaultOptions) {
+					t.Fatalf("vps-out rule[%d] must be preceded by scoped udp/443 reject", i)
+				}
+			}
+		}
+		if vpsRules < 4 {
+			t.Fatalf("expected at least 4 proxied vps-out rules, got %d", vpsRules)
+		}
+
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New: %v", err)
+		}
+		_ = inst.Close()
+	})
+
+	t.Run("global-xhttp-quic-reject-after-ru-direct", func(t *testing.T) {
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeGlobal,
+			DataDir: tmp,
+		}, 38111, "warn")
+		if err != nil {
+			t.Fatalf("BuildSingBoxTUNConfig: %v", err)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions: %v", err)
+		}
+		lastDirectRUIdx := -1
+		blanketRejectIdx := -1
+		for i, r := range opts.Route.Rules {
+			d := r.DefaultOptions
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && (len(d.RuleSet) > 0 || len(d.DomainSuffix) > 5) {
+				lastDirectRUIdx = i
+			}
+			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 {
+				blanketRejectIdx = i
+			}
+		}
+		if lastDirectRUIdx < 0 || blanketRejectIdx <= lastDirectRUIdx {
+			t.Fatalf("global catch-all udp/443 reject (idx=%d) must come after RU direct rules (idx=%d)", blanketRejectIdx, lastDirectRUIdx)
+		}
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New: %v", err)
+		}
+		_ = inst.Close()
+	})
+
+	t.Run("tun-ws-cdn-host-uses-sni-not-server", func(t *testing.T) {
+		wsEP := sampleVlessEndpoint()
+		wsEP.Server = "edge-01.cdn-node.net"
+		wsEP.SNI = "cdn.example.com"
+		wsEP.Host = ""
+		wsEP.Security = "tls"
+		wsEP.PBK = ""
+		wsEP.SID = ""
+		wsEP.Flow = ""
+		wsEP.Transport = "ws"
+		wsEP.Path = "/ws"
+
+		cfgBytes, err := buildSingBoxTUNConfigWithResolved(wsEP, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeRUBlocked,
+			DataDir: tmp,
+		}, 0, []string{"203.0.113.55"}, true, "warn")
+		if err != nil {
+			t.Fatalf("buildSingBoxTUNConfigWithResolved: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(cfgBytes, &raw); err != nil {
+			t.Fatal(err)
+		}
+		outs := raw["outbounds"].([]any)
+		vps := outs[0].(map[string]any)
+		if vps["server"] != "203.0.113.55" {
+			t.Fatalf("expected server=203.0.113.55, got %v", vps["server"])
+		}
+		tr := vps["transport"].(map[string]any)
+		hdrs := tr["headers"].(map[string]any)
+		if hdrs["Host"] != "cdn.example.com" {
+			t.Fatalf("expected WS Host=cdn.example.com, got %v", hdrs["Host"])
+		}
+	})
+}
+
+func TestStartSingBoxBatchStartsCleanly(t *testing.T) {
+	ports, err := ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatalf("ReserveLoopbackPorts: %v", err)
+	}
+	stop, err := startSingBoxBatch([]happ.Endpoint{sampleVlessEndpoint()}, ports)
+	if err != nil {
+		t.Fatalf("startSingBoxBatch failed: %v", err)
+	}
+	defer stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := waitPortsReady(ctx, ports, 3*time.Second); err != nil {
+		t.Fatalf("waitPortsReady failed: %v", err)
 	}
 }
 
@@ -244,8 +581,8 @@ func TestEnsureRuleSets_DownloadAndValidateSRS(t *testing.T) {
 }
 
 func TestLiveRuleSetsDownloadAndSingBoxLoad(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live GitHub rule-set download in -short mode")
+	if testing.Short() || os.Getenv("GRAVPROXY_LIVE_TESTS") != "1" {
+		t.Skip("set GRAVPROXY_LIVE_TESTS=1 to run live GitHub rule-set download test")
 	}
 	tmp := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -278,5 +615,146 @@ func TestLiveRuleSetsDownloadAndSingBoxLoad(t *testing.T) {
 			t.Fatalf("box.New(%s) with REAL GitHub .srs failed: %v", mode, err)
 		}
 		_ = inst.Close()
+	}
+}
+
+func TestBuildOutboundMapConnectTimeoutAndLogSink(t *testing.T) {
+	ep := sampleVlessEndpoint()
+	out := BuildOutboundMap(ep, "vps-out")
+	if out["connect_timeout"] != "10s" {
+		t.Fatalf("expected connect_timeout=10s, got %v", out["connect_timeout"])
+	}
+	cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{Enabled: true, Mode: VPNModeGlobal, DataDir: t.TempDir()}, 0, "warn")
+	if err != nil {
+		t.Fatalf("BuildSingBoxTUNConfig: %v", err)
+	}
+	sbCtx, opts, err := ParseSingBoxOptions(cfgBytes)
+	if err != nil {
+		t.Fatalf("ParseSingBoxOptions: %v", err)
+	}
+	inst, err := box.New(box.Options{Context: sbCtx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New: %v", err)
+	}
+	defer inst.Close()
+
+	mgr := NewManager()
+	var gotLevel, gotMsg string
+	mgr.SetLogSink(func(level, msg string) {
+		gotLevel, gotMsg = level, msg
+	})
+	mgr.attachLogSink(inst)
+
+	adapter := &singBoxLogAdapter{sink: mgr.logSink}
+	adapter.WriteMessage(2, "dial tcp 77.90.36.77:443: i/o timeout")
+	if gotLevel != "CORE" || !strings.Contains(gotMsg, "i/o timeout") {
+		t.Fatalf("unexpected log sink output: level=%q msg=%q", gotLevel, gotMsg)
+	}
+}
+
+func TestBuildSingBoxTUNConfig_LocalDomainsUseLocalOutWithLocalDNS(t *testing.T) {
+	ep := sampleVlessEndpoint()
+	tmp := t.TempDir()
+
+	for _, mode := range []string{VPNModeRUBlocked, VPNModeGlobal} {
+		t.Run(mode, func(t *testing.T) {
+			cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+				Enabled: true,
+				Mode:    mode,
+				DataDir: tmp,
+			}, 0, "warn")
+			if err != nil {
+				t.Fatalf("BuildSingBoxTUNConfig(%s): %v", mode, err)
+			}
+
+			var raw map[string]any
+			if err := json.Unmarshal(cfgBytes, &raw); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+
+			outs := raw["outbounds"].([]any)
+			var localOut map[string]any
+			for _, item := range outs {
+				m := item.(map[string]any)
+				if m["tag"] == "local-out" {
+					localOut = m
+					break
+				}
+			}
+			if localOut == nil {
+				t.Fatalf("missing local-out outbound in TUN config")
+			}
+			if localOut["type"] != "direct" {
+				t.Fatalf("local-out type = %v, want direct", localOut["type"])
+			}
+			dr, _ := localOut["domain_resolver"].(map[string]any)
+			if dr == nil || dr["server"] != "local-dns" || dr["strategy"] != "ipv4_only" {
+				t.Fatalf("local-out domain_resolver = %+v, want {server:local-dns strategy:ipv4_only}", localOut["domain_resolver"])
+			}
+
+			ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+			if err != nil {
+				t.Fatalf("ParseSingBoxOptions(%s): %v", mode, err)
+			}
+			if len(opts.Route.Rules) < 3 {
+				t.Fatalf("expected at least 3 route rules, got %d", len(opts.Route.Rules))
+			}
+			localRule := opts.Route.Rules[2].DefaultOptions
+			if localRule.Action != C.RuleActionTypeRoute || localRule.RouteOptions.Outbound != "local-out" {
+				t.Fatalf("route.rules[2] = %+v, want route -> local-out", localRule)
+			}
+			gotSuffixes := make(map[string]bool, len(localRule.DomainSuffix))
+			for _, s := range localRule.DomainSuffix {
+				gotSuffixes[s] = true
+			}
+			for _, want := range []string{"localhost", "local", "lan", "home.arpa"} {
+				if !gotSuffixes[want] {
+					t.Fatalf("route.rules[2] missing domain_suffix %q (got %v)", want, localRule.DomainSuffix)
+				}
+			}
+
+			inst, err := box.New(box.Options{Context: ctx, Options: opts})
+			if err != nil {
+				t.Fatalf("box.New(%s) failed: %v", mode, err)
+			}
+			_ = inst.Close()
+		})
+	}
+}
+
+func TestTUNConfigIPv6BracketStripping(t *testing.T) {
+	ep := sampleVlessEndpoint()
+	ep.Server = "[2001:db8::1]"
+
+	cidrs := resolveServerDirectCIDRs(ep.Server)
+	if len(cidrs) != 1 || cidrs[0] != "2001:db8::1/128" {
+		t.Fatalf("resolveServerDirectCIDRs([2001:db8::1]) = %v, want [2001:db8::1/128]", cidrs)
+	}
+
+	cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+		Enabled: true,
+		Mode:    VPNModeRUBlocked,
+		DataDir: t.TempDir(),
+	}, 0, "warn")
+	if err != nil {
+		t.Fatalf("BuildSingBoxTUNConfig([2001:db8::1]): %v", err)
+	}
+	_, opts, err := ParseSingBoxOptions(cfgBytes)
+	if err != nil {
+		t.Fatalf("ParseSingBoxOptions: %v", err)
+	}
+	for _, r := range opts.DNS.Rules {
+		for _, d := range r.DefaultOptions.Domain {
+			if strings.Contains(d, "2001:db8::1") {
+				t.Fatalf("bracketed IPv6 literal must not be added to DNS domain rule: %+v", r.DefaultOptions)
+			}
+		}
+	}
+	for _, r := range opts.Route.Rules {
+		for _, d := range r.DefaultOptions.Domain {
+			if strings.Contains(d, "2001:db8::1") {
+				t.Fatalf("bracketed IPv6 literal must not be added to route domain rule: %+v", r.DefaultOptions)
+			}
+		}
 	}
 }

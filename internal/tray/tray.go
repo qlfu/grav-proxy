@@ -2,11 +2,13 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,10 +28,12 @@ import (
 )
 
 const (
+	wmNull          = 0x0000
 	wmAppTray       = 0x8000 + 1
 	wmCommand       = 0x0111
 	wmDestroy       = 0x0002
 	wmClose         = 0x0010
+	wmEndSession    = 0x0016
 	wmLButtonDblClk = 0x0203
 	wmRButtonUp     = 0x0205
 
@@ -68,33 +72,41 @@ const (
 	idElevateVPN = 113
 	idRefreshRS  = 114
 
-	failedNodeTTL    = 5 * time.Minute
-	happScanCooldown = 2 * time.Minute
+	failedNodeTTL           = 5 * time.Minute
+	happScanCooldown        = 2 * time.Minute
+	trayMutexName           = `Local\GravProxyTrayMutex`
+	trayMutexReplaceTimeout = 25 * time.Second
+	trayMutexPollInterval   = 100 * time.Millisecond
+	msgfltAllow             = 1
 )
 
 var (
-	user32                  = windows.NewLazySystemDLL("user32.dll")
-	shell32                 = windows.NewLazySystemDLL("shell32.dll")
-	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
-	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
-	procGetMessageW         = user32.NewProc("GetMessageW")
-	procTranslateMessage    = user32.NewProc("TranslateMessage")
-	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
-	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
-	procDestroyWindow       = user32.NewProc("DestroyWindow")
-	procPostMessageW        = user32.NewProc("PostMessageW")
-	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
-	procGetCursorPos        = user32.NewProc("GetCursorPos")
-	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW         = user32.NewProc("AppendMenuW")
-	procTrackPopupMenuEx    = user32.NewProc("TrackPopupMenuEx")
-	procDestroyMenu         = user32.NewProc("DestroyMenu")
-	procLoadImageW          = user32.NewProc("LoadImageW")
-	procDestroyIcon         = user32.NewProc("DestroyIcon")
-	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	user32                          = windows.NewLazySystemDLL("user32.dll")
+	shell32                         = windows.NewLazySystemDLL("shell32.dll")
+	kernel32                        = windows.NewLazySystemDLL("kernel32.dll")
+	procRegisterClassExW            = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW             = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW              = user32.NewProc("DefWindowProcW")
+	procGetMessageW                 = user32.NewProc("GetMessageW")
+	procTranslateMessage            = user32.NewProc("TranslateMessage")
+	procDispatchMessageW            = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage             = user32.NewProc("PostQuitMessage")
+	procDestroyWindow               = user32.NewProc("DestroyWindow")
+	procPostMessageW                = user32.NewProc("PostMessageW")
+	procSetForegroundWindow         = user32.NewProc("SetForegroundWindow")
+	procGetCursorPos                = user32.NewProc("GetCursorPos")
+	procCreatePopupMenu             = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW                 = user32.NewProc("AppendMenuW")
+	procTrackPopupMenuEx            = user32.NewProc("TrackPopupMenuEx")
+	procDestroyMenu                 = user32.NewProc("DestroyMenu")
+	procLoadImageW                  = user32.NewProc("LoadImageW")
+	procDestroyIcon                 = user32.NewProc("DestroyIcon")
+	procRegisterWindowMessageW      = user32.NewProc("RegisterWindowMessageW")
+	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
+	procShellNotifyIconW            = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW            = kernel32.NewProc("GetModuleHandleW")
+	trayWndProcOnce                 sync.Once
+	trayWndProcPtr                  uintptr
 )
 
 type wndClassExW struct {
@@ -145,57 +157,165 @@ type notifyIconDataW struct {
 }
 
 type Service struct {
-	dataDir         string
-	selfExe         string
-	token           string
-	cfg             config.Config
-	mgr             *engine.Manager
-	pacSrv          *pac.Server
-	logs            *LogBuffer
-	watcher         *appWatcher
-	startedAt       time.Time
-	hwnd            atomic.Uintptr
-	hIcon           uintptr
-	iconRemoved     atomic.Bool
-	paused            atomic.Bool
-	watchInFlight     atomic.Bool
-	stabilityInFlight atomic.Bool
-	rulesetInFlight   atomic.Bool
-	mu                sync.Mutex
-	recoverMu         sync.Mutex
-	activeInfo        string
-	lastPACState      string
-	lastCheckAt       string
-	lastCheckOk       bool
-	availUpd          *updater.ReleaseInfo
-	failedNodes       map[string]time.Time
-	recoverFailures   int
-	lastRecoverFail   time.Time
-	lastHappScanAt    time.Time
-	lastVPNProbeAt    time.Time
-	stopCh            chan struct{}
-	stopOnce          sync.Once
-	probeVlessFn      func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
-	probeStabilityFn  func(context.Context, []happ.Endpoint, time.Duration) ([]engine.NodeStabilityRecord, error)
-	findHappFn        func(...string) happ.HappDiscovery
-	detectVPNFn       func() string
-	checkDirectVPNFn  func(context.Context) (bool, string)
+	dataDir               string
+	selfExe               string
+	token                 string
+	cfg                   config.Config
+	mgr                   *engine.Manager
+	pacSrv                *pac.Server
+	logs                  *LogBuffer
+	watcher               *appWatcher
+	startedAt             time.Time
+	hwnd                  atomic.Uintptr
+	wmTaskbarCreated      atomic.Uint32
+	hIcon                 uintptr
+	iconRemoved           atomic.Bool
+	pacSrvStarted         atomic.Bool
+	paused                atomic.Bool
+	toggleInFlight        atomic.Bool
+	repickInFlight        atomic.Bool
+	elevateInFlight       atomic.Bool
+	watchInFlight         atomic.Bool
+	stabilityInFlight     atomic.Bool
+	rulesetInFlight       atomic.Bool
+	updateCheckInFlight   atomic.Bool
+	updateInstallInFlight atomic.Bool
+	mu                    sync.Mutex
+	recoverSemOnce        sync.Once
+	recoverSem            chan struct{}
+	pacMu                 sync.Mutex
+	trayIconMu            sync.Mutex
+	activeInfo            string
+	lastPACState          string
+	lastCheckAt           string
+	lastCheckOk           bool
+	availUpd              *updater.ReleaseInfo
+	failedNodes           map[string]time.Time
+	recoverFailures       int
+	lastRecoverFail       time.Time
+	lastHappScanAt        time.Time
+	lastVPNProbeAt        time.Time
+	startupTimers         []*time.Timer
+	stopCh                chan struct{}
+	stopOnce              sync.Once
+	pacRestoreOnce        sync.Once
+	loadConfigFn          func() (config.Config, error)
+	probeVlessFn          func(context.Context, []happ.Endpoint) ([]engine.VlessProbeResult, error)
+	probeSmartDNSFn       func(context.Context, []happ.Endpoint) ([]engine.SmartDNSProbeResult, error)
+	probeStabilityFn      func(context.Context, []happ.Endpoint, time.Duration) ([]engine.NodeStabilityRecord, error)
+	findHappFn            func(...string) happ.HappDiscovery
+	detectVPNFn           func() string
+	checkDirectVPNFn      func(context.Context) (bool, string)
+	checkProxyFn          func(int) (bool, int, string)
+	checkInternetFn       func(context.Context) bool
+	checkUpdateElevFn     func(string, bool) error
+	downloadUpdateFn      func(context.Context, *updater.ReleaseInfo, string) (string, error)
+	applyUpdateFn         func(string, string) error
+	querySystemPACFn      func(int) pac.SystemPACState
+	ensureSystemPACFn     func(string, string, int) (bool, error)
+	restoreSystemPACFn    func(string, int) error
+	isElevatedFn          func() bool
+	deElevatedStartFn     func(bool, string, ...string) error
+	directStartFn         func(bool, string, ...string) error
+	startEngineFn         func(happ.Endpoint, int, engine.VPNOptions) error
+	activePhysIfaceFn     func() string
+	defaultPhysIfaceFn    func() string
+	fetchSubFn            func(context.Context, string) happ.SubscriptionResult
+	balloonFn             func(string, string)
+	notifyIconFn          func(uint32, *notifyIconDataW)
+	retryDelay            time.Duration
 }
 
 var activeService atomic.Pointer[Service]
 
+type RunOptions struct {
+	Replace        bool
+	ReplaceTimeout time.Duration
+}
+
+func acquireTrayMutex(name string, replace bool, timeout time.Duration) (windows.Handle, bool, error) {
+	return acquireTrayMutexWith(
+		name,
+		replace,
+		timeout,
+		trayMutexPollInterval,
+		func(ptr *uint16) (windows.Handle, error) {
+			return windows.CreateMutex(nil, false, ptr)
+		},
+		windows.CloseHandle,
+	)
+}
+
+func acquireTrayMutexWith(
+	name string,
+	replace bool,
+	timeout time.Duration,
+	pollInterval time.Duration,
+	createFn func(*uint16) (windows.Handle, error),
+	closeFn func(windows.Handle) error,
+) (windows.Handle, bool, error) {
+	if strings.TrimSpace(name) == "" {
+		return 0, false, fmt.Errorf("empty mutex name")
+	}
+	mutName, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, false, err
+	}
+	if pollInterval <= 0 {
+		pollInterval = trayMutexPollInterval
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		h, err := createFn(mutName)
+		if err == nil {
+			if h == 0 {
+				return 0, false, fmt.Errorf("CreateMutex returned null handle")
+			}
+			return h, true, nil
+		}
+		if h != 0 {
+			_ = closeFn(h)
+		}
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return 0, false, err
+		}
+		if !replace {
+			return 0, false, nil
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0, false, nil
+		}
+		sleep := pollInterval
+		if rem < sleep {
+			sleep = rem
+		}
+		time.Sleep(sleep)
+	}
+}
+
 func Run(selfExe string) error {
+	return RunWithOptions(selfExe, RunOptions{})
+}
+
+func RunWithOptions(selfExe string, opts RunOptions) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	mutName, _ := windows.UTF16PtrFromString(`Local\GravProxyTrayMutex`)
-	hMut, err := windows.CreateMutex(nil, false, mutName)
-	if hMut != 0 {
-		defer windows.CloseHandle(hMut)
+	timeout := opts.ReplaceTimeout
+	if timeout <= 0 {
+		timeout = trayMutexReplaceTimeout
 	}
-	if err == windows.ERROR_ALREADY_EXISTS {
+	hMut, acquired, err := acquireTrayMutex(trayMutexName, opts.Replace, timeout)
+	if err != nil {
+		return err
+	}
+	if !acquired {
 		return nil
 	}
+	// Registered before svc.pacSrv.Stop and svc.mgr.Stop so LIFO defers release ports/TUN before releasing the mutex.
+	defer windows.CloseHandle(hMut)
 
 	if patcher.StopLegacyAgProxyProcesses() > 0 {
 		time.Sleep(250 * time.Millisecond)
@@ -225,16 +345,16 @@ func Run(selfExe string) error {
 		logs:        NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
 		watcher:     newAppWatcher(dataDir, selfExe),
 		startedAt:   time.Now(),
+		activeInfo:  "Запуск...",
 		failedNodes: make(map[string]time.Time),
+		recoverSem:  make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 	}
+	svc.mgr.SetLogSink(func(level, msg string) {
+		svc.logf(level, "[sing-box] %s", msg)
+	})
 	activeService.Store(svc)
 	defer activeService.Store(nil)
-
-	if err := svc.startProxyFromConfig(); err != nil {
-		svc.setActiveInfo("Ошибка старта: " + err.Error())
-		svc.logf("ERR", "Ошибка запуска прокси: %v", err)
-	}
 
 	svc.pacSrv = pac.NewServer(cfg.PACPort, "127.0.0.1", cfg.ProxyPort, tok, func() bool {
 		return !svc.paused.Load() && svc.mgr.Running()
@@ -242,7 +362,6 @@ func Run(selfExe string) error {
 		Status: func() map[string]any {
 			ep, pt, running, lastErr := svc.mgr.Active()
 			svc.mu.Lock()
-			pacPort := svc.cfg.PACPort
 			pacMode := svc.cfg.PACMode
 			pacEnabled := svc.cfg.Components.BrowserPAC
 			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns"
@@ -252,13 +371,14 @@ func Run(selfExe string) error {
 			checkAt := svc.lastCheckAt
 			checkOk := svc.lastCheckOk
 			svc.mu.Unlock()
+			pacPort := svc.activePACPort()
 			rsStat := engine.RuleSetsStatus(svc.dataDir)
 			pacActive := false
 			extProxy := false
 			if pacMode == "browser" {
 				pacActive = running && pacEnabled
 			} else {
-				pacSt := pac.QuerySystemPACState(pacPort)
+				pacSt := svc.querySystemPACState(pacPort)
 				pacActive = pacSt.OurPACActive
 				extProxy = pacSt.ExternalProxyActive
 			}
@@ -301,33 +421,25 @@ func Run(selfExe string) error {
 			entries, seq := svc.logs.Since(since)
 			return map[string]any{"seq": seq, "lines": entries}
 		},
-		Toggle: func() (bool, error) {
-			return svc.togglePause()
+		ToggleCtx: func(ctx context.Context) (bool, error) {
+			ctx, cancel := svc.withStopContext(ctx)
+			defer cancel()
+			return svc.togglePauseCtx(ctx)
 		},
-		Reload: func() error {
-			svc.logf("INFO", "Перезагрузка конфигурации прокси...")
-			c, _, _ := config.Load()
-			svc.mu.Lock()
-			svc.cfg = c
-			svc.failedNodes = make(map[string]time.Time)
-			svc.recoverFailures = 0
-			svc.lastRecoverFail = time.Time{}
-			svc.mu.Unlock()
-			if svc.pacSrv != nil {
-				svc.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(c))
-			}
-			if err := svc.startProxyFromConfig(); err != nil {
-				svc.logf("ERR", "Ошибка перезагрузки: %v", err)
-				return err
-			}
-			svc.ensureBrowserPAC()
-			return nil
+		ReloadCtx: func(ctx context.Context) error {
+			ctx, cancel := svc.withStopContext(ctx)
+			defer cancel()
+			return svc.reloadConfigCtx(ctx)
 		},
-		Recheck: func() error {
-			return svc.failoverOrRepick()
+		RecheckCtx: func(ctx context.Context) error {
+			ctx, cancel := svc.withStopContext(ctx)
+			defer cancel()
+			return svc.failoverOrRepickCtx(ctx)
 		},
-		Switch: func(endpointURL string, pinned bool) (string, error) {
-			return svc.switchNode(endpointURL, pinned)
+		SwitchCtx: func(ctx context.Context, endpointURL string, pinned bool) (string, error) {
+			ctx, cancel := svc.withStopContext(ctx)
+			defer cancel()
+			return svc.switchNodeCtx(ctx, endpointURL, pinned)
 		},
 		Stop: func() {
 			svc.logf("INFO", "Остановка службы трея GravProxy")
@@ -338,42 +450,413 @@ func Run(selfExe string) error {
 	if err := svc.pacSrv.Start(); err != nil {
 		svc.logf("ERR", "Ошибка PAC-сервера :%d: %v", cfg.PACPort, err)
 	} else {
-		svc.logf("INFO", "Служба трея GravProxy v%s запущена (прокси :%d, PAC :%d)", config.AppVersion, cfg.ProxyPort, cfg.PACPort)
+		svc.pacSrvStarted.Store(true)
+		svc.logf("INFO", "Служба трея GravProxy v%s запущена (прокси :%d, PAC :%d)", config.AppVersion, cfg.ProxyPort, svc.activePACPort())
 	}
-	svc.ensureBrowserPAC()
-	defer svc.pacSrv.Stop()
+	// LIFO order: markStopping -> pacSrv.Stop -> mgr.Stop -> restoreSystemPACOnExit -> CloseHandle(hMut).
+	defer svc.restoreSystemPACOnExit()
 	defer svc.mgr.Stop()
+	defer svc.pacSrv.Stop()
+	defer svc.markStopping()
 
-	time.AfterFunc(2*time.Second, func() {
-		select {
-		case <-svc.stopCh:
-			return
-		default:
+	return svc.runMessageLoop(icoPath, func() {
+		svc.startBackgroundWorkers()
+	})
+}
+
+func (s *Service) runStartupProxy(ctx context.Context) {
+	if s.isStopping() {
+		return
+	}
+	if err := s.acquireRecover(ctx); err != nil {
+		return
+	}
+	if s.isStopping() {
+		s.releaseRecover()
+		return
+	}
+	if s.paused.Load() {
+		s.releaseRecover()
+		s.syncStoppedState("Приостановлено")
+		s.logf("INFO", "Автозапуск прокси пропущен — служба поставлена на паузу")
+		return
+	}
+	err := s.startProxyFromConfigLockedCtx(ctx)
+	s.releaseRecover()
+	if err != nil {
+		if !s.isStopping() && !s.paused.Load() {
+			s.setActiveInfo("Ошибка старта: " + err.Error())
+			s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · Ошибка старта")
+			s.logf("ERR", "Ошибка запуска прокси: %v", err)
 		}
-		if !svc.paused.Load() && svc.mgr.Running() {
-			svc.recoverProxy("Стартовая проверка узла")
+		return
+	}
+	s.ensureBrowserPAC()
+}
+
+func (s *Service) startBackgroundWorkers() {
+	if s.isStopping() {
+		return
+	}
+	go func() {
+		ctx, cancel := s.stopContext()
+		defer cancel()
+		s.runStartupProxy(ctx)
+		if s.isStopping() {
+			return
+		}
+		startCheckDelay := 2 * time.Second
+		if s.mgr != nil && s.mgr.TUNActive() {
+			startCheckDelay = 5 * time.Second
+		}
+		s.registerTimer(time.AfterFunc(startCheckDelay, func() {
+			if s.isStopping() {
+				return
+			}
+			if !s.paused.Load() && s.mgr != nil && s.mgr.Running() {
+				s.recoverProxy("Стартовая проверка узла")
+			}
+		}))
+		s.registerTimer(time.AfterFunc(4*time.Second, func() {
+			if s.isStopping() {
+				return
+			}
+			s.syncRuleSetsIfNeeded(false)
+		}))
+		s.registerTimer(time.AfterFunc(12*time.Second, func() {
+			if s.isStopping() {
+				return
+			}
+			s.autoVerifyStreamStability()
+		}))
+	}()
+
+	go s.backgroundLoop()
+}
+
+func (s *Service) registerTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if s.isStopping() {
+		t.Stop()
+		return
+	}
+	s.mu.Lock()
+	if s.isStopping() {
+		s.mu.Unlock()
+		t.Stop()
+		return
+	}
+	s.startupTimers = append(s.startupTimers, t)
+	s.mu.Unlock()
+}
+
+func (s *Service) stopAllTimers() {
+	s.mu.Lock()
+	timers := s.startupTimers
+	s.startupTimers = nil
+	s.mu.Unlock()
+	for _, t := range timers {
+		if t != nil {
+			t.Stop()
+		}
+	}
+}
+
+func (s *Service) markStopping() {
+	if s == nil {
+		return
+	}
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
+	}
+	s.stopAllTimers()
+}
+
+func (s *Service) withStopContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if s == nil || s.stopCh == nil {
+		return ctx, cancel
+	}
+	select {
+	case <-s.stopCh:
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func (s *Service) stopContext() (context.Context, context.CancelFunc) {
+	return s.withStopContext(context.Background())
+}
+
+func (s *Service) stopContextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	if s == nil || s.stopCh == nil {
+		return ctx, cancel
+	}
+	select {
+	case <-s.stopCh:
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func (s *Service) activePACPort() int {
+	if s.pacSrv != nil {
+		if p := s.pacSrv.Port(); p > 0 {
+			return p
+		}
+	}
+	s.mu.Lock()
+	p := s.cfg.PACPort
+	s.mu.Unlock()
+	return p
+}
+
+func (s *Service) querySystemPACState(pacPort int) pac.SystemPACState {
+	if s.querySystemPACFn != nil {
+		return s.querySystemPACFn(pacPort)
+	}
+	return pac.QuerySystemPACState(pacPort)
+}
+
+func (s *Service) ensureSystemPAC(pacURL, dataDir string, pacPort int) (bool, error) {
+	if s.ensureSystemPACFn != nil {
+		return s.ensureSystemPACFn(pacURL, dataDir, pacPort)
+	}
+	return pac.EnsureSystemPAC(pacURL, dataDir, pacPort)
+}
+
+func (s *Service) restoreSystemPAC(dataDir string, pacPort int) error {
+	if s.restoreSystemPACFn != nil {
+		return s.restoreSystemPACFn(dataDir, pacPort)
+	}
+	return pac.RestoreSystemPAC(dataDir, pacPort)
+}
+
+func (s *Service) initRecoverSem() chan struct{} {
+	s.recoverSemOnce.Do(func() {
+		if s.recoverSem == nil {
+			s.recoverSem = make(chan struct{}, 1)
 		}
 	})
-	time.AfterFunc(4*time.Second, func() {
-		select {
-		case <-svc.stopCh:
-			return
-		default:
-		}
-		svc.syncRuleSetsIfNeeded(false)
-	})
-	time.AfterFunc(12*time.Second, func() {
-		select {
-		case <-svc.stopCh:
-			return
-		default:
-		}
-		svc.autoVerifyStreamStability()
-	})
+	return s.recoverSem
+}
 
-	go svc.backgroundLoop()
+func (s *Service) acquireRecover(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sem := s.initRecoverSem()
+	// Recheck ctx.Err() after select so an already-canceled ctx never steals an open slot.
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-	return svc.runMessageLoop(icoPath)
+func (s *Service) tryAcquireRecover() bool {
+	sem := s.initRecoverSem()
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) releaseRecover() {
+	sem := s.initRecoverSem()
+	<-sem
+}
+
+func (s *Service) isProcessElevated() bool {
+	if s.isElevatedFn != nil {
+		return s.isElevatedFn()
+	}
+	return patcher.IsProcessElevated()
+}
+
+func (s *Service) checkUpdateElevation(curExe string, elevated bool) error {
+	if s.checkUpdateElevFn != nil {
+		return s.checkUpdateElevFn(curExe, elevated)
+	}
+	return patcher.CheckUpdateElevation(curExe, elevated)
+}
+
+func (s *Service) activePhysicalIface() string {
+	if s.activePhysIfaceFn != nil {
+		return s.activePhysIfaceFn()
+	}
+	if s.mgr == nil {
+		return ""
+	}
+	return s.mgr.ActivePhysicalIface()
+}
+
+func (s *Service) defaultPhysicalIface() string {
+	if s.defaultPhysIfaceFn != nil {
+		return s.defaultPhysIfaceFn()
+	}
+	return engine.DefaultPhysicalInterfaceName()
+}
+
+func (s *Service) restoreSystemPACOnExit() {
+	if s == nil {
+		return
+	}
+	s.pacRestoreOnce.Do(func() {
+		s.pacMu.Lock()
+		defer s.pacMu.Unlock()
+		s.mu.Lock()
+		dataDir := s.dataDir
+		s.mu.Unlock()
+		pacPort := s.activePACPort()
+		if dataDir != "" {
+			if err := s.restoreSystemPAC(dataDir, pacPort); err != nil {
+				s.logf("WARN", "Не удалось восстановить системный PAC при выходе: %v", err)
+			}
+		}
+	})
+}
+
+func (s *Service) loadConfig() (config.Config, error) {
+	if s.loadConfigFn != nil {
+		return s.loadConfigFn()
+	}
+	if strings.TrimSpace(s.dataDir) != "" {
+		return config.LoadFromDir(s.dataDir)
+	}
+	c, _, err := config.Load()
+	return c, err
+}
+
+func (s *Service) persistConfigPatch(mutate func(c *config.Config)) config.Config {
+	s.mu.Lock()
+	mutate(&s.cfg)
+	memCfg := s.cfg
+	dataDir := s.dataDir
+	s.mu.Unlock()
+
+	if dataDir == "" {
+		return memCfg
+	}
+
+	cfgPath := filepath.Join(dataDir, config.ConfigFileName)
+	var diskCfg config.Config
+	_, statErr := os.Stat(cfgPath)
+	switch {
+	case statErr == nil:
+		loaded, err := config.LoadFromDir(dataDir)
+		if err != nil {
+			s.logf("WARN", "Не удалось прочитать конфигурацию с диска (%v) — запись патча пропущена", err)
+			return memCfg
+		}
+		diskCfg = loaded
+		mutate(&diskCfg)
+	case errors.Is(statErr, os.ErrNotExist):
+		diskCfg = memCfg
+	default:
+		s.logf("WARN", "Не удалось проверить конфигурацию на диске (%v) — запись патча пропущена", statErr)
+		return memCfg
+	}
+
+	if err := config.SaveToDir(dataDir, diskCfg); err != nil {
+		s.logf("WARN", "Не удалось сохранить патч конфигурации: %v", err)
+	}
+	return memCfg
+}
+
+func (s *Service) reloadConfigCtx(ctx context.Context) error {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := s.acquireRecover(ctx); err != nil {
+		return err
+	}
+	defer s.releaseRecover()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.logf("INFO", "Перезагрузка конфигурации прокси...")
+	c, err := s.loadConfig()
+	if err != nil {
+		s.logf("ERR", "Ошибка чтения конфигурации: %v", err)
+		return err
+	}
+	s.mu.Lock()
+	prevPACMode := s.cfg.PACMode
+	s.cfg = c
+	s.failedNodes = make(map[string]time.Time)
+	s.recoverFailures = 0
+	s.lastRecoverFail = time.Time{}
+	s.mu.Unlock()
+
+	shouldRestoreSystemPAC := prevPACMode == "system" &&
+		(c.PACMode != "system" || !c.Components.BrowserPAC ||
+			(c.Components.VPNTun && c.Mode != "smartdns" && engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal))
+	if shouldRestoreSystemPAC && s.dataDir != "" {
+		pacPort := s.activePACPort()
+		s.pacMu.Lock()
+		_ = s.restoreSystemPAC(s.dataDir, pacPort)
+		s.pacMu.Unlock()
+	}
+	if s.paused.Load() {
+		if s.pacSrv != nil {
+			s.pacSrv.SetProxyPort(c.ProxyPort)
+			s.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(c))
+		}
+		s.logf("INFO", "Конфигурация обновлена (прокси остаётся на паузе)")
+		return nil
+	}
+	if err := s.startProxyFromConfigLockedCtx(ctx); err != nil {
+		s.logf("ERR", "Ошибка перезагрузки: %v", err)
+		return err
+	}
+	if s.pacSrv != nil {
+		port := c.ProxyPort
+		if s.mgr != nil {
+			if _, activePort, running, _ := s.mgr.Active(); running && activePort > 0 {
+				port = activePort
+			}
+		}
+		s.pacSrv.SetProxyPort(port)
+		s.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(c))
+	}
+	s.ensureBrowserPAC()
+	return nil
 }
 
 func pacCustomDomainsForConfig(c config.Config) []string {
@@ -404,7 +887,47 @@ func (s *Service) checkDirectVPN(ctx context.Context) (bool, string) {
 	return checkDirectVPNRoute(ctx)
 }
 
+func (s *Service) checkProxyCtx(ctx context.Context, port int) (bool, int, string) {
+	if s.checkProxyFn != nil {
+		return s.checkProxyFn(port)
+	}
+	return quickProxyCheck(ctx, port)
+}
+
+func (s *Service) checkInternet(ctx context.Context) bool {
+	if s.checkInternetFn != nil {
+		return s.checkInternetFn(ctx)
+	}
+	return engine.CheckPhysicalInternet(ctx)
+}
+
+func (s *Service) waitOrStopped(d time.Duration) bool {
+	if d <= 0 {
+		return false
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	if s.stopCh == nil {
+		<-t.C
+		return false
+	}
+	select {
+	case <-s.stopCh:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 func (s *Service) directVPNEndpoint() (happ.Endpoint, string, bool) {
+	ctx, cancel := s.stopContext()
+	defer cancel()
+	return s.directVPNEndpointCtx(ctx)
+}
+
+func (s *Service) directVPNEndpointCtx(parentCtx context.Context) (happ.Endpoint, string, bool) {
+	parentCtx, stopCancel := s.withStopContext(parentCtx)
+	defer stopCancel()
 	if s.activeFailedNodes()["direct://system-vpn"] {
 		return happ.Endpoint{}, "", false
 	}
@@ -412,7 +935,7 @@ func (s *Service) directVPNEndpoint() (happ.Endpoint, string, bool) {
 	if vpnName == "" {
 		return happ.Endpoint{}, "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 7*time.Second)
 	defer cancel()
 	ok, detail := s.checkDirectVPN(ctx)
 	if !ok {
@@ -437,24 +960,102 @@ func (s *Service) vpnOptionsForConfig(c config.Config) engine.VPNOptions {
 	}
 }
 
+func (s *Service) isStopping() bool {
+	if s == nil || s.stopCh == nil {
+		return false
+	}
+	select {
+	case <-s.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) syncStoppedState(statusText string) {
+	if s.mgr != nil && s.mgr.Running() {
+		return
+	}
+	if strings.TrimSpace(statusText) == "" {
+		statusText = "Остановлено"
+	}
+	s.setActiveInfo(statusText)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + statusText)
+}
+
+func (s *Service) currentTooltip() string {
+	s.mu.Lock()
+	info := strings.TrimSpace(s.activeInfo)
+	s.mu.Unlock()
+	base := "GravProxy v" + config.AppVersion
+	if info == "" {
+		return base
+	}
+	return base + " · " + info
+}
+
 func (s *Service) startEngineWithPolicy(ep happ.Endpoint, c config.Config) error {
+	ctx, cancel := s.stopContext()
+	defer cancel()
+	return s.startEngineWithPolicyCtx(ctx, ep, c)
+}
+
+func (s *Service) startEngineWithPolicyCtx(ctx context.Context, ep happ.Endpoint, c config.Config) error {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.isStopping() {
+		return fmt.Errorf("service stopping")
+	}
 	vpnOpts := s.vpnOptionsForConfig(c)
+	if s.startEngineFn != nil {
+		if err := s.startEngineFn(ep, c.ProxyPort, vpnOpts); err != nil {
+			return err
+		}
+		if s.isStopping() || ctx.Err() != nil {
+			if s.mgr != nil {
+				s.mgr.Stop()
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("service stopping")
+		}
+		return nil
+	}
+	var err error
 	if !vpnOpts.Enabled || ep.Kind == happ.KindDirect || ep.Kind == happ.KindSmartDNS {
-		return s.mgr.Start(ep, c.ProxyPort)
-	}
-	if !patcher.IsProcessElevated() {
+		err = s.mgr.StartContext(ctx, ep, c.ProxyPort)
+	} else if !s.isProcessElevated() {
 		s.logf("WARN", "Режим VPN (TUN) требует прав администратора — запущен обычный прокси 127.0.0.1:%d (нажмите «Обновить» или выберите в трее «Включить VPN с UAC»)", c.ProxyPort)
-		return s.mgr.Start(ep, c.ProxyPort)
+		err = s.mgr.StartContext(ctx, ep, c.ProxyPort)
+	} else if tunErr := s.mgr.StartWithOptionsContext(ctx, ep, c.ProxyPort, vpnOpts); tunErr != nil {
+		if s.isStopping() || ctx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("service stopping")
+		}
+		s.logf("WARN", "Не удалось поднять TUN-адаптер (%v) — откат на обычный прокси 127.0.0.1:%d", tunErr, c.ProxyPort)
+		err = s.mgr.StartContext(ctx, ep, c.ProxyPort)
 	}
-	if err := s.mgr.StartWithOptions(ep, c.ProxyPort, vpnOpts); err != nil {
-		s.logf("WARN", "Не удалось поднять TUN-адаптер (%v) — откат на обычный прокси 127.0.0.1:%d", err, c.ProxyPort)
-		return s.mgr.Start(ep, c.ProxyPort)
+	if err != nil {
+		return err
+	}
+	if s.isStopping() || ctx.Err() != nil {
+		s.mgr.Stop()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("service stopping")
 	}
 	return nil
 }
 
 func (s *Service) tunSuffix(c config.Config) string {
-	if !s.mgr.TUNActive() {
+	if s.mgr == nil || !s.mgr.TUNActive() {
 		return ""
 	}
 	if engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal {
@@ -464,6 +1065,9 @@ func (s *Service) tunSuffix(c config.Config) string {
 }
 
 func (s *Service) syncRuleSetsIfNeeded(force bool) {
+	if s.isStopping() {
+		return
+	}
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
@@ -476,23 +1080,43 @@ func (s *Service) syncRuleSetsIfNeeded(force bool) {
 	defer s.rulesetInFlight.Store(false)
 
 	proxyURL := ""
-	if s.mgr.Running() && !s.paused.Load() {
+	if s.mgr != nil && s.mgr.Running() && !s.paused.Load() {
 		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", c.ProxyPort)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := s.stopContextWithTimeout(45 * time.Second)
 	defer cancel()
 	sum := engine.EnsureRuleSets(ctx, s.dataDir, proxyURL, force)
+	if s.isStopping() {
+		return
+	}
 	if sum.Updated > 0 {
 		s.logf("NET", "Списки маршрутизации VPN обновлены: %d/%d (.srs готовы: %d/%d)", sum.Updated, sum.Total, sum.Ready, sum.Total)
-		if s.mgr.TUNActive() && !s.paused.Load() {
-			ep, _, running, _ := s.mgr.Active()
-			if running && (ep.Kind == happ.KindVLESS || ep.Kind == happ.KindUpstream) {
-				s.mu.Lock()
-				curCfg := s.cfg
-				s.mu.Unlock()
-				if err := s.startEngineWithPolicy(ep, curCfg); err == nil {
+		lockCtx, lockCancel := s.stopContext()
+		defer lockCancel()
+		if err := s.acquireRecover(lockCtx); err != nil {
+			return
+		}
+		defer s.releaseRecover()
+		if s.isStopping() || s.paused.Load() || s.mgr == nil || !s.mgr.TUNActive() {
+			return
+		}
+		ep, _, running, _ := s.mgr.Active()
+		s.mu.Lock()
+		curCfg := s.cfg
+		s.mu.Unlock()
+		if running && curCfg.Components.VPNTun && curCfg.Mode != "smartdns" && (ep.Kind == happ.KindVLESS || ep.Kind == happ.KindUpstream) {
+			if err := s.startEngineWithPolicyCtx(lockCtx, ep, curCfg); err == nil {
+				info := ep.Summary() + s.tunSuffix(curCfg)
+				s.setActiveInfo(info)
+				s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
+				if s.mgr.TUNActive() {
 					s.logf("OK", "TUN-правила перезагружены с актуальными списками (%d/%d .srs)", sum.Ready, sum.Total)
+				} else {
+					s.ensureBrowserPAC()
+					s.logf("WARN", "TUN не поднялся после обновления списков .srs — работа продолжена в режиме обычного прокси (%s)", info)
 				}
+			} else {
+				s.syncStoppedState("Ошибка запуска")
 			}
 		}
 	} else if force {
@@ -501,13 +1125,38 @@ func (s *Service) syncRuleSetsIfNeeded(force bool) {
 }
 
 func (s *Service) startProxyFromConfig() error {
+	return s.startProxyFromConfigCtx(context.Background())
+}
+
+func (s *Service) startProxyFromConfigCtx(ctx context.Context) error {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := s.acquireRecover(ctx); err != nil {
+		return err
+	}
+	defer s.releaseRecover()
+	return s.startProxyFromConfigLockedCtx(ctx)
+}
+
+func (s *Service) startProxyFromConfigLockedCtx(ctx context.Context) error {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.isStopping() {
+		return fmt.Errorf("service stopping")
+	}
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
 
 	if (c.Mode == "vless" || c.Mode == "smartdns") && !c.Components.VPNTun {
-		if ep, detail, ok := s.directVPNEndpoint(); ok {
-			if err := s.mgr.Start(ep, c.ProxyPort); err == nil {
+		if ep, detail, ok := s.directVPNEndpointCtx(ctx); ok {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.startEngineWithPolicyCtx(ctx, ep, c); err == nil {
 				s.paused.Store(false)
 				s.setActiveInfo(ep.Summary())
 				s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
@@ -517,18 +1166,30 @@ func (s *Service) startProxyFromConfig() error {
 		}
 	}
 
-	ep, err := s.resolveEndpointForConfig(c, "")
+	ep, err := s.resolveEndpointForConfigCtx(ctx, c, "")
 	if err != nil {
+		s.syncStoppedState("Ошибка запуска")
 		return err
 	}
-	if err := s.startEngineWithPolicy(ep, c); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.startEngineWithPolicyCtx(ctx, ep, c); err != nil {
+		s.syncStoppedState("Ошибка запуска")
 		return err
 	}
 	s.paused.Store(false)
+	if !c.PinnedNode && ep.Kind == happ.KindVLESS && ep.Raw != "" && ep.Raw != c.EndpointURL {
+		c = s.persistConfigPatch(func(cfg *config.Config) {
+			if !cfg.PinnedNode && cfg.Mode == "vless" {
+				cfg.EndpointURL = ep.Raw
+			}
+		})
+	}
 	info := ep.Summary() + s.tunSuffix(c)
 	s.setActiveInfo(info)
 	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
-	if s.mgr.TUNActive() {
+	if s.mgr != nil && s.mgr.TUNActive() {
 		rs := engine.RuleSetsStatus(s.dataDir)
 		s.logf("OK", "Прокси и TUN VPN запущены: %s (127.0.0.1:%d, списки .srs: %d/%d)", info, c.ProxyPort, rs.Ready, rs.Total)
 	} else {
@@ -537,11 +1198,88 @@ func (s *Service) startProxyFromConfig() error {
 	return nil
 }
 
+func (s *Service) fetchSubscription(ctx context.Context, subURL string) happ.SubscriptionResult {
+	if s.fetchSubFn != nil {
+		return s.fetchSubFn(ctx, subURL)
+	}
+	return happ.FetchSubscriptionDetailed(ctx, subURL)
+}
+
 func (s *Service) probeVless(ctx context.Context, nodes []happ.Endpoint) ([]engine.VlessProbeResult, error) {
 	if s.probeVlessFn != nil {
 		return s.probeVlessFn(ctx, nodes)
 	}
 	return engine.ProbeVlessNodesCached(ctx, s.dataDir, nodes, false)
+}
+
+func (s *Service) probeSmartDNS(ctx context.Context, nodes []happ.Endpoint) ([]engine.SmartDNSProbeResult, error) {
+	if s.probeSmartDNSFn != nil {
+		return s.probeSmartDNSFn(ctx, nodes)
+	}
+	return engine.ProbeSmartDNS(ctx, nodes)
+}
+
+func (s *Service) resolveSmartDNSAuto(ctx context.Context, exclude string, failed map[string]bool) (happ.Endpoint, error) {
+	excludeSet := make(map[string]bool, len(failed)+1)
+	if trimmed := strings.TrimSpace(exclude); trimmed != "" {
+		excludeSet[strings.ToLower(trimmed)] = true
+	}
+	for k := range failed {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			excludeSet[strings.ToLower(trimmed)] = true
+		}
+	}
+
+	presets := happ.SmartDNSPresets()
+	cands := make([]happ.Endpoint, 0, len(presets))
+	for _, pr := range presets {
+		if excludeSet[strings.ToLower(strings.TrimSpace(pr.URL))] {
+			continue
+		}
+		ep, ok := happ.ParseSmartDNSURL(pr.URL)
+		if !ok {
+			continue
+		}
+		if excludeSet[strings.ToLower(strings.TrimSpace(ep.Raw))] {
+			continue
+		}
+		cands = append(cands, ep)
+	}
+	if len(cands) == 0 {
+		return happ.Endpoint{}, fmt.Errorf("все встроенные SmartDNS временно исключены")
+	}
+
+	results, err := s.probeSmartDNS(ctx, cands)
+	if err != nil {
+		return happ.Endpoint{}, err
+	}
+	var working []engine.SmartDNSProbeResult
+	for _, r := range results {
+		if r.Score >= 2 {
+			working = append(working, r)
+		}
+	}
+	if len(working) == 0 {
+		for _, r := range results {
+			if r.Score >= 1 {
+				working = append(working, r)
+			}
+		}
+	}
+	sort.SliceStable(working, func(i, j int) bool {
+		if working[i].Score != working[j].Score {
+			return working[i].Score > working[j].Score
+		}
+		return working[i].LatencyMs < working[j].LatencyMs
+	})
+	if len(working) == 0 {
+		var parts []string
+		for _, r := range results {
+			parts = append(parts, fmt.Sprintf("%s(AG=%v/NB=%v/Ant=%v)", r.Name, r.AgOk, r.NotebookOk, r.AnthOk))
+		}
+		return happ.Endpoint{}, fmt.Errorf("ни один из доступных SmartDNS не отвечает (%s)", strings.Join(parts, ", "))
+	}
+	return working[0].Endpoint, nil
 }
 
 func (s *Service) probeStability(ctx context.Context, nodes []happ.Endpoint, hold time.Duration) ([]engine.NodeStabilityRecord, error) {
@@ -552,59 +1290,128 @@ func (s *Service) probeStability(ctx context.Context, nodes []happ.Endpoint, hol
 }
 
 func (s *Service) switchNode(endpointURL string, pinned bool) (string, error) {
-	s.recoverMu.Lock()
-	defer s.recoverMu.Unlock()
+	return s.switchNodeCtx(context.Background(), endpointURL, pinned)
+}
+
+func (s *Service) switchNodeCtx(ctx context.Context, endpointURL string, pinned bool) (string, error) {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := s.acquireRecover(ctx); err != nil {
+		return "", err
+	}
+	defer s.releaseRecover()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	s.mu.Lock()
 	c := s.cfg
 	s.mu.Unlock()
+	prevMode := c.Mode
 
 	var target happ.Endpoint
+	saveSmartDNSURL := ""
 	if pinned && strings.TrimSpace(endpointURL) != "" {
 		ep, ok := happ.ParseProxyEndpointURL(endpointURL)
 		if !ok {
 			return "", fmt.Errorf("некорректный URL узла")
 		}
-		target = ep
-		c.PinnedNode = true
+		if ep.Kind == happ.KindSmartDNS {
+			if ep.IsAuto {
+				resolved, err := s.resolveSmartDNSAuto(ctx, "", nil)
+				if err != nil {
+					return "", err
+				}
+				target = resolved
+				saveSmartDNSURL = "smartdns://auto"
+			} else {
+				target = ep
+				saveSmartDNSURL = ep.Raw
+			}
+		} else {
+			target = ep
+		}
 	} else {
-		c.PinnedNode = false
-		s.mu.Lock()
-		s.failedNodes = make(map[string]time.Time)
-		s.mu.Unlock()
+		pinned = false
+		s.clearFailedNodes()
 		cLookup := c
+		cLookup.PinnedNode = false
 		if strings.TrimSpace(cLookup.SubscriptionURL) != "" {
 			cLookup.EndpointURL = ""
 		}
-		ep, err := s.resolveEndpointForConfig(cLookup, "")
+		ep, err := s.resolveEndpointForConfigCtx(ctx, cLookup, "")
 		if err != nil {
 			return "", err
 		}
 		target = ep
+		if target.Kind == happ.KindSmartDNS {
+			saveSmartDNSURL = strings.TrimSpace(c.SmartDNSURL)
+			if saveSmartDNSURL == "" {
+				saveSmartDNSURL = "smartdns://auto"
+			}
+		}
 	}
 
-	if err := s.startEngineWithPolicy(target, c); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	c.PinnedNode = pinned
+	switch target.Kind {
+	case happ.KindSmartDNS:
+		c.Mode = "smartdns"
+	case happ.KindUpstream:
+		c.Mode = "upstream"
+	case happ.KindVLESS:
+		c.Mode = "vless"
+	}
+	if err := s.startEngineWithPolicyCtx(ctx, target, c); err != nil {
+		s.syncStoppedState("Ошибка подключения")
 		return "", err
 	}
 	s.paused.Store(false)
-	c.EndpointURL = target.Raw
-	if target.Kind == happ.KindUpstream {
-		c.Mode = "upstream"
-	} else if target.Kind == happ.KindVLESS {
-		c.Mode = "vless"
-	}
-	_ = config.SaveToDir(s.dataDir, c)
+	updatedCfg := s.persistConfigPatch(func(cfg *config.Config) {
+		cfg.PinnedNode = pinned
+		switch target.Kind {
+		case happ.KindSmartDNS:
+			cfg.Mode = "smartdns"
+			if saveSmartDNSURL != "" {
+				cfg.SmartDNSURL = saveSmartDNSURL
+			} else if target.Raw != "" {
+				cfg.SmartDNSURL = target.Raw
+			}
+		case happ.KindUpstream:
+			cfg.Mode = "upstream"
+			cfg.EndpointURL = target.Raw
+		case happ.KindVLESS:
+			cfg.Mode = "vless"
+			cfg.EndpointURL = target.Raw
+		}
+	})
 	s.mu.Lock()
-	s.cfg = c
 	s.failedNodes = make(map[string]time.Time)
 	s.recoverFailures = 0
 	s.lastRecoverFail = time.Time{}
 	s.mu.Unlock()
 
-	info := target.Summary() + s.tunSuffix(c)
+	if prevMode == "smartdns" && updatedCfg.Mode != "smartdns" &&
+		updatedCfg.PACMode == "system" && updatedCfg.Components.VPNTun &&
+		engine.NormalizeVPNMode(updatedCfg.VPNMode) == engine.VPNModeGlobal &&
+		s.dataDir != "" {
+		pacPort := s.activePACPort()
+		s.pacMu.Lock()
+		_ = s.restoreSystemPAC(s.dataDir, pacPort)
+		s.pacMu.Unlock()
+	}
+
+	if s.pacSrv != nil {
+		s.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(updatedCfg))
+	}
+	s.ensureBrowserPAC()
+
+	info := target.Summary() + s.tunSuffix(updatedCfg)
 	s.setActiveInfo(info)
 	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
-	if c.PinnedNode {
+	if updatedCfg.PinnedNode {
 		s.logf("OK", "Выбран узел: %s", target.Summary())
 	} else {
 		s.logf("OK", "Автовыбор стабильного узла: %s", target.Summary())
@@ -613,6 +1420,9 @@ func (s *Service) switchNode(endpointURL string, pinned bool) (string, error) {
 }
 
 func (s *Service) autoVerifyStreamStability() {
+	if s.isStopping() {
+		return
+	}
 	if !s.stabilityInFlight.CompareAndSwap(false, true) {
 		return
 	}
@@ -640,9 +1450,12 @@ func (s *Service) autoVerifyStreamStability() {
 	cands := []happ.Endpoint{curEp}
 	seen := map[string]bool{curKey: true}
 	if strings.TrimSpace(c.SubscriptionURL) != "" {
-		subCtx, subCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		sub := happ.FetchSubscriptionDetailed(subCtx, c.SubscriptionURL)
+		subCtx, subCancel := s.stopContextWithTimeout(15 * time.Second)
+		sub := s.fetchSubscription(subCtx, c.SubscriptionURL)
 		subCancel()
+		if s.isStopping() {
+			return
+		}
 		if len(sub.Nodes) > 0 {
 			ordered := engine.OrderNodesByStability(sub.Nodes, cache)
 			for _, n := range ordered {
@@ -666,20 +1479,11 @@ func (s *Service) autoVerifyStreamStability() {
 	}
 
 	s.logf("NET", "Фоновая проверка стабильности долгих стримов (68с) для %d узлов...", len(cands))
-	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+	ctx, cancel := s.stopContextWithTimeout(95 * time.Second)
 	defer cancel()
-	if s.stopCh != nil {
-		go func() {
-			select {
-			case <-s.stopCh:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-	}
 
 	recs, err := s.probeStability(ctx, cands, engine.DefaultIdleHold)
-	if err != nil || len(recs) == 0 {
+	if err != nil || len(recs) == 0 || s.isStopping() {
 		return
 	}
 	merged, _ := engine.MergeStabilityCache(s.dataDir, recs)
@@ -711,9 +1515,12 @@ func (s *Service) autoVerifyStreamStability() {
 		return
 	}
 
-	geoCtx, geoCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	geoCtx, geoCancel := s.stopContextWithTimeout(20 * time.Second)
 	probes, pErr := s.probeVless(geoCtx, stableCands)
 	geoCancel()
+	if s.isStopping() {
+		return
+	}
 	var best happ.Endpoint
 	if pErr == nil && len(probes) > 0 {
 		engine.ApplyStabilityAndSort(probes, merged)
@@ -728,9 +1535,13 @@ func (s *Service) autoVerifyStreamStability() {
 		return
 	}
 
-	s.recoverMu.Lock()
-	defer s.recoverMu.Unlock()
-	if s.paused.Load() || !s.mgr.Running() {
+	lockCtx, lockCancel := s.stopContext()
+	defer lockCancel()
+	if err := s.acquireRecover(lockCtx); err != nil {
+		return
+	}
+	defer s.releaseRecover()
+	if s.isStopping() || s.paused.Load() || !s.mgr.Running() {
 		return
 	}
 	s.mu.Lock()
@@ -744,16 +1555,17 @@ func (s *Service) autoVerifyStreamStability() {
 		return
 	}
 
-	if err := s.startEngineWithPolicy(best, curCfg); err != nil {
+	if err := s.startEngineWithPolicyCtx(lockCtx, best, curCfg); err != nil {
+		s.syncStoppedState("Ошибка подключения")
 		s.logf("WARN", "Не удалось перейти на стабильный узел %s: %v", best.Summary(), err)
 		return
 	}
-	curCfg.EndpointURL = best.Raw
-	_ = config.SaveToDir(s.dataDir, curCfg)
-	s.mu.Lock()
-	s.cfg = curCfg
-	s.mu.Unlock()
-	info := best.Summary() + s.tunSuffix(curCfg)
+	updatedCfg := s.persistConfigPatch(func(cfg *config.Config) {
+		if !cfg.PinnedNode && cfg.Mode == "vless" {
+			cfg.EndpointURL = best.Raw
+		}
+	})
+	info := best.Summary() + s.tunSuffix(updatedCfg)
 	s.setActiveInfo(info)
 	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
 	s.showBalloon("Выбран стабильный узел", best.Summary())
@@ -790,6 +1602,12 @@ func (s *Service) markNodeFailed(raw string) {
 	s.mu.Unlock()
 }
 
+func (s *Service) clearFailedNodes() {
+	s.mu.Lock()
+	s.failedNodes = make(map[string]time.Time)
+	s.mu.Unlock()
+}
+
 func (s *Service) activeFailedNodes() map[string]bool {
 	now := time.Now()
 	s.mu.Lock()
@@ -815,6 +1633,13 @@ func (s *Service) resetRecoverBackoff() {
 	s.mu.Unlock()
 }
 
+func (s *Service) recordRecoverFailure() {
+	s.mu.Lock()
+	s.recoverFailures++
+	s.lastRecoverFail = time.Now()
+	s.mu.Unlock()
+}
+
 func recoverBackoff(failures int) time.Duration {
 	if failures <= 0 {
 		return 0
@@ -830,7 +1655,13 @@ func recoverBackoff(failures int) time.Duration {
 }
 
 func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (happ.Endpoint, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return s.resolveEndpointForConfigCtx(context.Background(), c, exclude)
+}
+
+func (s *Service) resolveEndpointForConfigCtx(parentCtx context.Context, c config.Config, exclude string) (happ.Endpoint, error) {
+	parentCtx, stopCancel := s.withStopContext(parentCtx)
+	defer stopCancel()
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	failed := s.activeFailedNodes()
@@ -849,16 +1680,17 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 	case "smartdns":
 		raw := strings.TrimSpace(c.SmartDNSURL)
 		if raw == "" || strings.EqualFold(raw, "smartdns://auto") {
-			ep, _, err := engine.ResolveSmartDNSAuto(ctx, exclude)
-			return ep, err
+			return s.resolveSmartDNSAuto(ctx, exclude, failed)
 		}
 		ep, ok := happ.ParseSmartDNSURL(raw)
 		if !ok {
 			return happ.Endpoint{}, fmt.Errorf("некорректный адрес SmartDNS: %s", raw)
 		}
 		if ep.IsAuto {
-			ep2, _, err := engine.ResolveSmartDNSAuto(ctx, exclude)
-			return ep2, err
+			return s.resolveSmartDNSAuto(ctx, exclude, failed)
+		}
+		if isExcluded(ep.Raw) {
+			return happ.Endpoint{}, fmt.Errorf("узел SmartDNS временно исключён: %s", ep.Summary())
 		}
 		return ep, nil
 
@@ -866,6 +1698,9 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 		ep, ok := happ.ParseUpstreamProxyURL(c.EndpointURL)
 		if !ok {
 			return happ.Endpoint{}, fmt.Errorf("некорректный адрес upstream-прокси")
+		}
+		if isExcluded(ep.Raw) {
+			return happ.Endpoint{}, fmt.Errorf("upstream-прокси временно исключён: %s", ep.Summary())
 		}
 		return ep, nil
 
@@ -880,7 +1715,7 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 			}
 		}
 		if strings.TrimSpace(c.SubscriptionURL) != "" {
-			sub := happ.FetchSubscriptionDetailed(ctx, c.SubscriptionURL)
+			sub := s.fetchSubscription(ctx, c.SubscriptionURL)
 			if len(sub.Nodes) > 0 {
 				probes, err := s.probeVless(ctx, sub.Nodes)
 				if err == nil && len(probes) > 0 {
@@ -895,25 +1730,35 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 						}
 					}
 					if chosen != nil {
-						if (exclude != "" || failed[c.EndpointURL] || chosen.Endpoint.Raw != c.EndpointURL) && !c.PinnedNode {
-							c.EndpointURL = chosen.Endpoint.Raw
-							_ = config.SaveToDir(s.dataDir, c)
-							s.mu.Lock()
-							s.cfg = c
-							s.mu.Unlock()
+						if err := ctx.Err(); err != nil {
+							return happ.Endpoint{}, err
+						}
+						if s.logs != nil && exclude != "" {
+							s.logf("INFO", "Подобран кандидат %s (%s, %d ms, clean=%v)", chosen.Endpoint.Summary(), chosen.Country, chosen.LatencyMs, chosen.GoogleClean)
 						}
 						return chosen.Endpoint, nil
 					}
 				}
 			}
+			disc := s.findHapp()
+			if disc.EndpointURL != "" {
+				if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok && !isExcluded(ep.Raw) {
+					return ep, nil
+				}
+			}
+			if len(sub.Nodes) == 0 && sub.Error != "" {
+				return happ.Endpoint{}, fmt.Errorf("не удалось загрузить подписку: %s", sub.Error)
+			}
+			return happ.Endpoint{}, fmt.Errorf("нет доступных узлов (проверено %d)", len(sub.Nodes))
 		}
 		disc := s.findHapp()
 		if disc.EndpointURL != "" {
 			if ep, ok := happ.ParseVlessURL(disc.EndpointURL); ok && !isExcluded(ep.Raw) {
 				return ep, nil
 			}
-		} else if disc.SubURL != "" {
-			sub := happ.FetchSubscriptionDetailed(ctx, disc.SubURL)
+		}
+		if disc.SubURL != "" {
+			sub := s.fetchSubscription(ctx, disc.SubURL)
 			if len(sub.Nodes) > 0 {
 				if probes, err := s.probeVless(ctx, sub.Nodes); err == nil && len(probes) > 0 {
 					for i := range probes {
@@ -929,60 +1774,154 @@ func (s *Service) resolveEndpointForConfig(c config.Config, exclude string) (hap
 }
 
 func (s *Service) failoverOrRepick() error {
-	s.recoverMu.Lock()
-	defer s.recoverMu.Unlock()
-	err := s.failoverOrRepickLocked()
+	return s.failoverOrRepickCtx(context.Background())
+}
+
+func (s *Service) failoverOrRepickCtx(ctx context.Context) error {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := s.acquireRecover(ctx); err != nil {
+		return err
+	}
+	defer s.releaseRecover()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := s.failoverOrRepickLockedCtx(ctx, "", true, true)
 	if err == nil {
 		s.resetRecoverBackoff()
 	}
 	return err
 }
 
-func (s *Service) failoverOrRepickLocked() error {
-	ep, _, _, _ := s.mgr.Active()
-	exclude := ep.Raw
-	if exclude != "" {
+func (s *Service) failoverOrRepickLockedCtx(ctx context.Context, explicitExclude string, allowUnpause bool, banDirectVPN bool) (bool, error) {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !allowUnpause && (s.isStopping() || s.paused.Load()) {
+		return false, fmt.Errorf("service paused or stopping")
+	}
+	exclude := strings.TrimSpace(explicitExclude)
+	if exclude == "" && s.mgr != nil {
+		ep, _, _, _ := s.mgr.Active()
+		exclude = ep.Raw
+	}
+	if exclude != "" && exclude != "direct://system-vpn" {
 		s.markNodeFailed(exclude)
 	}
 	s.mu.Lock()
 	c := s.cfg
-	c.PinnedNode = false
-	s.cfg = c
 	s.mu.Unlock()
+
+	cLookup := c
+	cLookup.PinnedNode = false
+
 	s.logf("INFO", "Подбор рабочего узла...")
-	nextEp, err := s.resolveEndpointForConfig(c, exclude)
+	nextEp, err := s.resolveEndpointForConfigCtx(ctx, cLookup, exclude)
+	reusedOriginal := false
+	if err != nil && ctx.Err() == nil {
+		hasConfiguredSource := strings.TrimSpace(c.EndpointURL) != "" ||
+			strings.TrimSpace(c.SubscriptionURL) != "" ||
+			c.Mode == "smartdns"
+		if hasConfiguredSource && (exclude != "" || len(s.activeFailedNodes()) > 0) {
+			s.clearFailedNodes()
+			s.logf("WARN", "Нет альтернативных узлов — сбрасываю список сбоев и повторяю запуск исходного узла...")
+			nextEp, err = s.resolveEndpointForConfigCtx(ctx, cLookup, "")
+			if err == nil {
+				reusedOriginal = true
+			}
+		}
+	}
 	if err != nil {
+		s.syncStoppedState("Нет доступных узлов")
 		s.logf("ERR", "Не удалось подобрать узел: %v", err)
-		return err
+		return false, err
 	}
-	if err := s.startEngineWithPolicy(nextEp, c); err != nil {
-		s.markNodeFailed(nextEp.Raw)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !allowUnpause && (s.isStopping() || s.paused.Load()) {
+		return false, fmt.Errorf("service paused or stopping")
+	}
+	if err := s.startEngineWithPolicyCtx(ctx, nextEp, c); err != nil {
+		if nextEp.Raw != "" && nextEp.Raw != "direct://system-vpn" {
+			s.markNodeFailed(nextEp.Raw)
+		}
+		s.syncStoppedState("Ошибка подключения")
 		s.logf("ERR", "Ошибка запуска узла %s: %v", nextEp.Summary(), err)
-		return err
+		return reusedOriginal, err
 	}
-	info := nextEp.Summary() + s.tunSuffix(c)
+	if allowUnpause {
+		s.paused.Store(false)
+	}
+	if banDirectVPN && exclude == "direct://system-vpn" && nextEp.Kind != happ.KindDirect {
+		s.markNodeFailed("direct://system-vpn")
+		s.mu.Lock()
+		s.lastVPNProbeAt = time.Now()
+		s.mu.Unlock()
+	}
+
+	switchedAway := exclude != "" && nextEp.Raw != exclude
+	updatedCfg := s.persistConfigPatch(func(cfg *config.Config) {
+		if switchedAway || (!reusedOriginal && allowUnpause) {
+			cfg.PinnedNode = false
+		}
+		switch nextEp.Kind {
+		case happ.KindVLESS:
+			if nextEp.Raw != "" && !cfg.PinnedNode {
+				cfg.EndpointURL = nextEp.Raw
+			}
+		case happ.KindUpstream:
+			if nextEp.Raw != "" && !cfg.PinnedNode {
+				cfg.EndpointURL = nextEp.Raw
+			}
+		}
+	})
+	if allowUnpause {
+		s.ensureBrowserPAC()
+	}
+
+	info := nextEp.Summary() + s.tunSuffix(updatedCfg)
 	s.setActiveInfo(info)
-	s.updateTrayTooltip("GravProxy · " + info)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
 	s.showBalloon("GravProxy переключён", nextEp.Summary())
 	s.logf("OK", "Активен узел: %s", nextEp.Summary())
-	return nil
+	return reusedOriginal, nil
 }
 
 func (s *Service) togglePause() (bool, error) {
+	return s.togglePauseCtx(context.Background())
+}
+
+func (s *Service) togglePauseCtx(ctx context.Context) (bool, error) {
+	ctx, cancel := s.withStopContext(ctx)
+	defer cancel()
+	if err := s.acquireRecover(ctx); err != nil {
+		return !s.paused.Load(), err
+	}
+	defer s.releaseRecover()
+	if err := ctx.Err(); err != nil {
+		return !s.paused.Load(), err
+	}
 	if s.paused.Load() {
-		err := s.startProxyFromConfig()
+		err := s.startProxyFromConfigLockedCtx(ctx)
 		if err == nil {
 			s.ensureBrowserPAC()
 			s.logf("INFO", "Прокси возобновлён")
 		} else {
+			s.syncStoppedState("Приостановлено")
 			s.logf("ERR", "Не удалось возобновить прокси: %v", err)
 		}
 		return err == nil, err
 	}
 	s.paused.Store(true)
-	s.mgr.Stop()
+	if s.mgr != nil {
+		s.mgr.Stop()
+	}
 	s.setActiveInfo("Приостановлено")
-	s.updateTrayTooltip("GravProxy · Приостановлено")
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · Приостановлено")
 	s.logf("INFO", "Прокси приостановлен пользователем")
 	return false, nil
 }
@@ -998,13 +1937,17 @@ func (s *Service) setPACStateOnce(state string, level, msg string) {
 }
 
 func (s *Service) ensureBrowserPAC() bool {
-	if s.paused.Load() || !s.mgr.Running() {
+	s.pacMu.Lock()
+	defer s.pacMu.Unlock()
+
+	if s.isStopping() || s.paused.Load() || s.mgr == nil || !s.mgr.Running() {
 		return false
 	}
 	s.mu.Lock()
 	c := s.cfg
+	dataDir := s.dataDir
 	s.mu.Unlock()
-	if !c.Components.BrowserPAC {
+	if !c.Components.BrowserPAC || (c.Components.VPNTun && c.Mode != "smartdns" && engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal && s.mgr.TUNActive()) {
 		s.setPACStateOnce("off", "", "")
 		return false
 	}
@@ -1012,7 +1955,16 @@ func (s *Service) ensureBrowserPAC() bool {
 		s.setPACStateOnce("browser", "PAC", "Browser PAC работает через флаги браузеров (без WinINet)")
 		return false
 	}
-	st := pac.QuerySystemPACState(c.PACPort)
+	if c.PACMode != "system" {
+		s.setPACStateOnce("off", "", "")
+		return false
+	}
+	if !s.pacSrvStarted.Load() {
+		s.setPACStateOnce("pac_down", "WARN", "PAC-сервер не запущен — системный PAC не включается")
+		return false
+	}
+	pacPort := s.activePACPort()
+	st := s.querySystemPACState(pacPort)
 	if st.ExternalProxyActive {
 		s.setPACStateOnce("external", "PAC", "Обнаружен внешний системный прокси/VPN — PAC не перезаписывается")
 		return false
@@ -1021,7 +1973,10 @@ func (s *Service) ensureBrowserPAC() bool {
 		s.setPACStateOnce("ok", "", "")
 		return false
 	}
-	restored, err := pac.EnsureSystemPAC(pac.DefaultPACURL(c.PACPort), s.dataDir, c.PACPort)
+	if s.isStopping() || s.paused.Load() || !s.mgr.Running() {
+		return false
+	}
+	restored, err := s.ensureSystemPAC(pac.DefaultPACURL(pacPort), dataDir, pacPort)
 	if err != nil {
 		s.setPACStateOnce("err", "ERR", "Ошибка восстановления Browser PAC: "+err.Error())
 		return false
@@ -1034,14 +1989,17 @@ func (s *Service) ensureBrowserPAC() bool {
 }
 
 func (s *Service) recoverProxy(reason string) {
-	if !s.recoverMu.TryLock() {
+	if !s.tryAcquireRecover() {
 		return
 	}
-	defer s.recoverMu.Unlock()
+	defer s.releaseRecover()
 
-	if s.paused.Load() || !s.mgr.Running() {
+	if s.isStopping() || s.paused.Load() || s.mgr == nil {
 		return
 	}
+	ctx, cancel := s.stopContext()
+	defer cancel()
+
 	s.mu.Lock()
 	c := s.cfg
 	fails := s.recoverFailures
@@ -1049,13 +2007,78 @@ func (s *Service) recoverProxy(reason string) {
 	lastVPNProbe := s.lastVPNProbeAt
 	s.mu.Unlock()
 
+	if !s.mgr.Running() {
+		if strings.TrimSpace(c.EndpointURL) == "" && strings.TrimSpace(c.SubscriptionURL) == "" && c.Mode != "smartdns" {
+			return
+		}
+		if backoff := recoverBackoff(fails); backoff > 0 && !lastFail.IsZero() && time.Since(lastFail) < backoff {
+			return
+		}
+		netCtx, netCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		internetUp := s.checkInternet(netCtx)
+		netCancel()
+		if !internetUp || s.isStopping() || s.paused.Load() {
+			return
+		}
+		s.logf("NET", "%s: движок остановлен — восстанавливаю подключение...", reason)
+		if err := s.startProxyFromConfigLockedCtx(ctx); err != nil {
+			reused, fErr := s.failoverOrRepickLockedCtx(ctx, "", false, false)
+			if fErr != nil {
+				s.recordRecoverFailure()
+				s.syncStoppedState("Ошибка подключения")
+				s.logf("ERR", "Восстановление не удалось: %v", fErr)
+				return
+			}
+			if reused {
+				s.recordRecoverFailure()
+				return
+			}
+		}
+		s.resetRecoverBackoff()
+		return
+	}
+
 	curEp, _, _, _ := s.mgr.Active()
+	if prevIface := strings.TrimSpace(s.activePhysicalIface()); prevIface != "" && curEp.Kind != "" {
+		if curIface := strings.TrimSpace(s.defaultPhysicalIface()); curIface != "" && !strings.EqualFold(prevIface, curIface) {
+			if backoff := recoverBackoff(fails); backoff > 0 && !lastFail.IsZero() && time.Since(lastFail) < backoff {
+				return
+			}
+			s.logf("NET", "%s: смена физического адаптера TUN (%s → %s) — перезапуск текущего узла %s...", reason, prevIface, curIface, curEp.Summary())
+			if err := s.startEngineWithPolicyCtx(ctx, curEp, c); err != nil {
+				s.recordRecoverFailure()
+				s.syncStoppedState("Ошибка подключения")
+				s.logf("ERR", "Не удалось перепривязать TUN к %s: %v", curIface, err)
+				return
+			}
+			info := curEp.Summary() + s.tunSuffix(c)
+			s.setActiveInfo(info)
+			s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
+			if !s.mgr.TUNActive() {
+				s.ensureBrowserPAC()
+			}
+			s.resetRecoverBackoff()
+			s.logf("OK", "TUN перепривязан к адаптеру %s (%s)", curIface, info)
+			return
+		}
+	}
+
 	vpnName := strings.TrimSpace(s.detectVPN())
 	if curEp.Kind == happ.KindDirect && vpnName == "" {
+		if backoff := recoverBackoff(fails); backoff > 0 && !lastFail.IsZero() && time.Since(lastFail) < backoff {
+			return
+		}
 		s.logf("NET", "%s: системный VPN отключён — возврат на настроенный маршрут...", reason)
-		if err := s.startProxyFromConfig(); err != nil {
-			if fErr := s.failoverOrRepickLocked(); fErr != nil {
+		if err := s.startProxyFromConfigLockedCtx(ctx); err != nil {
+			reused, fErr := s.failoverOrRepickLockedCtx(ctx, "direct://system-vpn", false, false)
+			if fErr != nil {
+				s.recordRecoverFailure()
+				s.syncStoppedState("Ошибка подключения")
 				s.logf("ERR", "Не удалось вернуться на узел после отключения VPN: %v", fErr)
+				return
+			}
+			if reused {
+				s.recordRecoverFailure()
 				return
 			}
 		}
@@ -1063,14 +2086,17 @@ func (s *Service) recoverProxy(reason string) {
 		return
 	}
 	if curEp.Kind != happ.KindDirect && vpnName != "" && !c.Components.VPNTun && (c.Mode == "vless" || c.Mode == "smartdns") {
-		shouldProbeVPN := reason == "Смена сети" || reason == "Стартовая проверка узла" ||
+		shouldProbeVPN := reason == "Смена сети" || reason == "Выход из сна" || reason == "Стартовая проверка узла" ||
 			lastVPNProbe.IsZero() || time.Since(lastVPNProbe) >= 3*time.Minute
 		if shouldProbeVPN {
 			s.mu.Lock()
 			s.lastVPNProbeAt = time.Now()
 			s.mu.Unlock()
-			if ep, detail, ok := s.directVPNEndpoint(); ok {
-				if err := s.mgr.Start(ep, c.ProxyPort); err == nil {
+			if ep, detail, ok := s.directVPNEndpointCtx(ctx); ok {
+				if s.isStopping() || s.paused.Load() {
+					return
+				}
+				if err := s.startEngineWithPolicyCtx(ctx, ep, c); err == nil {
 					s.setActiveInfo(ep.Summary())
 					s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
 					s.logf("NET", "%s: обнаружен системный VPN (%s, %s) — включён прямой режим без двойного туннеля", reason, ep.Name, detail)
@@ -1086,7 +2112,23 @@ func (s *Service) recoverProxy(reason string) {
 	}
 
 	s.logf("NET", "%s: проверка подключения через 127.0.0.1:%d...", reason, c.ProxyPort)
-	ok, lat, detail := quickProxyCheck(c.ProxyPort)
+	ok, lat, detail := s.checkProxyCtx(ctx, c.ProxyPort)
+	if !ok {
+		if s.isStopping() || s.paused.Load() {
+			return
+		}
+		retryWait := s.retryDelay
+		if retryWait <= 0 {
+			retryWait = 2500 * time.Millisecond
+		}
+		if s.waitOrStopped(retryWait) {
+			return
+		}
+		if s.isStopping() || s.paused.Load() || !s.mgr.Running() {
+			return
+		}
+		ok, lat, detail = s.checkProxyCtx(ctx, c.ProxyPort)
+	}
 	s.mu.Lock()
 	s.lastCheckAt = time.Now().Format("15:04:05")
 	s.lastCheckOk = ok
@@ -1096,13 +2138,58 @@ func (s *Service) recoverProxy(reason string) {
 		s.logf("OK", "%s: маршрут работает (%s, %d ms)", reason, detail, lat)
 		return
 	}
+	if s.isStopping() || s.paused.Load() {
+		return
+	}
+
+	netCtx, netCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	internetUp := s.checkInternet(netCtx)
+	netCancel()
+	if !internetUp {
+		s.logf("WARN", "%s: нет связи с интернетом (Wi-Fi/сеть недоступна) — сохраняю текущий узел, повторю проверку позже", reason)
+		return
+	}
+	if s.isStopping() || s.paused.Load() {
+		return
+	}
 
 	ep, _, _, _ := s.mgr.Active()
+	if c.PinnedNode && ep.Kind != "" && ep.Kind != happ.KindDirect {
+		s.logf("WARN", "%s: сбой на закреплённом узле %s (%s) — пересоздаю подключение...", reason, ep.Summary(), detail)
+		if err := s.startEngineWithPolicyCtx(ctx, ep, c); err == nil {
+			info := ep.Summary() + s.tunSuffix(c)
+			s.setActiveInfo(info)
+			s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
+			if !s.mgr.TUNActive() {
+				s.ensureBrowserPAC()
+			}
+			if s.waitOrStopped(1500 * time.Millisecond) {
+				return
+			}
+			if s.isStopping() || s.paused.Load() {
+				return
+			}
+			if ok2, lat2, detail2 := s.checkProxyCtx(ctx, c.ProxyPort); ok2 {
+				s.resetRecoverBackoff()
+				s.logf("OK", "%s: закреплённый узел %s восстановлен (%s, %d ms)", reason, ep.Summary(), detail2, lat2)
+				return
+			}
+		} else {
+			s.syncStoppedState("Ошибка подключения")
+		}
+	}
+
+	excludeRaw := ep.Raw
 	if ep.Raw != "" {
-		s.markNodeFailed(ep.Raw)
+		if ep.Kind != happ.KindDirect {
+			s.markNodeFailed(ep.Raw)
+		}
 	} else if strings.TrimSpace(c.EndpointURL) != "" {
 		if parsed, ok := happ.ParseProxyEndpointURL(c.EndpointURL); ok {
-			s.markNodeFailed(parsed.Raw)
+			excludeRaw = parsed.Raw
+			if parsed.Kind != happ.KindDirect {
+				s.markNodeFailed(parsed.Raw)
+			}
 		}
 	}
 
@@ -1116,21 +2203,32 @@ func (s *Service) recoverProxy(reason string) {
 		s.mu.Unlock()
 		if canScanHapp {
 			if disc := s.findHapp(); disc.SubURL != "" {
-				c.SubscriptionURL = disc.SubURL
-				_ = config.SaveToDir(s.dataDir, c)
-				s.mu.Lock()
-				s.cfg = c
-				s.mu.Unlock()
+				c = s.persistConfigPatch(func(cfg *config.Config) {
+					if strings.TrimSpace(cfg.SubscriptionURL) == "" {
+						cfg.SubscriptionURL = disc.SubURL
+					}
+				})
 				s.logf("NET", "Подписка автоматически подхвачена из %s", disc.Source)
 			}
 		}
 	}
-	if err := s.failoverOrRepickLocked(); err != nil {
-		s.mu.Lock()
-		s.recoverFailures++
-		s.lastRecoverFail = time.Now()
-		s.mu.Unlock()
+	if s.mgr.TUNActive() {
+		s.logf("NET", "Временно отключаю нерабочий TUN для чистого подбора узлов...")
+		s.mgr.Stop()
+		s.syncStoppedState("Переподключение...")
+		if s.waitOrStopped(150 * time.Millisecond) {
+			return
+		}
+	}
+	reused, err := s.failoverOrRepickLockedCtx(ctx, excludeRaw, false, true)
+	if err != nil {
+		s.recordRecoverFailure()
+		s.syncStoppedState("Ошибка подключения")
 		s.logf("ERR", "Восстановление не удалось: %v", err)
+		return
+	}
+	if reused {
+		s.recordRecoverFailure()
 		return
 	}
 	s.resetRecoverBackoff()
@@ -1161,16 +2259,43 @@ func (s *Service) backgroundLoop() {
 		}(c)
 	}
 
-	time.AfterFunc(6*time.Second, func() {
-		select {
-		case <-s.stopCh:
+	watchInitTimer := time.AfterFunc(6*time.Second, func() {
+		if s.isStopping() {
 			return
-		default:
 		}
 		runWatchTick()
 	})
+	defer watchInitTimer.Stop()
+
+	var netDebounceTimer *time.Timer
+	var netDebounceCh <-chan time.Time
+	var pendingNetReason string
+	defer func() {
+		if netDebounceTimer != nil {
+			netDebounceTimer.Stop()
+		}
+	}()
+
+	scheduleNetRecover := func(reason string) {
+		if pendingNetReason != "Выход из сна" {
+			pendingNetReason = reason
+		}
+		if netDebounceTimer == nil {
+			netDebounceTimer = time.NewTimer(3 * time.Second)
+		} else {
+			if !netDebounceTimer.Stop() {
+				select {
+				case <-netDebounceTimer.C:
+				default:
+				}
+			}
+			netDebounceTimer.Reset(3 * time.Second)
+		}
+		netDebounceCh = netDebounceTimer.C
+	}
 
 	lastNetFP := networkFingerprint()
+	lastPhysIface := strings.TrimSpace(s.defaultPhysicalIface())
 	lastTick := time.Now()
 
 	for {
@@ -1178,45 +2303,45 @@ func (s *Service) backgroundLoop() {
 		case <-s.stopCh:
 			return
 		case <-updTimer.C:
-			s.checkUpdates(false)
+			go s.checkUpdates(false)
 			updTimer.Reset(6 * time.Hour)
 		case <-rsTicker.C:
 			go s.syncRuleSetsIfNeeded(false)
 		case <-watchTicker.C:
 			runWatchTick()
+		case <-netDebounceCh:
+			netDebounceCh = nil
+			reason := pendingNetReason
+			pendingNetReason = ""
+			if !s.paused.Load() && reason != "" {
+				go s.recoverProxy(reason)
+			}
 		case <-pacTicker.C:
 			s.ensureBrowserPAC()
 			now := time.Now()
 			slept := now.Sub(lastTick) > 25*time.Second
 			lastTick = now
 			curFP := networkFingerprint()
-			netChanged := curFP != "" && lastNetFP != "" && curFP != lastNetFP
-			if curFP != "" {
-				lastNetFP = curFP
+			netChanged := curFP != "" && curFP != lastNetFP
+			lastNetFP = curFP
+			curPhys := strings.TrimSpace(s.defaultPhysicalIface())
+			physChanged := curPhys != "" && lastPhysIface != "" && !strings.EqualFold(curPhys, lastPhysIface)
+			if curPhys != "" {
+				lastPhysIface = curPhys
 			}
-			if (slept || netChanged) && !s.paused.Load() && s.mgr.Running() {
-				if netChanged {
-					s.resetRecoverBackoff()
-					s.mu.Lock()
-					delete(s.failedNodes, "direct://system-vpn")
-					s.mu.Unlock()
-				}
+			if (slept || netChanged || physChanged) && !s.paused.Load() {
+				s.resetRecoverBackoff()
+				s.clearFailedNodes()
 				why := "Смена сети"
 				if slept {
 					why = "Выход из сна"
 				}
-				go func(reason string) {
-					time.Sleep(2 * time.Second)
-					select {
-					case <-s.stopCh:
-						return
-					default:
-					}
-					s.recoverProxy(reason)
-				}(why)
+				scheduleNetRecover(why)
+			} else if !s.paused.Load() && s.mgr != nil && !s.mgr.Running() && curFP != "" {
+				go s.recoverProxy("Автовосстановление")
 			}
 		case <-healthTicker.C:
-			if s.paused.Load() || !s.mgr.Running() {
+			if s.paused.Load() {
 				continue
 			}
 			go s.recoverProxy("Плановая проверка")
@@ -1225,7 +2350,12 @@ func (s *Service) backgroundLoop() {
 }
 
 func (s *Service) checkUpdates(interactive bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if !s.updateCheckInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.updateCheckInFlight.Store(false)
+
+	ctx, cancel := s.stopContextWithTimeout(15 * time.Second)
 	defer cancel()
 	s.mu.Lock()
 	port := s.cfg.ProxyPort
@@ -1233,7 +2363,7 @@ func (s *Service) checkUpdates(interactive bool) {
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	info, err := updater.CheckLatest(ctx, config.GitHubRepo, config.AppVersion, proxyURL)
 	if err != nil {
-		if interactive {
+		if interactive && !s.isStopping() {
 			s.showBalloon("Проверка обновлений", "Ошибка: "+err.Error())
 		}
 		return
@@ -1243,12 +2373,22 @@ func (s *Service) checkUpdates(interactive bool) {
 		s.availUpd = info
 		s.mu.Unlock()
 		s.showBalloon("Доступно обновление GravProxy "+info.Tag, "Откройте меню трея → «Установить обновление»")
-	} else if interactive {
-		s.showBalloon("GravProxy актуален", fmt.Sprintf("Установлена последняя версия v%s", config.AppVersion))
+	} else {
+		s.mu.Lock()
+		s.availUpd = nil
+		s.mu.Unlock()
+		if interactive {
+			s.showBalloon("GravProxy актуален", fmt.Sprintf("Установлена последняя версия v%s", config.AppVersion))
+		}
 	}
 }
 
 func (s *Service) runAndInstallUpdate() {
+	if !s.updateInstallInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.updateInstallInFlight.Store(false)
+
 	s.mu.Lock()
 	info := s.availUpd
 	port := s.cfg.ProxyPort
@@ -1257,18 +2397,50 @@ func (s *Service) runAndInstallUpdate() {
 		s.checkUpdates(true)
 		return
 	}
+	if err := s.checkUpdateElevation(s.selfExe, s.isProcessElevated()); err != nil {
+		s.logf("WARN", "Обновление требует прав администратора: %v", err)
+		s.showBalloon("Требуются права администратора", err.Error())
+		return
+	}
+	if s.isStopping() {
+		return
+	}
 	s.showBalloon("Обновление GravProxy", "Скачивание "+info.Tag+"...")
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := s.stopContextWithTimeout(3 * time.Minute)
 	defer cancel()
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	dlPath, err := updater.DownloadAndVerify(ctx, info, proxyURL, 1048576, nil)
+	var (
+		dlPath string
+		err    error
+	)
+	if s.downloadUpdateFn != nil {
+		dlPath, err = s.downloadUpdateFn(ctx, info, proxyURL)
+	} else {
+		dlPath, err = updater.DownloadAndVerify(ctx, info, proxyURL, 1048576, nil)
+	}
 	if err != nil {
+		if !s.isStopping() {
+			s.showBalloon("Ошибка обновления", err.Error())
+		}
+		return
+	}
+	if s.isStopping() {
+		if strings.TrimSpace(dlPath) != "" {
+			_ = os.Remove(dlPath)
+		}
+		return
+	}
+	if s.applyUpdateFn != nil {
+		err = s.applyUpdateFn(dlPath, info.ExpectedSHA256)
+	} else {
+		err = updater.ApplyUpdateAndRestartVerified(dlPath, info.ExpectedSHA256, "--tray", "--replace")
+	}
+	if err != nil {
+		s.logf("ERR", "Ошибка применения обновления: %v", err)
 		s.showBalloon("Ошибка обновления", err.Error())
 		return
 	}
-	if err := updater.ApplyUpdateAndRestart(dlPath, "--tray"); err == nil {
-		s.shutdown()
-	}
+	s.shutdown()
 }
 
 func (s *Service) setActiveInfo(info string) {
@@ -1277,14 +2449,32 @@ func (s *Service) setActiveInfo(info string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) runMessageLoop(icoPath string) error {
+func getTrayWndProcPtr() uintptr {
+	trayWndProcOnce.Do(func() {
+		trayWndProcPtr = syscall.NewCallback(trayWndProc)
+	})
+	return trayWndProcPtr
+}
+
+func (s *Service) runMessageLoop(icoPath string, onReady func()) error {
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName, _ := windows.UTF16PtrFromString("GravProxyTrayWnd")
-	wndProc := syscall.NewCallback(trayWndProc)
+	wndProc := getTrayWndProcPtr()
 
-	icoPtr, _ := windows.UTF16PtrFromString(icoPath)
-	hIcon, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(icoPtr)), imageIcon, 0, 0, lrLoadFile|lrDefaultSz)
+	if tbName, err := windows.UTF16PtrFromString("TaskbarCreated"); err == nil {
+		if id, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName))); id != 0 {
+			s.wmTaskbarCreated.Store(uint32(id))
+		}
+	}
+
+	var hIcon uintptr
+	if strings.TrimSpace(icoPath) != "" {
+		icoPtr, _ := windows.UTF16PtrFromString(icoPath)
+		hIcon, _, _ = procLoadImageW.Call(0, uintptr(unsafe.Pointer(icoPtr)), imageIcon, 0, 0, lrLoadFile|lrDefaultSz)
+	}
+	s.trayIconMu.Lock()
 	s.hIcon = hIcon
+	s.trayIconMu.Unlock()
 	defer func() {
 		if hIcon != 0 {
 			_, _, _ = procDestroyIcon.Call(hIcon)
@@ -1308,14 +2498,25 @@ func (s *Service) runMessageLoop(icoPath string) error {
 	if hwnd == 0 {
 		return err
 	}
-	s.hwnd.Store(hwnd)
-	select {
-	case <-s.stopCh:
-		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
-	default:
+	if tbMsg := s.wmTaskbarCreated.Load(); tbMsg != 0 && procChangeWindowMessageFilterEx.Find() == nil {
+		_, _, _ = procChangeWindowMessageFilterEx.Call(hwnd, uintptr(tbMsg), msgfltAllow, 0)
 	}
-	s.addTrayIcon("GravProxy v" + config.AppVersion)
-	defer s.removeTrayIcon()
+	s.trayIconMu.Lock()
+	s.hwnd.Store(hwnd)
+	s.trayIconMu.Unlock()
+	defer func() {
+		s.removeTrayIcon()
+		s.clearHwndForDestroy()
+	}()
+
+	if s.isStopping() {
+		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	} else {
+		s.addTrayIcon(s.currentTooltip())
+		if onReady != nil {
+			onReady()
+		}
+	}
 
 	var m msg
 	for {
@@ -1329,14 +2530,42 @@ func (s *Service) runMessageLoop(icoPath string) error {
 	return nil
 }
 
+func (s *Service) handleEndSession(timeout time.Duration, stopWork func()) {
+	s.markStopping()
+	s.removeTrayIcon()
+	s.restoreSystemPACOnExit()
+	if stopWork != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stopWork()
+		}()
+		timer := time.NewTimer(timeout)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	s.clearHwndForDestroy()
+}
+
 func trayWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 	s := activeService.Load()
+	if s != nil {
+		if tbMsg := s.wmTaskbarCreated.Load(); tbMsg != 0 && umsg == tbMsg {
+			if !s.isStopping() {
+				s.addTrayIcon(s.currentTooltip())
+			}
+			return 0
+		}
+	}
 	switch umsg {
 	case wmAppTray:
 		switch uint32(lParam) {
 		case wmLButtonDblClk:
 			if s != nil {
-				_ = exec.Command(s.selfExe).Start()
+				go s.launchUserApp(false, s.selfExe)
 			}
 		case wmRButtonUp:
 			if s != nil {
@@ -1349,15 +2578,32 @@ func trayWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 			s.handleMenuCommand(int(wParam & 0xffff))
 		}
 		return 0
+	case wmEndSession:
+		if wParam != 0 && s != nil {
+			s.handleEndSession(2500*time.Millisecond, func() {
+				if s.pacSrv != nil {
+					s.pacSrv.Stop()
+				}
+				if s.mgr != nil {
+					s.mgr.Stop()
+				}
+			})
+			_, _, _ = procDestroyWindow.Call(hwnd)
+		}
+		return 0
 	case wmClose:
 		if s != nil {
+			s.markStopping()
 			s.removeTrayIcon()
+			s.clearHwndForDestroy()
 		}
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
 		if s != nil {
+			s.markStopping()
 			s.removeTrayIcon()
+			s.clearHwndForDestroy()
 		}
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
@@ -1369,28 +2615,59 @@ func trayWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 func (s *Service) handleMenuCommand(id int) {
 	switch id {
 	case idToggle:
-		_, _ = s.togglePause()
-	case idRepick:
-		go func() { _ = s.failoverOrRepick() }()
-	case idOpenUI:
-		_ = exec.Command(s.selfExe).Start()
-	case idLaunchAG:
-		_ = exec.Command(s.selfExe, "--launch", "antigravity").Start()
-	case idLaunchOC:
-		_ = exec.Command(s.selfExe, "--launch", "opencode").Start()
-	case idLaunchCl:
-		cmd := exec.Command("cmd.exe", "/c", "start", "", "Claude:")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-		_ = cmd.Start()
-	case idOpenGem:
-		_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "https://gemini.google.com/app").Start()
-	case idOpenNB:
-		_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "https://notebooklm.google.com/").Start()
-	case idOpenV0:
-		_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "https://v0.app").Start()
-	case idElevateVPN:
+		if !s.toggleInFlight.CompareAndSwap(false, true) {
+			return
+		}
 		go func() {
-			if err := patcher.LaunchElevated(s.selfExe, "--tray"); err == nil {
+			defer s.toggleInFlight.Store(false)
+			ctx, cancel := s.stopContext()
+			defer cancel()
+			if _, err := s.togglePauseCtx(ctx); err != nil && !s.isStopping() {
+				s.showBalloon("Не удалось возобновить прокси", err.Error())
+			}
+		}()
+	case idRepick:
+		if !s.repickInFlight.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer s.repickInFlight.Store(false)
+			ctx, cancel := s.stopContext()
+			defer cancel()
+			_ = s.failoverOrRepickCtx(ctx)
+		}()
+	case idOpenUI:
+		go s.launchUserApp(false, s.selfExe)
+	case idLaunchAG:
+		go s.launchUserApp(false, s.selfExe, "--launch", "antigravity")
+	case idLaunchOC:
+		go s.launchUserApp(false, s.selfExe, "--launch", "opencode")
+	case idLaunchCl:
+		go s.launchUserApp(true, resolveSystemExe("cmd.exe"), "/c", "start", "", "Claude:")
+	case idOpenGem:
+		go s.launchUserApp(false, resolveSystemExe("rundll32.exe"), "url.dll,FileProtocolHandler", "https://gemini.google.com/app")
+	case idOpenNB:
+		go s.launchUserApp(false, resolveSystemExe("rundll32.exe"), "url.dll,FileProtocolHandler", "https://notebooklm.google.com/")
+	case idOpenV0:
+		go s.launchUserApp(false, resolveSystemExe("rundll32.exe"), "url.dll,FileProtocolHandler", "https://v0.app")
+	case idElevateVPN:
+		if !s.elevateInFlight.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer s.elevateInFlight.Store(false)
+			elevBin := ""
+			if cand := patcher.ElevatedBinaryPath(); cand != "" && patcher.IsAdminProtectedPath(cand) {
+				elevBin = cand
+			} else if patcher.IsAdminProtectedPath(s.selfExe) {
+				elevBin = s.selfExe
+			}
+			if elevBin == "" {
+				s.logf("WARN", "Защищённый TUN-бинарник в Program Files не установлен — запустите установку один раз от администратора")
+				s.showBalloon("Требуется установка от администратора", "Откройте GravProxy от администратора и нажмите «Обновить», чтобы установить защищённую копию в Program Files")
+				return
+			}
+			if err := patcher.LaunchElevated(elevBin, "--tray", "--replace"); err == nil {
 				s.shutdown()
 			} else {
 				s.logf("WARN", "Запрос прав администратора отменён: %v", err)
@@ -1404,6 +2681,50 @@ func (s *Service) handleMenuCommand(id int) {
 		go s.runAndInstallUpdate()
 	case idExit:
 		s.shutdown()
+	}
+}
+
+func resolveSystemExe(exe string) string {
+	trimmed := strings.TrimSpace(exe)
+	if trimmed == "" || filepath.IsAbs(trimmed) {
+		return trimmed
+	}
+	switch strings.ToLower(trimmed) {
+	case "cmd.exe", "rundll32.exe":
+		if sysDir, err := windows.GetSystemDirectory(); err == nil && strings.TrimSpace(sysDir) != "" {
+			return filepath.Join(sysDir, trimmed)
+		}
+	}
+	return trimmed
+}
+
+func (s *Service) launchUserApp(hideWindow bool, exe string, args ...string) {
+	exe = resolveSystemExe(exe)
+	if exe == "" {
+		return
+	}
+	if s.isProcessElevated() {
+		startFn := patcher.StartProcessDeElevated
+		if s.deElevatedStartFn != nil {
+			startFn = s.deElevatedStartFn
+		}
+		if err := startFn(hideWindow, exe, args...); err != nil {
+			name := filepath.Base(exe)
+			s.logf("WARN", "Не удалось запустить %s без прав администратора (запуск с повышенными правами отклонён): %v", name, err)
+			s.showBalloon("Запуск отклонён", "Не удалось запустить "+name+" без прав администратора")
+		}
+		return
+	}
+	if s.directStartFn != nil {
+		_ = s.directStartFn(hideWindow, exe, args...)
+		return
+	}
+	cmd := exec.Command(exe, args...)
+	if hideWindow {
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	}
+	if err := cmd.Start(); err == nil && cmd.Process != nil {
+		_ = cmd.Process.Release()
 	}
 }
 
@@ -1458,6 +2779,7 @@ func (s *Service) showContextMenu() {
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	_, _, _ = procSetForegroundWindow.Call(h)
 	_, _, _ = procTrackPopupMenuEx.Call(hMenu, tpmRightBtn|tpmBottomAln, uintptr(pt.x), uintptr(pt.y), h, 0)
+	_, _, _ = procPostMessageW.Call(h, wmNull, 0, 0)
 }
 
 func appendMenuItem(hMenu uintptr, flags, id uint32, text string) {
@@ -1469,22 +2791,46 @@ func appendMenuItem(hMenu uintptr, flags, id uint32, text string) {
 	_, _, _ = procAppendMenuW.Call(hMenu, uintptr(flags), uintptr(id), uintptr(unsafe.Pointer(ptr)))
 }
 
+func (s *Service) notifyIcon(action uint32, nid *notifyIconDataW) {
+	if s.notifyIconFn != nil {
+		s.notifyIconFn(action, nid)
+		return
+	}
+	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(nid)))
+}
+
+func (s *Service) clearHwndForDestroy() {
+	s.trayIconMu.Lock()
+	s.iconRemoved.Store(true)
+	s.hwnd.Store(0)
+	s.trayIconMu.Unlock()
+}
+
 func (s *Service) addTrayIcon(tip string) {
+	s.trayIconMu.Lock()
+	defer s.trayIconMu.Unlock()
+	h := s.hwnd.Load()
+	if h == 0 || s.isStopping() {
+		return
+	}
+	s.iconRemoved.Store(false)
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:             s.hwnd.Load(),
+		hWnd:             h,
 		uID:              1,
 		uFlags:           nifMessage | nifIcon | nifTip,
 		uCallbackMessage: wmAppTray,
 		hIcon:            s.hIcon,
 	}
 	copyUTF16(nid.szTip[:], tip)
-	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	s.notifyIcon(nimAdd, &nid)
 }
 
 func (s *Service) updateTrayTooltip(tip string) {
+	s.trayIconMu.Lock()
+	defer s.trayIconMu.Unlock()
 	h := s.hwnd.Load()
-	if h == 0 {
+	if h == 0 || s.iconRemoved.Load() || s.isStopping() {
 		return
 	}
 	nid := notifyIconDataW{
@@ -1494,12 +2840,18 @@ func (s *Service) updateTrayTooltip(tip string) {
 		uFlags: nifTip,
 	}
 	copyUTF16(nid.szTip[:], tip)
-	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	s.notifyIcon(nimModify, &nid)
 }
 
 func (s *Service) showBalloon(title, body string) {
+	if s.balloonFn != nil {
+		s.balloonFn(title, body)
+		return
+	}
+	s.trayIconMu.Lock()
+	defer s.trayIconMu.Unlock()
 	h := s.hwnd.Load()
-	if h == 0 {
+	if h == 0 || s.iconRemoved.Load() || s.isStopping() {
 		return
 	}
 	nid := notifyIconDataW{
@@ -1511,12 +2863,18 @@ func (s *Service) showBalloon(title, body string) {
 	}
 	copyUTF16(nid.szInfoTitle[:], title)
 	copyUTF16(nid.szInfo[:], body)
-	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	s.notifyIcon(nimModify, &nid)
 }
 
 func (s *Service) removeTrayIcon() {
+	s.trayIconMu.Lock()
+	defer s.trayIconMu.Unlock()
 	h := s.hwnd.Load()
-	if h == 0 || !s.iconRemoved.CompareAndSwap(false, true) {
+	if h == 0 {
+		s.iconRemoved.Store(true)
+		return
+	}
+	if !s.iconRemoved.CompareAndSwap(false, true) {
 		return
 	}
 	nid := notifyIconDataW{
@@ -1524,21 +2882,24 @@ func (s *Service) removeTrayIcon() {
 		hWnd:   h,
 		uID:    1,
 	}
-	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	s.notifyIcon(nimDelete, &nid)
 }
 
 func (s *Service) shutdown() {
-	if s.stopCh != nil {
-		s.stopOnce.Do(func() {
-			close(s.stopCh)
-		})
-	}
+	s.markStopping()
 	if h := s.hwnd.Load(); h != 0 {
 		_, _, _ = procPostMessageW.Call(h, wmClose, 0, 0)
 	}
 }
 
 func copyUTF16(dst []uint16, s string) {
+	if len(dst) == 0 {
+		return
+	}
+	clear(dst)
+	if strings.ContainsRune(s, 0) {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
 	u16, err := windows.UTF16FromString(s)
 	if err != nil {
 		return
@@ -1546,6 +2907,10 @@ func copyUTF16(dst []uint16, s string) {
 	n := len(u16)
 	if n > len(dst) {
 		n = len(dst)
+		// Drop trailing UTF-16 high surrogate so truncation never leaves an unpaired code unit.
+		if n >= 2 && u16[n-2] >= 0xD800 && u16[n-2] <= 0xDBFF {
+			n--
+		}
 		u16[n-1] = 0
 	}
 	copy(dst, u16[:n])

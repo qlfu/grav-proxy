@@ -2,6 +2,22 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.3.1` — Security Hardening, Fail-Closed Updater, TUN / Stability & UI Fixes
+
+- **Updater, elevated paths, control-API & autostart hardening (`internal/updater`, `internal/pac`, `internal/patcher`, `app.go`, `SECURITY.en.md`, `.github/workflows/release.yml`)**:
+  - Made the auto-updater strictly fail-closed: GitHub HTTPS URL allowlist (port 443, ASCII-only canonical paths without userinfo/traversal, CDN hosts allowed only on redirects), per-hop redirect validation (blocks `HTTPS → HTTP` downgrades, 10-hop cap), 256 MiB size cap, mandatory `SHA-256` verification (GitHub Releases API `digest`, `GravProxy.exe.sha256` / `SHA256SUMS.txt`, or release-notes fallback only when no checksum asset is attached), full PE header validation, and TOCTOU-free secondary copy verification with rollback.
+  - Closed elevated LPE/TOCTOU vectors: restarting non-`Program Files` executables during updates and relaunching Happ GUI from elevated mode strictly de-elevate (`StartProcessDeElevated`); handle-based ACL updates (`CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT)` + `SetSecurityInfo`), hardened `IsAdminProtectedPath` (`DRIVE_FIXED`, `FILE_PERSISTENT_ACLS`, `\Device\Harddisk*`, no volume-root binaries), Over-The-Shoulder UAC detection, `.staging`-only elevated `CleanupStalePartFiles`, and removal of `MOVEFILE_DELAY_UNTIL_REBOOT` / recursive PowerShell deletion on user-writable directories.
+  - Upgraded the loopback HTTP control token to 256-bit CSPRNG (32 bytes, 64 hex chars) with `LockFileEx` recovery serialization; **VPN (TUN)** mode installs a copy under `%ProgramFiles%\GravProxy\GravProxy.exe` with an admin/SYSTEM-only write DACL and registers an XML Task Scheduler logon task (`GravProxyTray`, current user, `InteractiveToken`, `RunLevel: HighestAvailable`).
+  - Tightened CI frontend builds to strict `npm ci`, JS unit tests (`node --test`), and explicit `$LASTEXITCODE` guards.
+- **Engine, TUN VPN, tray reliability, parsers & test isolation (`internal/engine`, `internal/tray`, `internal/happ`, `internal/config`, `app.go`, `main.go`)**:
+  - Switched TUN and `sing-box` probe direct DNS from hardcoded `77.88.8.8:53` to system `local-dns` (`type: "local"`), cached `.srs` validation (`IsValidSRSFile`), added dynamic physical NIC binding for Xray (`RegisterDialerController` + clean TUN reconnect on adapter change without banning nodes), prevented `xray-core` XHTTP HTTP/1.1 panics on invalid IDNA/UTF-8, and eliminated the global `internet.dnsClient` race.
+  - Hardened `SmartDNSRelay` (`NOERROR`/NODATA handling, dead-IP cache purging), parallel `ResolveIPv4BypassTUN`, 68s idle-stability probing (`MergeStabilityCache` TTL guard, read error handling), and `happ.go` parsing (JSON-escaped `vless://`, `.ini` `key=vless://`, Happy Eyeballs via `Dialer.Control`).
+  - Hardened tray lifecycle: context-cancellable `recoverSem` for `/_ctl/*`, `stopCtx` propagation into `StartWithOptionsContext`, immediate System PAC restore in `WM_ENDSESSION` and corporate PAC restoration under active `PROXY_TYPE_PROXY`, `ChangeWindowMessageFilterEx` for `TaskbarCreated` under elevated UIPI, synchronized `Shell_NotifyIconW` (`trayIconMu`), and hermetic unit tests (zero live `HKCU`, port, or OS DNS leaks).
+- **Installer UI fixes (`frontend/`)**:
+  - Synced `frontend/src/sources.js` with `happ.go` (`splitSources` preserving `;` inside XHTTP `extra`/fragments/passwords and `isDirectEndpointInput`), preserved `pinnedNode` across `VLESS ↔ SmartDNS` tab switches, checked `RunConnectivityTest`/`DownloadAndApplyUpdate` results, improved `--danger-text` contrast to WCAG AA (`5.73:1`), preserved `localStorage['gravproxy.pacPrefs']`, added `:disabled` tab styles, and synced `frontend/package-lock.json` to `2.3.1`.
+
+---
+
 ## `v2.3.0` — Built-in Split-Tunnel TUN VPN Mode (System-Wide Bypass for All Apps)
 
 - **Embedded `Wintun` virtual adapter with zero external DLLs (`internal/engine/tun.go`, `internal/engine/engine.go`, `internal/engine/xray.go`)**:

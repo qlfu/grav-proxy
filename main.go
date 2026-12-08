@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
 	"fmt"
 	"io"
@@ -9,9 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -24,6 +28,7 @@ import (
 	"github.com/qlfu/grav-proxy/internal/happ"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 	"github.com/qlfu/grav-proxy/internal/tray"
+	"github.com/qlfu/grav-proxy/internal/updater"
 )
 
 //go:embed all:frontend/dist
@@ -32,22 +37,56 @@ var frontendAssets embed.FS
 var kernel32DLL = win.NewLazySystemDLL("kernel32.dll")
 var procAttachConsole = kernel32DLL.NewProc("AttachConsole")
 
+const (
+	guiInitMutexName = `Local\GravProxy.GUI.Init`
+	cliUsage         = "Usage: GravProxy.exe [--tray [--replace] | --launch antigravity|antigravity-ide|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n"
+)
+
+type guiLaunchOptions struct {
+	restartTray bool
+}
+
+func parseGUIArgs(args []string) (guiLaunchOptions, error) {
+	var opts guiLaunchOptions
+	for _, a := range args {
+		if strings.EqualFold(strings.TrimSpace(a), "--restart-tray") {
+			opts.restartTray = true
+		} else {
+			return guiLaunchOptions{}, fmt.Errorf("Unknown argument: %s", a)
+		}
+	}
+	return opts, nil
+}
+
 func main() {
 	selfExe, err := os.Executable()
 	if err != nil {
 		selfExe = os.Args[0]
 	}
 	cleanupOldUpdateFiles(selfExe)
+	updater.CleanupStalePartFiles()
 
+	var guiOpts guiLaunchOptions
 	if len(os.Args) > 1 {
 		switch strings.ToLower(os.Args[1]) {
 		case "--tray":
 			_ = patcher.SetProcessAppUserModelID("qlfu.GravProxy.Tray")
-			if err := tray.Run(selfExe); err != nil {
+			replace := false
+			for _, a := range os.Args[2:] {
+				if strings.EqualFold(strings.TrimSpace(a), "--replace") {
+					replace = true
+				} else {
+					attachParentConsole()
+					_, _ = fmt.Fprintf(os.Stderr, "Unknown flag %q for --tray\n%s", a, cliUsage)
+					os.Exit(2)
+				}
+			}
+			if err := tray.RunWithOptions(selfExe, tray.RunOptions{Replace: replace}); err != nil {
 				os.Exit(1)
 			}
 			return
 		case "--launch":
+			attachParentConsole()
 			target := ""
 			if len(os.Args) > 2 {
 				target = os.Args[2]
@@ -61,15 +100,39 @@ func main() {
 		case "--cli":
 			attachParentConsole()
 			os.Exit(runCLI(selfExe, os.Args[2:]))
+		case "--help", "-h":
+			attachParentConsole()
+			_, _ = io.WriteString(os.Stdout, cliUsage)
+			return
+		default:
+			var parseErr error
+			guiOpts, parseErr = parseGUIArgs(os.Args[1:])
+			if parseErr != nil {
+				attachParentConsole()
+				_, _ = fmt.Fprintf(os.Stderr, "%v\n%s", parseErr, cliUsage)
+				os.Exit(2)
+			}
 		}
 	}
 
 	_ = patcher.SetProcessAppUserModelID("qlfu.GravProxy.GUI")
+	releaseGUIInit := acquireGUIInitMutex(5 * time.Second)
 	patcher.CloseExistingGUIInstances()
+	cleanupOldUpdateFiles(selfExe)
 	patcher.WriteGUIPidFile()
+	releaseGUIInit()
 	defer patcher.RemoveGUIPidFile()
 
 	app := NewApp(selfExe)
+	if guiOpts.restartTray {
+		go func() {
+			cfg, dataDir, _ := config.Load()
+			wantVPNTun := cfg.Components.VPNTun && cfg.Mode != "smartdns"
+			if warn := restartTrayAfterUpdate(selfExe, dataDir, wantVPNTun); warn != "" {
+				app.addStartupWarning(warn)
+			}
+		}()
+	}
 	err = wails.Run(&options.App{
 		Title:     "GravProxy",
 		Width:     820,
@@ -92,14 +155,140 @@ func main() {
 		},
 	})
 	if err != nil {
+		patcher.RemoveGUIPidFile()
 		_, _ = fmt.Fprintf(os.Stderr, "GravProxy GUI error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
+func currentProcessUserSIDString() (string, error) {
+	tu, err := win.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	if tu == nil || tu.User.Sid == nil {
+		return "", fmt.Errorf("empty token user SID")
+	}
+	return tu.User.Sid.String(), nil
+}
+
+func guiInitMutexSecurityAttributes(includeMediumLabel bool) (*win.SecurityAttributes, *win.SECURITY_DESCRIPTOR) {
+	userSID, err := currentProcessUserSIDString()
+	if err != nil || strings.TrimSpace(userSID) == "" {
+		return nil, nil
+	}
+	// Grant the interactive user SID MUTEX_ALL_ACCESS (0x001f0001) so elevated and non-elevated GUIs share the init mutex.
+	sddl := fmt.Sprintf("D:(A;;0x001f0001;;;%s)(A;;GA;;;BA)(A;;GA;;;SY)", userSID)
+	if includeMediumLabel {
+		sddl += "S:(ML;;NW;;;ME)"
+	}
+	sd, err := win.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, nil
+	}
+	sa := &win.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(win.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+		InheritHandle:      0,
+	}
+	return sa, sd
+}
+
+func acquireGUIInitMutex(timeout time.Duration) func() {
+	return acquireGUIInitMutexNamed(guiInitMutexName, timeout)
+}
+
+func acquireGUIInitMutexNamed(name string, timeout time.Duration) func() {
+	namePtr, err := win.UTF16PtrFromString(name)
+	if err != nil {
+		return func() {}
+	}
+	sa, sd := guiInitMutexSecurityAttributes(true)
+	// Win32 mutex ownership has OS-thread affinity; keep this goroutine pinned until ReleaseMutex completes.
+	runtime.LockOSThread()
+	h, _ := win.CreateMutex(sa, false, namePtr)
+	runtime.KeepAlive(sd)
+	if h == 0 && sa != nil {
+		saFallback, sdFallback := guiInitMutexSecurityAttributes(false)
+		h, _ = win.CreateMutex(saFallback, false, namePtr)
+		runtime.KeepAlive(sdFallback)
+	}
+	if h == 0 {
+		runtime.UnlockOSThread()
+		return func() {}
+	}
+	waitMs := uint32(timeout / time.Millisecond)
+	if waitMs == 0 {
+		waitMs = 5000
+	}
+	ev, waitErr := win.WaitForSingleObject(h, waitMs)
+	const waitAbandoned = 0x00000080
+	owned := waitErr == nil && (ev == win.WAIT_OBJECT_0 || ev == waitAbandoned)
+	if !owned {
+		_ = win.CloseHandle(h)
+		runtime.UnlockOSThread()
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = win.ReleaseMutex(h)
+			_ = win.CloseHandle(h)
+			runtime.UnlockOSThread()
+		})
+	}
+}
+
+func isValidStdFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	h := win.Handle(f.Fd())
+	if h == 0 || h == win.InvalidHandle {
+		return false
+	}
+	ft, err := win.GetFileType(h)
+	if err != nil || ft == win.FILE_TYPE_UNKNOWN {
+		return false
+	}
+	_, err = f.Stat()
+	return err == nil
+}
+
 func attachParentConsole() {
 	const attachParent = ^uintptr(0)
-	_, _, _ = procAttachConsole.Call(attachParent)
+	r, _, _ := procAttachConsole.Call(attachParent)
+	if r == 0 {
+		return
+	}
+	if !isValidStdFile(os.Stdin) {
+		f, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+		if err != nil {
+			f, err = os.OpenFile("CONIN$", os.O_RDONLY, 0)
+		}
+		if err == nil {
+			os.Stdin = f
+			_ = win.SetStdHandle(win.STD_INPUT_HANDLE, win.Handle(f.Fd()))
+		}
+	}
+	if !isValidStdFile(os.Stdout) {
+		if f, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+			os.Stdout = f
+			_ = win.SetStdHandle(win.STD_OUTPUT_HANDLE, win.Handle(f.Fd()))
+		}
+	}
+	if !isValidStdFile(os.Stderr) {
+		if f, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+			os.Stderr = f
+			_ = win.SetStdHandle(win.STD_ERROR_HANDLE, win.Handle(f.Fd()))
+		}
+	}
+}
+
+func applyNoProxyEnv() {
+	// Windows env lookup is case-insensitive; unset lowercase first so Setenv writes canonical NO_PROXY.
+	_ = os.Unsetenv("no_proxy")
+	_ = os.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
 }
 
 func runLauncher(selfExe, target string, forward []string) int {
@@ -108,9 +297,28 @@ func runLauncher(selfExe, target string, forward []string) int {
 	if proxyPort <= 0 {
 		proxyPort = config.DefaultProxyPt
 	}
+	pacPort := cfg.PACPort
+	if pacPort <= 0 {
+		pacPort = config.DefaultPACPt
+	}
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 
-	if !ensureTrayProxyUp(selfExe, dataDir, proxyPort) {
+	wantVPNTun := cfg.Components.VPNTun && cfg.Mode != "smartdns"
+	proxyUp := false
+	if wantVPNTun {
+		if patcher.IsProcessElevated() {
+			proxyUp = ensureTrayProxyUpWait(selfExe, dataDir, proxyPort, pacPort, 25*time.Second)
+		} else {
+			proxyUp = ensureElevatedTrayProxyUp(selfExe, dataDir, proxyPort, pacPort)
+		}
+		if !proxyUp {
+			_, _ = fmt.Fprintln(os.Stderr, "[WARN] TUN-прокси не запущен, пробую обычный прокси")
+			proxyUp = ensureTrayProxyUp(selfExe, dataDir, proxyPort)
+		}
+	} else {
+		proxyUp = ensureTrayProxyUp(selfExe, dataDir, proxyPort)
+	}
+	if !proxyUp {
 		_, _ = fmt.Fprintf(os.Stderr, "[ERR] Локальный прокси 127.0.0.1:%d недоступен\n", proxyPort)
 		return 2
 	}
@@ -128,17 +336,20 @@ func runLauncher(selfExe, target string, forward []string) int {
 			_, _ = fmt.Fprintln(os.Stderr, "[ERR] Antigravity не найден")
 			return 3
 		}
-		_, _, _ = patcher.PatchAntigravityBinaries(dataDir, roots)
+		_, _, patchErrs := patcher.PatchAntigravityBinaries(dataDir, roots)
+		for _, pe := range patchErrs {
+			_, _ = fmt.Fprintf(os.Stderr, "[WARN] Antigravity patch: %s\n", pe)
+		}
 		args := append([]string{
 			"--proxy-server=" + proxyURL,
 			"--proxy-bypass-list=localhost;127.0.0.1;[::1]",
 		}, forward...)
 		_ = os.Setenv("AG_LS_PROXY", proxyURL)
-		_ = os.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
-		_ = os.Unsetenv("no_proxy")
+		applyNoProxyEnv()
 		cmd := exec.Command(mainExe, args...)
 		cmd.Dir = filepath.Dir(mainExe)
 		if err := cmd.Start(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[ERR] Не удалось запустить Antigravity (%s): %v\n", mainExe, err)
 			return 4
 		}
 		return 0
@@ -148,13 +359,15 @@ func runLauncher(selfExe, target string, forward []string) int {
 		_ = os.Setenv("HTTPS_PROXY", proxyURL)
 		_ = os.Setenv("http_proxy", proxyURL)
 		_ = os.Setenv("https_proxy", proxyURL)
-		_ = os.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+		applyNoProxyEnv()
 		if len(forward) == 0 {
 			if gui := patcher.FindOpenCodeGUI(); gui != "" {
 				cmd := exec.Command(gui)
 				cmd.Dir = filepath.Dir(gui)
 				if err := cmd.Start(); err == nil {
 					return 0
+				} else {
+					_, _ = fmt.Fprintf(os.Stderr, "[WARN] Не удалось запустить OpenCode GUI (%s): %v\n", gui, err)
 				}
 			}
 		}
@@ -164,87 +377,414 @@ func runLauncher(selfExe, target string, forward []string) int {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "[ERR] Ошибка запуска OpenCode CLI (%s): %v\n", cli, err)
 				return 1
 			}
 			return 0
 		}
+		_, _ = fmt.Fprintln(os.Stderr, "[ERR] OpenCode не найден")
 		return 3
 
 	case "claude":
 		cmd := exec.Command("cmd.exe", "/c", "start", "", "Claude:")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: win.CREATE_NO_WINDOW}
-		_ = cmd.Start()
+		if err := cmd.Start(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[ERR] Не удалось запустить Claude Desktop: %v\n", err)
+			return 4
+		}
 		return 0
 	}
-	return 1
+	_, _ = fmt.Fprintf(os.Stderr, "[ERR] Неизвестная цель запуска: %q\n", target)
+	return 2
 }
 
-func ensureElevatedTrayProxyUp(selfExe, dataDir string, proxyPort int) bool {
-	if isLoopbackOpen(proxyPort, 250*time.Millisecond) {
-		return true
+func trayArgs(replace bool) []string {
+	if replace {
+		return []string{"--tray", "--replace"}
 	}
-	trayBin := filepath.Join(dataDir, "GravProxy.exe")
-	if _, err := os.Stat(trayBin); err != nil {
-		trayBin = selfExe
+	return []string{"--tray"}
+}
+
+type trayProxyStartOps struct {
+	isLoopbackOpen   func(port int, timeout time.Duration) bool
+	isElevated       func() bool
+	elevatedBinPath  func() string
+	isAdminProtected func(path string) bool
+	filesMatch       func(a, b string) bool
+	launchElevated   func(exe string, args ...string) error
+	startTray        func(exe string, args ...string) error
+}
+
+func defaultTrayProxyStartOps() trayProxyStartOps {
+	return trayProxyStartOps{
+		isLoopbackOpen:   isLoopbackOpen,
+		isElevated:       patcher.IsProcessElevated,
+		elevatedBinPath:  patcher.ElevatedBinaryPath,
+		isAdminProtected: patcher.IsAdminProtectedPath,
+		filesMatch:       filesMatchSHA256,
+		launchElevated:   patcher.LaunchElevated,
+		startTray: func(exe string, args ...string) error {
+			cmd := exec.Command(exe, args...)
+			cmd.Dir = filepath.Dir(exe)
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: win.CREATE_NO_WINDOW}
+			return cmd.Start()
+		},
 	}
-	if err := patcher.LaunchElevated(trayBin, "--tray"); err != nil {
+}
+
+func fileSHA256(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return zero, err
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+func filesMatchSHA256(a, b string) bool {
+	ca := filepath.Clean(strings.TrimSpace(a))
+	cb := filepath.Clean(strings.TrimSpace(b))
+	if ca == "" || ca == "." || cb == "" || cb == "." {
 		return false
 	}
-	deadline := time.Now().Add(12 * time.Second)
+	if strings.EqualFold(ca, cb) {
+		return true
+	}
+	sa, err := fileSHA256(ca)
+	if err != nil {
+		return false
+	}
+	sb, err := fileSHA256(cb)
+	if err != nil {
+		return false
+	}
+	return sa == sb
+}
+
+func ensureElevatedTrayProxyUp(selfExe, dataDir string, proxyPort, pacPort int) bool {
+	return ensureElevatedTrayProxyUpWithReplace(selfExe, dataDir, proxyPort, pacPort, false)
+}
+
+func ensureElevatedTrayProxyUpWithReplace(selfExe, dataDir string, proxyPort, pacPort int, replace bool) bool {
+	return ensureElevatedTrayProxyUpWithReplaceOps(selfExe, dataDir, proxyPort, pacPort, replace, defaultTrayProxyStartOps())
+}
+
+func ensureElevatedTrayProxyUpWithReplaceOps(selfExe, dataDir string, proxyPort, pacPort int, replace bool, ops trayProxyStartOps) bool {
+	if !replace && ops.isLoopbackOpen(proxyPort, 250*time.Millisecond) {
+		return true
+	}
+	trayBin := ""
+	if elevBin := ops.elevatedBinPath(); elevBin != "" && ops.isAdminProtected(elevBin) {
+		trayBin = elevBin
+	} else if ops.isAdminProtected(selfExe) {
+		trayBin = selfExe
+	}
+	if trayBin == "" {
+		return false
+	}
+	if err := ops.launchElevated(trayBin, trayArgs(replace)...); err != nil {
+		return false
+	}
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
-		if isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+		if ops.isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+			if pacPort > 0 {
+				pacDeadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(pacDeadline) {
+					if ops.isLoopbackOpen(pacPort, 150*time.Millisecond) {
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}
 			return true
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	return isLoopbackOpen(proxyPort, 300*time.Millisecond)
+	return ops.isLoopbackOpen(proxyPort, 300*time.Millisecond)
 }
 
 func ensureTrayProxyUp(selfExe, dataDir string, proxyPort int) bool {
-	if isLoopbackOpen(proxyPort, 250*time.Millisecond) {
+	return ensureTrayProxyUpWaitWithReplace(selfExe, dataDir, proxyPort, 0, 6*time.Second, false)
+}
+
+func ensureTrayProxyUpWait(selfExe, dataDir string, proxyPort, pacPort int, maxWait time.Duration) bool {
+	return ensureTrayProxyUpWaitWithReplace(selfExe, dataDir, proxyPort, pacPort, maxWait, false)
+}
+
+func ensureTrayProxyUpWaitWithReplace(selfExe, dataDir string, proxyPort, pacPort int, maxWait time.Duration, replace bool) bool {
+	return ensureTrayProxyUpWaitWithReplaceOps(selfExe, dataDir, proxyPort, pacPort, maxWait, replace, defaultTrayProxyStartOps())
+}
+
+func ensureTrayProxyUpWaitWithReplaceOps(selfExe, dataDir string, proxyPort, pacPort int, maxWait time.Duration, replace bool, ops trayProxyStartOps) bool {
+	if !replace && ops.isLoopbackOpen(proxyPort, 250*time.Millisecond) {
 		return true
 	}
-	trayBin := filepath.Join(dataDir, "GravProxy.exe")
-	if _, err := os.Stat(trayBin); err != nil {
-		trayBin = selfExe
+	var trayBin string
+	if ops.isElevated() {
+		if ops.isAdminProtected(selfExe) {
+			trayBin = selfExe
+		} else if elevBin := ops.elevatedBinPath(); elevBin != "" && ops.isAdminProtected(elevBin) && ops.filesMatch(selfExe, elevBin) {
+			trayBin = elevBin
+		} else {
+			return false
+		}
+	} else {
+		trayBin = filepath.Join(dataDir, "GravProxy.exe")
+		if _, err := os.Stat(trayBin); err != nil {
+			trayBin = selfExe
+		}
 	}
-	cmd := exec.Command(trayBin, "--tray")
-	cmd.Dir = filepath.Dir(trayBin)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: win.CREATE_NO_WINDOW}
-	if err := cmd.Start(); err != nil {
+	if err := ops.startTray(trayBin, trayArgs(replace)...); err != nil {
 		return false
 	}
-	deadline := time.Now().Add(6 * time.Second)
+	if maxWait <= 0 {
+		maxWait = 6 * time.Second
+	}
+	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
-		if isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+		if ops.isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+			if pacPort > 0 {
+				pacDeadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(pacDeadline) {
+					if ops.isLoopbackOpen(pacPort, 150*time.Millisecond) {
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}
 			return true
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	return isLoopbackOpen(proxyPort, 300*time.Millisecond)
+	return ops.isLoopbackOpen(proxyPort, 300*time.Millisecond)
 }
 
-func runCLI(selfExe string, args []string) int {
+type cliCommand struct {
+	name       string
+	showHelp   bool
+	installReq InstallRequest
+}
+
+func parseCLIPACMode(val string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(val))
+	if v == "browser" || v == "system" {
+		return v, nil
+	}
+	return "", fmt.Errorf("invalid --pac-mode=%q (want browser or system)", val)
+}
+
+func parseCLIVPNMode(val string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(val))
+	if v == engine.VPNModeRUBlocked || v == engine.VPNModeGlobal {
+		return v, nil
+	}
+	return "", fmt.Errorf("invalid --vpn-mode=%q (want %s or %s)", val, engine.VPNModeRUBlocked, engine.VPNModeGlobal)
+}
+
+func parseCLIArgs(args []string, cfg config.Config) (cliCommand, error) {
 	sub := "status"
 	if len(args) > 0 {
 		sub = strings.ToLower(strings.TrimSpace(args[0]))
 	}
-	cfg, dataDir, _ := config.Load()
-
 	switch sub {
+	case "--help", "-h", "help":
+		return cliCommand{showHelp: true}, nil
+
+	case "status", "smartdns-test", "test", "uninstall":
+		if len(args) > 1 {
+			return cliCommand{}, fmt.Errorf("unknown flag %q for %s", args[1], sub)
+		}
+		return cliCommand{name: sub}, nil
+
+	case "repatch":
+		req := InstallRequest{
+			Tray:          cfg.Components.Tray,
+			Antigravity:   cfg.Components.Antigravity,
+			BrowserPAC:    cfg.Components.BrowserPAC,
+			YouTubePAC:    cfg.Components.YouTubePAC,
+			VPNTun:        cfg.Components.VPNTun,
+			VPNMode:       cfg.VPNMode,
+			PACMode:       cfg.PACMode,
+			OpenCode:      cfg.Components.OpenCode,
+			ClaudeDesktop: cfg.Components.ClaudeDesktop,
+			ClaudeBaseURL: cfg.ClaudeBaseURL,
+			ClaudeScheme:  cfg.ClaudeAuthScheme,
+		}
+		for _, a := range args[1:] {
+			switch {
+			case strings.HasPrefix(a, "--pac-mode="):
+				pm, err := parseCLIPACMode(strings.TrimPrefix(a, "--pac-mode="))
+				if err != nil {
+					return cliCommand{}, err
+				}
+				req.PACMode = pm
+			case a == "--youtube-pac":
+				req.YouTubePAC = true
+			case a == "--no-youtube-pac":
+				req.YouTubePAC = false
+			case a == "--browser-pac":
+				req.BrowserPAC = true
+			case a == "--no-browser-pac":
+				req.BrowserPAC = false
+			case a == "--antigravity":
+				req.Antigravity = true
+			case a == "--no-antigravity":
+				req.Antigravity = false
+			case a == "--opencode":
+				req.OpenCode = true
+			case a == "--no-opencode":
+				req.OpenCode = false
+			case a == "--claude":
+				req.ClaudeDesktop = true
+			case a == "--no-claude":
+				req.ClaudeDesktop = false
+			case a == "--vpn-tun":
+				req.VPNTun = true
+			case a == "--no-vpn-tun":
+				req.VPNTun = false
+			case strings.HasPrefix(a, "--vpn-mode="):
+				vm, err := parseCLIVPNMode(strings.TrimPrefix(a, "--vpn-mode="))
+				if err != nil {
+					return cliCommand{}, err
+				}
+				req.VPNTun = true
+				req.VPNMode = vm
+			default:
+				return cliCommand{}, fmt.Errorf("unknown flag %q for repatch", a)
+			}
+		}
+		return cliCommand{name: "repatch", installReq: req}, nil
+
+	case "install":
+		selectedRaw := ""
+		if cfg.PinnedNode {
+			selectedRaw = cfg.EndpointURL
+		}
+		req := InstallRequest{
+			Mode:            cfg.Mode,
+			EndpointInput:   cfg.EndpointURL,
+			SubscriptionURL: cfg.SubscriptionURL,
+			SelectedNodeRaw: selectedRaw,
+			PinnedNode:      cfg.PinnedNode,
+			SmartDNSURL:     cfg.SmartDNSURL,
+			Tray:            cfg.Components.Tray,
+			Antigravity:     cfg.Components.Antigravity,
+			BrowserPAC:      cfg.Components.BrowserPAC,
+			YouTubePAC:      cfg.Components.YouTubePAC,
+			VPNTun:          cfg.Components.VPNTun,
+			VPNMode:         cfg.VPNMode,
+			PACMode:         cfg.PACMode,
+			OpenCode:        cfg.Components.OpenCode,
+			ClaudeDesktop:   cfg.Components.ClaudeDesktop,
+			ClaudeBaseURL:   cfg.ClaudeBaseURL,
+			ClaudeScheme:    cfg.ClaudeAuthScheme,
+		}
+		for _, a := range args[1:] {
+			switch {
+			case a == "--smartdns":
+				req.Mode = "smartdns"
+			case strings.HasPrefix(a, "--smartdns-url="):
+				req.Mode = "smartdns"
+				req.SmartDNSURL = strings.TrimPrefix(a, "--smartdns-url=")
+			case strings.HasPrefix(a, "--pac-mode="):
+				pm, err := parseCLIPACMode(strings.TrimPrefix(a, "--pac-mode="))
+				if err != nil {
+					return cliCommand{}, err
+				}
+				req.PACMode = pm
+			case a == "--tray":
+				req.Tray = true
+			case a == "--no-tray":
+				req.Tray = false
+			case a == "--antigravity":
+				req.Antigravity = true
+			case a == "--no-antigravity":
+				req.Antigravity = false
+			case a == "--browser-pac":
+				req.BrowserPAC = true
+			case a == "--no-browser-pac":
+				req.BrowserPAC = false
+			case a == "--opencode":
+				req.OpenCode = true
+			case a == "--no-opencode":
+				req.OpenCode = false
+			case a == "--claude":
+				req.ClaudeDesktop = true
+			case a == "--no-claude":
+				req.ClaudeDesktop = false
+			case a == "--youtube-pac":
+				req.YouTubePAC = true
+			case a == "--no-youtube-pac":
+				req.YouTubePAC = false
+			case a == "--vpn-tun":
+				req.VPNTun = true
+			case a == "--no-vpn-tun":
+				req.VPNTun = false
+			case strings.HasPrefix(a, "--vpn-mode="):
+				vm, err := parseCLIVPNMode(strings.TrimPrefix(a, "--vpn-mode="))
+				if err != nil {
+					return cliCommand{}, err
+				}
+				req.VPNTun = true
+				req.VPNMode = vm
+			case a == "--unpin":
+				req.PinnedNode = false
+				req.SelectedNodeRaw = ""
+			default:
+				return cliCommand{}, fmt.Errorf("unknown flag %q for install", a)
+			}
+		}
+		return cliCommand{name: "install", installReq: req}, nil
+
+	default:
+		return cliCommand{}, fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func runCLI(selfExe string, args []string) int {
+	return runCLIWithCode(selfExe, args, os.Stdout, os.Stderr)
+}
+
+func runCLIWithCode(selfExe string, args []string, stdout, stderr io.Writer) int {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	cfg, dataDir, _ := config.Load()
+	cmd, err := parseCLIArgs(args, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%v\n%s", err, cliUsage)
+		return 2
+	}
+	if cmd.showHelp {
+		_, _ = io.WriteString(stdout, cliUsage)
+		return 0
+	}
+
+	switch cmd.name {
 	case "status":
 		pOpen := isLoopbackOpen(cfg.ProxyPort, 250*time.Millisecond)
 		pacOpen := isLoopbackOpen(cfg.PACPort, 250*time.Millisecond)
-		fmt.Printf("GravProxy v%s\n", config.AppVersion)
-		fmt.Printf("DataDir:   %s\n", dataDir)
-		fmt.Printf("Mode:      %s\n", cfg.Mode)
-		fmt.Printf("VPN TUN:   %v (mode=%s, admin=%v)\n", cfg.Components.VPNTun, cfg.VPNMode, patcher.IsProcessElevated())
-		fmt.Printf("Port %d: %v | PAC %d: %v\n", cfg.ProxyPort, pOpen, cfg.PACPort, pacOpen)
+		_, _ = fmt.Fprintf(stdout, "GravProxy v%s\n", config.AppVersion)
+		_, _ = fmt.Fprintf(stdout, "DataDir:   %s\n", dataDir)
+		_, _ = fmt.Fprintf(stdout, "Mode:      %s\n", cfg.Mode)
+		_, _ = fmt.Fprintf(stdout, "VPN TUN:   %v (mode=%s, admin=%v)\n", cfg.Components.VPNTun, cfg.VPNMode, patcher.IsProcessElevated())
+		_, _ = fmt.Fprintf(stdout, "Port %d: %v | PAC %d: %v\n", cfg.ProxyPort, pOpen, cfg.PACPort, pacOpen)
 		agRoots := patcher.FindAntigravityRoots()
-		fmt.Printf("AG roots:  %v\n", agRoots)
-		fmt.Printf("AG IDE:    %s\n", patcher.FindAntigravityIDEExe(agRoots))
-		fmt.Printf("AG CLI:    %s\n", patcher.FindAntigravityCLI())
-		fmt.Printf("OC CLI:    %s\n", patcher.FindOpenCodeCLI())
+		_, _ = fmt.Fprintf(stdout, "AG roots:  %v\n", agRoots)
+		_, _ = fmt.Fprintf(stdout, "AG IDE:    %s\n", patcher.FindAntigravityIDEExe(agRoots))
+		_, _ = fmt.Fprintf(stdout, "AG CLI:    %s\n", patcher.FindAntigravityCLI())
+		_, _ = fmt.Fprintf(stdout, "OC CLI:    %s\n", patcher.FindOpenCodeCLI())
 		return 0
 
 	case "smartdns-test":
@@ -258,18 +798,15 @@ func runCLI(selfExe string, args []string) int {
 		}
 		res, err := engine.ProbeSmartDNS(ctx, cands)
 		if err != nil {
-			fmt.Printf("FAIL: %v\n", err)
+			_, _ = fmt.Fprintf(stdout, "FAIL: %v\n", err)
 			return 1
 		}
-		working := 0
+		_, working := summarizeSmartDNSProbe(res)
 		for _, r := range res {
-			if r.Score >= 1 {
-				working++
-			}
-			fmt.Printf("%-12s score=%d ag=%v nb=%v gem=%v anth=%v ms=%d err=%s\n",
+			_, _ = fmt.Fprintf(stdout, "%-12s score=%d ag=%v nb=%v gem=%v anth=%v ms=%d err=%s\n",
 				r.Name, r.Score, r.AgOk, r.NotebookOk, r.GeminiOk, r.AnthOk, r.LatencyMs, r.Error)
 		}
-		fmt.Printf("Working=%d/%d\n", working, len(res))
+		_, _ = fmt.Fprintf(stdout, "Working=%d/%d\n", working, len(res))
 		if working == 0 {
 			return 1
 		}
@@ -277,7 +814,7 @@ func runCLI(selfExe string, args []string) int {
 
 	case "test":
 		if !isLoopbackOpen(cfg.ProxyPort, 300*time.Millisecond) {
-			fmt.Printf("FAIL: port 127.0.0.1:%d is closed\n", cfg.ProxyPort)
+			_, _ = fmt.Fprintf(stdout, "FAIL: port 127.0.0.1:%d is closed\n", cfg.ProxyPort)
 			return 1
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -293,7 +830,7 @@ func runCLI(selfExe string, args []string) int {
 			} else {
 				failed++
 			}
-			fmt.Printf("[%s] %-24s %s (%d ms)\n", st, it.Name, it.Detail, it.LatencyMs)
+			_, _ = fmt.Fprintf(stdout, "[%s] %-24s %s (%d ms)\n", st, it.Name, it.Detail, it.LatencyMs)
 		}
 		if failed > 0 {
 			return 1
@@ -302,84 +839,17 @@ func runCLI(selfExe string, args []string) int {
 
 	case "repatch":
 		app := NewApp(selfExe)
-		app.logFn = func(s string) { fmt.Println(s) }
-		pacMode := cfg.PACMode
-		ytPAC := cfg.Components.YouTubePAC
-		for _, a := range args[1:] {
-			if strings.HasPrefix(a, "--pac-mode=") {
-				pacMode = strings.TrimPrefix(a, "--pac-mode=")
-			} else if a == "--youtube-pac" {
-				ytPAC = true
-			} else if a == "--no-youtube-pac" {
-				ytPAC = false
-			}
-		}
-		res := app.Repatch(InstallRequest{
-			Antigravity:   cfg.Components.Antigravity,
-			BrowserPAC:    cfg.Components.BrowserPAC,
-			YouTubePAC:    ytPAC,
-			PACMode:       pacMode,
-			OpenCode:      cfg.Components.OpenCode,
-			ClaudeDesktop: cfg.Components.ClaudeDesktop,
-			ClaudeBaseURL: cfg.ClaudeBaseURL,
-			ClaudeScheme:  cfg.ClaudeAuthScheme,
-		})
+		app.logFn = func(s string) { _, _ = fmt.Fprintln(stdout, s) }
+		res := app.Repatch(cmd.installReq)
 		if !res.OK {
 			return 1
 		}
 		return 0
 
 	case "install":
-		smart := false
-		sdURL := cfg.SmartDNSURL
-		pacMode := cfg.PACMode
-		ytPAC := cfg.Components.YouTubePAC
-		vpnTun := cfg.Components.VPNTun
-		vpnMode := cfg.VPNMode
-		for _, a := range args[1:] {
-			if a == "--smartdns" {
-				smart = true
-			} else if strings.HasPrefix(a, "--smartdns-url=") {
-				smart = true
-				sdURL = strings.TrimPrefix(a, "--smartdns-url=")
-			} else if strings.HasPrefix(a, "--pac-mode=") {
-				pacMode = strings.TrimPrefix(a, "--pac-mode=")
-			} else if a == "--youtube-pac" {
-				ytPAC = true
-			} else if a == "--no-youtube-pac" {
-				ytPAC = false
-			} else if a == "--vpn-tun" {
-				vpnTun = true
-			} else if a == "--no-vpn-tun" {
-				vpnTun = false
-			} else if strings.HasPrefix(a, "--vpn-mode=") {
-				vpnTun = true
-				vpnMode = strings.TrimPrefix(a, "--vpn-mode=")
-			}
-		}
 		app := NewApp(selfExe)
-		app.logFn = func(s string) { fmt.Println(s) }
-		mode := cfg.Mode
-		if smart {
-			mode = "smartdns"
-		}
-		res := app.Install(InstallRequest{
-			Mode:            mode,
-			EndpointInput:   cfg.EndpointURL,
-			SubscriptionURL: cfg.SubscriptionURL,
-			SmartDNSURL:     sdURL,
-			Tray:            true,
-			Antigravity:     true,
-			BrowserPAC:      true,
-			YouTubePAC:      ytPAC,
-			VPNTun:          vpnTun,
-			VPNMode:         vpnMode,
-			PACMode:         pacMode,
-			OpenCode:        true,
-			ClaudeDesktop:   cfg.Components.ClaudeDesktop,
-			ClaudeBaseURL:   cfg.ClaudeBaseURL,
-			ClaudeScheme:    cfg.ClaudeAuthScheme,
-		})
+		app.logFn = func(s string) { _, _ = fmt.Fprintln(stdout, s) }
+		res := app.Install(cmd.installReq)
 		if !res.OK {
 			return 1
 		}
@@ -387,7 +857,7 @@ func runCLI(selfExe string, args []string) int {
 
 	case "uninstall":
 		app := NewApp(selfExe)
-		app.logFn = func(s string) { fmt.Println(s) }
+		app.logFn = func(s string) { _, _ = fmt.Fprintln(stdout, s) }
 		res := app.Uninstall()
 		if !res.OK {
 			return 1
@@ -395,16 +865,24 @@ func runCLI(selfExe string, args []string) int {
 		return 0
 
 	default:
-		_, _ = io.WriteString(os.Stdout, "Usage: GravProxy.exe [--tray | --launch antigravity|antigravity-ide|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n")
-		return 0
+		_, _ = io.WriteString(stderr, cliUsage)
+		return 2
 	}
 }
 
 func isLoopbackOpen(port int, timeout time.Duration) bool {
+	return isLoopbackOpenCtx(context.Background(), port, timeout)
+}
+
+func isLoopbackOpenCtx(ctx context.Context, port int, timeout time.Duration) bool {
 	if port <= 0 {
 		return false
 	}
-	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), timeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d := net.Dialer{Timeout: timeout}
+	c, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return false
 	}
@@ -413,14 +891,23 @@ func isLoopbackOpen(port int, timeout time.Duration) bool {
 }
 
 func cleanupOldUpdateFiles(exe string) {
-	if strings.TrimSpace(exe) == "" {
+	cleanExe := filepath.Clean(strings.TrimSpace(exe))
+	if cleanExe == "" || cleanExe == "." {
 		return
 	}
-	matches, err := filepath.Glob(exe + ".old.*")
+	dir := filepath.Dir(cleanExe)
+	prefix := strings.ToLower(filepath.Base(cleanExe) + ".old.")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	for _, m := range matches {
-		_ = os.Remove(m)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(strings.ToLower(name), prefix) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
 }
