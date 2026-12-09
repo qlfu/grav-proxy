@@ -361,3 +361,40 @@ func TestControlTokenValidationAndConcurrentCorruptRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityLaunchConfigDefaultsNormalizeAndPersist(t *testing.T) {
+	def := Default()
+	if !def.AntigravityAutoConfirm || def.AntigravityLaunchPath != "" {
+		t.Fatalf("unexpected defaults: path=%q autoConfirm=%v", def.AntigravityLaunchPath, def.AntigravityAutoConfirm)
+	}
+
+	dir := t.TempDir()
+	legacyJSON := `{"mode":"vless","proxyPort":28080,"pacPort":28081}`
+	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte(legacyJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loadedLegacy.AntigravityAutoConfirm {
+		t.Fatal("expected omitted antigravityAutoConfirm in legacy config to default to true")
+	}
+
+	cfg := Default()
+	cfg.AntigravityLaunchPath = `  "C:\Users\Test\AntigravityUnlock-src\dist\"  `
+	cfg.AntigravityAutoConfirm = false
+	if err := SaveToDir(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AntigravityLaunchPath != `C:\Users\Test\AntigravityUnlock-src\dist` {
+		t.Fatalf("unexpected normalized launch path: %q", reloaded.AntigravityLaunchPath)
+	}
+	if reloaded.AntigravityAutoConfirm {
+		t.Fatal("expected explicit antigravityAutoConfirm=false to persist")
+	}
+}

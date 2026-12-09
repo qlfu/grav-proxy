@@ -838,9 +838,13 @@ type InstallRequest struct {
 	SelectedNodeRaw string `json:"selectedNodeRaw"`
 	PinnedNode      bool   `json:"pinnedNode"`
 	SmartDNSURL     string `json:"smartDnsUrl"`
-	Tray            bool   `json:"tray"`
-	Antigravity     bool   `json:"antigravity"`
-	BrowserPAC      bool   `json:"browserPac"`
+	Tray                      bool   `json:"tray"`
+	Antigravity               bool   `json:"antigravity"`
+	AntigravityLaunchPath     string `json:"antigravityLaunchPath"`
+	AntigravityLaunchPathSet  bool   `json:"antigravityLaunchPathSet,omitempty"`
+	AntigravityAutoConfirm    bool   `json:"antigravityAutoConfirm"`
+	AntigravityAutoConfirmSet bool   `json:"antigravityAutoConfirmSet,omitempty"`
+	BrowserPAC                bool   `json:"browserPac"`
 	YouTubePAC      bool   `json:"youtubePac"`
 	VPNTun          bool   `json:"vpnTun"`
 	VPNMode         string `json:"vpnMode"` // "ru-blocked" | "global"
@@ -974,6 +978,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	}
 	cfg.ClaudeBaseURL = strings.TrimSpace(req.ClaudeBaseURL)
 	cfg.ClaudeAuthScheme = req.ClaudeScheme
+	applyAntigravityLaunchSettings(&cfg, req)
 
 	switch cfg.Mode {
 	case "smartdns":
@@ -1452,6 +1457,15 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 	} else if emitSteps {
 		a.setStep("patch", "skip", "пропущено")
 	}
+	if cfg.AntigravityLaunchPath != "" {
+		if lt, ltErr := patcher.ResolveAntigravityLaunchTarget(cfg.AntigravityLaunchPath, false, nil); ltErr != nil {
+			a.log("  [WARN] Путь запуска Antigravity: " + ltErr.Error())
+		} else if lt.IsWrapper && cfg.AntigravityAutoConfirm {
+			a.log("  [OK] Точка запуска Antigravity: " + lt.ExePath + " (автовыбор «1»)")
+		} else {
+			a.log("  [OK] Точка запуска Antigravity: " + lt.ExePath)
+		}
+	}
 
 	if req.OpenCode {
 		if emitSteps {
@@ -1610,6 +1624,7 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 			cfg.ClaudeAuthScheme = req.ClaudeScheme
 		}
 	}
+	applyAntigravityLaunchSettings(&cfg, req)
 	_, cfgStatErr := os.Stat(filepath.Join(dataDir, config.ConfigFileName))
 	cfgExists := cfgStatErr == nil
 	if cfg != oldCfg && cfgExists {
@@ -2184,6 +2199,149 @@ func (a *App) SaveTheme(theme string) {
 	}
 	cfg.Theme = theme
 	_ = config.SaveToDir(dataDir, cfg)
+}
+
+func applyAntigravityLaunchSettings(cfg *config.Config, req InstallRequest) {
+	if cfg == nil {
+		return
+	}
+	if req.AntigravityLaunchPathSet || strings.TrimSpace(req.AntigravityLaunchPath) != "" {
+		cfg.AntigravityLaunchPath = config.NormalizeAntigravityLaunchPath(req.AntigravityLaunchPath)
+	}
+	if req.AntigravityAutoConfirmSet {
+		cfg.AntigravityAutoConfirm = req.AntigravityAutoConfirm
+	}
+}
+
+type AntigravityLaunchPreview struct {
+	Path        string `json:"path"`
+	OK          bool   `json:"ok"`
+	Custom      bool   `json:"custom"`
+	ResolvedExe string `json:"resolvedExe,omitempty"`
+	IsWrapper   bool   `json:"isWrapper"`
+	AutoConfirm bool   `json:"autoConfirm"`
+	Error       string `json:"error,omitempty"`
+}
+
+func resolveDialogStartDir(rawPath string) string {
+	cleaned := config.NormalizeAntigravityLaunchPath(rawPath)
+	if cleaned != "" {
+		if st, err := os.Stat(cleaned); err == nil {
+			if st.IsDir() {
+				return cleaned
+			}
+			return filepath.Dir(cleaned)
+		}
+		parent := filepath.Dir(cleaned)
+		if st, err := os.Stat(parent); err == nil && st.IsDir() {
+			return parent
+		}
+	}
+	if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+		docs := filepath.Join(up, "Documents")
+		if st, err := os.Stat(docs); err == nil && st.IsDir() {
+			return docs
+		}
+		return up
+	}
+	return ""
+}
+
+func (a *App) ResolveAntigravityLaunchPreview(rawPath string, autoConfirm bool) AntigravityLaunchPreview {
+	norm := config.NormalizeAntigravityLaunchPath(rawPath)
+	if norm == "" {
+		lt, err := patcher.ResolveAntigravityLaunchTarget("", false, nil)
+		out := AntigravityLaunchPreview{
+			Path:        "",
+			Custom:      false,
+			AutoConfirm: autoConfirm,
+		}
+		if err == nil {
+			out.OK = true
+			out.ResolvedExe = lt.ExePath
+		} else {
+			out.Error = err.Error()
+		}
+		return out
+	}
+	lt, err := patcher.ResolveAntigravityLaunchTarget(norm, false, nil)
+	out := AntigravityLaunchPreview{
+		Path:        norm,
+		Custom:      true,
+		AutoConfirm: autoConfirm,
+	}
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.OK = true
+	out.ResolvedExe = lt.ExePath
+	out.IsWrapper = lt.IsWrapper
+	return out
+}
+
+func (a *App) SaveAntigravityLaunchConfig(rawPath string, autoConfirm bool) AntigravityLaunchPreview {
+	preview := a.ResolveAntigravityLaunchPreview(rawPath, autoConfirm)
+	if !a.acquireOp() {
+		return preview
+	}
+	defer a.releaseOp()
+
+	a.stateMu.Lock()
+	pendingDel := a.pendingSelfDelete || a.pendingElevDeleteDir != ""
+	a.stateMu.Unlock()
+	if pendingDel {
+		return preview
+	}
+
+	dataDir, err := config.DefaultDataDir()
+	if err != nil || dataDir == "" {
+		return preview
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, config.ConfigFileName)); err != nil {
+		return preview
+	}
+	cfg, err := config.LoadFromDir(dataDir)
+	if err != nil {
+		return preview
+	}
+	cfg.AntigravityLaunchPath = preview.Path
+	cfg.AntigravityAutoConfirm = autoConfirm
+	_ = config.SaveToDir(dataDir, cfg)
+	return preview
+}
+
+func (a *App) BrowseAntigravityLaunchDir(currentPath string) string {
+	ctx := a.getContext()
+	if ctx == nil {
+		return ""
+	}
+	dir, err := runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{
+		Title:            "Выберите папку запуска Antigravity",
+		DefaultDirectory: resolveDialogStartDir(currentPath),
+	})
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(dir)
+}
+
+func (a *App) BrowseAntigravityLaunchFile(currentPath string) string {
+	ctx := a.getContext()
+	if ctx == nil {
+		return ""
+	}
+	file, err := runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
+		Title:            "Выберите файл запуска Antigravity",
+		DefaultDirectory: resolveDialogStartDir(currentPath),
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Запускаемые файлы (*.exe;*.cmd;*.bat)", Pattern: "*.exe;*.cmd;*.bat"},
+		},
+	})
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(file)
 }
 
 func (a *App) CheckUpdates() (*updater.ReleaseInfo, error) {

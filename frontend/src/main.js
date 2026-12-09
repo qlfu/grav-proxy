@@ -46,6 +46,7 @@ const MAX_LOG_LINES = 400;
 let logLines = [];
 let logFlushScheduled = false;
 let nodeListReqId = 0;
+let agPreviewTimer = null;
 const themeMediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 let themeMediaListenerAttached = false;
 
@@ -101,7 +102,7 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-detect-all', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause', 'btn-update-rulesets', 'btn-elevate-vpn', 'btn-update'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-detect-all', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause', 'btn-update-rulesets', 'btn-elevate-vpn', 'btn-update', 'txt-ag-launch-path', 'btn-ag-browse-dir', 'btn-ag-browse-file', 'btn-ag-clear', 'chk-ag-auto-confirm'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
@@ -484,12 +485,76 @@ async function refreshNodeList(probeGeo) {
   }
 }
 
+function renderAgLaunchPreview(preview, rawPath) {
+  const clearBtn = $('btn-ag-clear');
+  const hint = $('txt-ag-launch-hint');
+  const trimmed = String(rawPath || '').trim();
+  if (clearBtn) clearBtn.classList.toggle('hidden', !trimmed);
+  if (!hint) return;
+  hint.className = 'ag-launch-hint';
+  if (!trimmed) {
+    const exeName = preview && preview.resolvedExe ? preview.resolvedExe.split(/[\\/]/).pop() : '';
+    hint.textContent = exeName ? `Авто: ${exeName}` : '';
+    hint.title = (preview && preview.resolvedExe) || '';
+    return;
+  }
+  if (preview && preview.ok) {
+    const exeName = (preview.resolvedExe || trimmed).split(/[\\/]/).pop();
+    hint.className = 'ag-launch-hint ok';
+    hint.textContent = (preview.isWrapper && preview.autoConfirm)
+      ? `→ ${exeName} (авто «1»)`
+      : `→ ${exeName}`;
+    hint.title = preview.resolvedExe || trimmed;
+    return;
+  }
+  if (preview && preview.error) {
+    hint.className = 'ag-launch-hint warn';
+    hint.textContent = preview.error;
+    hint.title = preview.error;
+    return;
+  }
+  hint.textContent = '';
+  hint.title = '';
+}
+
+async function syncAgLaunchConfig(saveToDisk) {
+  const input = $('txt-ag-launch-path');
+  const chk = $('chk-ag-auto-confirm');
+  const rawPath = input ? input.value.trim() : '';
+  const autoConfirm = chk ? !!chk.checked : true;
+  if (!app()) {
+    renderAgLaunchPreview(null, rawPath);
+    return;
+  }
+  try {
+    const preview = saveToDisk
+      ? await app().SaveAntigravityLaunchConfig(rawPath, autoConfirm)
+      : await app().ResolveAntigravityLaunchPreview(rawPath, autoConfirm);
+    if (saveToDisk && input && preview && typeof preview.path === 'string' && rawPath !== '') {
+      input.value = preview.path;
+    }
+    renderAgLaunchPreview(preview, input ? input.value : rawPath);
+  } catch {
+    renderAgLaunchPreview(null, rawPath);
+  }
+}
+
+function hydrateAgLaunchControls(cfg) {
+  const input = $('txt-ag-launch-path');
+  const chk = $('chk-ag-auto-confirm');
+  if (input) input.value = (cfg && cfg.antigravityLaunchPath) || '';
+  if (chk) chk.checked = !cfg || cfg.antigravityAutoConfirm !== false;
+  syncAgLaunchConfig(false);
+}
+
 function collectRequest() {
   const isCustom = !$('txt-smartdns').classList.contains('hidden');
   const sdUrl = isCustom ? $('txt-smartdns').value.trim() : state.sdUrl;
   const typed = $('txt-vless').value.trim();
   const preservedSub = (state.savedSubUrl && (!typed || typed === state.savedEndpointUrl)) ? state.savedSubUrl : '';
   const net = getResolvedNetState();
+  const agPath = $('txt-ag-launch-path') ? $('txt-ag-launch-path').value.trim() : '';
+  const agAuto = $('chk-ag-auto-confirm') ? !!$('chk-ag-auto-confirm').checked : true;
   return {
     mode: state.mode,
     endpointInput: typed,
@@ -499,6 +564,10 @@ function collectRequest() {
     smartDnsUrl: sdUrl,
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
+    antigravityLaunchPath: agPath,
+    antigravityLaunchPathSet: true,
+    antigravityAutoConfirm: agAuto,
+    antigravityAutoConfirmSet: true,
     browserPac: net.browserPac,
     youtubePac: net.youtubePac,
     vpnTun: net.vpnTun,
@@ -753,6 +822,49 @@ async function init() {
 
     ['chk-tray', 'chk-ag', 'chk-oc', 'chk-claude'].forEach((id) => {
       $(id)?.addEventListener('change', updateComponentCounter);
+    });
+    $('txt-ag-launch-path')?.addEventListener('input', () => {
+      if (agPreviewTimer) clearTimeout(agPreviewTimer);
+      agPreviewTimer = setTimeout(() => { syncAgLaunchConfig(false); }, 120);
+    });
+    $('txt-ag-launch-path')?.addEventListener('change', () => {
+      if (agPreviewTimer) {
+        clearTimeout(agPreviewTimer);
+        agPreviewTimer = null;
+      }
+      syncAgLaunchConfig(true);
+    });
+    $('chk-ag-auto-confirm')?.addEventListener('change', () => {
+      syncAgLaunchConfig(true);
+    });
+    $('btn-ag-browse-dir')?.addEventListener('click', async () => {
+      if (state.busy || !app()) return;
+      try {
+        const picked = await app().BrowseAntigravityLaunchDir($('txt-ag-launch-path')?.value.trim() || '');
+        if (picked && $('txt-ag-launch-path')) {
+          $('txt-ag-launch-path').value = picked;
+          await syncAgLaunchConfig(true);
+        }
+      } catch (e) {
+        appendLog('Ошибка выбора папки: ' + e);
+      }
+    });
+    $('btn-ag-browse-file')?.addEventListener('click', async () => {
+      if (state.busy || !app()) return;
+      try {
+        const picked = await app().BrowseAntigravityLaunchFile($('txt-ag-launch-path')?.value.trim() || '');
+        if (picked && $('txt-ag-launch-path')) {
+          $('txt-ag-launch-path').value = picked;
+          await syncAgLaunchConfig(true);
+        }
+      } catch (e) {
+        appendLog('Ошибка выбора файла: ' + e);
+      }
+    });
+    $('btn-ag-clear')?.addEventListener('click', async () => {
+      if (state.busy || !$('txt-ag-launch-path')) return;
+      $('txt-ag-launch-path').value = '';
+      await syncAgLaunchConfig(true);
     });
     $('chk-youtube-pac')?.addEventListener('change', () => {
       persistNetPrefs();
@@ -1108,6 +1220,7 @@ async function init() {
           refreshNodeList(false);
         }
         updateComponentCounter();
+        hydrateAgLaunchControls(cfg);
         refreshSidebarState(st);
         const live = await app().GetLiveStatus();
         if (live) applyLiveStatus(live);
@@ -1175,6 +1288,7 @@ async function init() {
           refreshNodeList(false);
         }
         updateComponentCounter();
+        hydrateAgLaunchControls(cfg);
         refreshSidebarState(st);
         const live = await app().GetLiveStatus();
         if (live) applyLiveStatus(live);
@@ -1229,6 +1343,7 @@ async function init() {
 
       $('chk-tray').checked = !!comps.tray;
       $('chk-ag').checked = !!comps.antigravity;
+      hydrateAgLaunchControls(cfg);
       const loadedNetMode = deriveNetMode(cfg);
       const storedPrefs = loadSavedNetPrefs();
       const loadedPacMode = cfg.pacMode === 'system'

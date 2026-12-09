@@ -2,11 +2,11 @@
 
 **Русский** · [English](./README.en.md)
 
-![Version](https://img.shields.io/badge/version-v2.3.2-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.3.3-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Полностью открытый (**Open Source**) нативный однофайловый установщик локального прокси (`127.0.0.1:28080`), PAC-маршрутизатора (`127.0.0.1:28081`) и **системного Split-Tunnel TUN VPN (`Wintun`)** на **Go + Wails v2 (WebView2)** со встроенными в процесс ядрами `sing-box` (`v1.14.4`) и `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`) для **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, **Claude Desktop** и обхода блокировок РФ во всех приложениях Windows 10/11 x64 — с поддержкой **VLESS / Happ / Blook VPN (`XHTTP`)** и встроенным **SmartDNS (без VPN)**.
 
-Готовый бинарник `GravProxy.exe` (актуальная версия `v2.3.2`) и контрольная сумма `GravProxy.exe.sha256` доступны на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest).
+Готовый бинарник `GravProxy.exe` (актуальная версия `v2.3.3`) и контрольная сумма `GravProxy.exe.sha256` доступны на странице [Releases](https://github.com/qlfu/grav-proxy/releases/latest).
 
 > **English summary:** Open-source native **Go + Wails v2 (WebView2)** single-binary installer and tray proxy controller with **in-process embedded `sing-box v1.14.4` + `xray-core v1.260327.0`** (zero external `.exe` downloads, zero runtime PowerShell/C# compilation, zero temp unpacking) for **Antigravity 2.0**, **Claude Desktop** (`egressProxyUrl` + `3p` API-key mode), **Gemini Desktop**, **NotebookLM**, **v0.app**, and **OpenCode** on Windows 10/11 x64. Supports **VLESS / Happ / Blook VPN (`XHTTP`)** and a built-in **SmartDNS IP-Health Filtering Relay** (no VPN). Full English guide: [README.en.md](./README.en.md).
 
@@ -90,6 +90,7 @@
 
 # Автоустановка (по умолчанию VLESS / Happ или с флагами VPN TUN / PAC / SmartDNS)
 .\GravProxy.exe --cli install
+.\GravProxy.exe --cli install --ag-launch-path="C:\Path\To\AntigravityUnlock\dist" --ag-auto-confirm
 .\GravProxy.exe --cli install --vpn-tun
 .\GravProxy.exe --cli install --no-vpn-tun
 .\GravProxy.exe --cli install --vpn-mode=ru-blocked

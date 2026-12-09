@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1055,4 +1056,164 @@ func TestRunElevatedUninstallCleanupWith(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestParseCLIAGLaunchFlagsAndPreservation(t *testing.T) {
+	cfg := config.Default()
+	cfg.AntigravityLaunchPath = `C:\Tools\Unlock\dist`
+	cfg.AntigravityAutoConfirm = false
+
+	cmdKeep, err := parseCLIArgs([]string{"repatch"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmdKeep.installReq.AntigravityLaunchPath != cfg.AntigravityLaunchPath || cmdKeep.installReq.AntigravityAutoConfirm {
+		t.Fatalf("expected repatch without flags to keep cfg values, got %+v", cmdKeep.installReq)
+	}
+
+	cmdOverride, err := parseCLIArgs([]string{"install", `--ag-launch-path=C:\Other\dist`, "--ag-auto-confirm"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmdOverride.installReq.AntigravityLaunchPath != `C:\Other\dist` || !cmdOverride.installReq.AntigravityLaunchPathSet || !cmdOverride.installReq.AntigravityAutoConfirm || !cmdOverride.installReq.AntigravityAutoConfirmSet {
+		t.Fatalf("expected CLI overrides applied, got %+v", cmdOverride.installReq)
+	}
+
+	cmdDisableAuto, err := parseCLIArgs([]string{"repatch", "--no-ag-auto-confirm"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmdDisableAuto.installReq.AntigravityAutoConfirm || !cmdDisableAuto.installReq.AntigravityAutoConfirmSet {
+		t.Fatalf("expected --no-ag-auto-confirm applied, got %+v", cmdDisableAuto.installReq)
+	}
+}
+
+func TestBuildAntigravityLaunchCmdWrapperAutoConfirmAndDirect(t *testing.T) {
+	tmp := t.TempDir()
+	helperSrc := filepath.Join(tmp, "helper.go")
+	helperCode := `package main
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+)
+func main() {
+	outPath := os.Getenv("GP_TEST_OUT")
+	line := ""
+	sc := bufio.NewScanner(os.Stdin)
+	if sc.Scan() {
+		line = sc.Text()
+	}
+	wd, _ := os.Getwd()
+	payload, _ := json.Marshal(map[string]any{
+		"stdinLine": line,
+		"args":      os.Args[1:],
+		"cwd":       wd,
+		"gravUrl":   os.Getenv("AGY_GRAVPROXY_URL"),
+		"agLsProxy": os.Getenv("AG_LS_PROXY"),
+		"httpsProxy": os.Getenv("HTTPS_PROXY"),
+		"noProxy":   os.Getenv("NO_PROXY"),
+	})
+	_ = os.WriteFile(outPath, payload, 0644)
+}
+`
+	if err := os.WriteFile(helperSrc, []byte(helperCode), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	distDir := filepath.Join(tmp, "dist")
+	if err := os.MkdirAll(distDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unlockExe := filepath.Join(distDir, "AntigravityUnlock.exe")
+	if out, err := exec.Command("go", "build", "-o", unlockExe, helperSrc).CombinedOutput(); err != nil {
+		t.Fatalf("failed building helper exe: %v\n%s", err, string(out))
+	}
+
+	outFile := filepath.Join(tmp, "wrapper-out.json")
+	t.Setenv("GP_TEST_OUT", outFile)
+	cfg := config.Default()
+	cfg.AntigravityLaunchPath = distDir
+	cfg.AntigravityAutoConfirm = true
+	cfg.Components.Antigravity = false
+
+	cmd, cleanup, lt, err := buildAntigravityLaunchCmd(cfg, tmp, "http://127.0.0.1:28080", false, nil, func() []string { return nil }, nil)
+	if err != nil {
+		t.Fatalf("buildAntigravityLaunchCmd failed: %v", err)
+	}
+	if !lt.IsWrapper || !strings.EqualFold(lt.ExePath, unlockExe) {
+		t.Fatalf("unexpected target: %+v", lt)
+	}
+	if err := cmd.Start(); err != nil {
+		cleanup()
+		t.Fatalf("cmd.Start failed: %v", err)
+	}
+	cleanup()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("cmd.Wait failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("helper output missing: %v", err)
+	}
+	got := string(raw)
+	for _, want := range []string{
+		`"stdinLine":"1"`,
+		`"gravUrl":"http://127.0.0.1:28080"`,
+		`"agLsProxy":"http://127.0.0.1:28080"`,
+		`"httpsProxy":"http://127.0.0.1:28080"`,
+		`"noProxy":"localhost,127.0.0.1,::1"`,
+		`"args":[]`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %s in helper output %s", want, got)
+		}
+	}
+
+	// Direct Antigravity.exe passes --proxy-server and does not pipe "1"
+	agDir := filepath.Join(tmp, "Antigravity")
+	_ = os.MkdirAll(agDir, 0755)
+	agExe := filepath.Join(agDir, "Antigravity.exe")
+	rawBin, err := os.ReadFile(unlockExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agExe, rawBin, 0644); err != nil {
+		t.Fatal(err)
+	}
+	outFile2 := filepath.Join(tmp, "direct-out.json")
+	t.Setenv("GP_TEST_OUT", outFile2)
+	cfgDirect := config.Default()
+	cfgDirect.AntigravityLaunchPath = ""
+	cfgDirect.Components.Antigravity = false
+	cmd2, cleanup2, lt2, err := buildAntigravityLaunchCmd(cfgDirect, tmp, "http://127.0.0.1:29080", false, []string{"--new-window"}, func() []string { return []string{agDir} }, nil)
+	if err != nil {
+		t.Fatalf("direct buildAntigravityLaunchCmd failed: %v", err)
+	}
+	if lt2.IsWrapper || !strings.EqualFold(lt2.ExePath, agExe) {
+		t.Fatalf("unexpected direct target: %+v", lt2)
+	}
+	if err := cmd2.Start(); err != nil {
+		cleanup2()
+		t.Fatal(err)
+	}
+	cleanup2()
+	if err := cmd2.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(outFile2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2 := string(raw2)
+	for _, want := range []string{
+		`"stdinLine":""`,
+		`--proxy-server=http://127.0.0.1:29080`,
+		`--new-window`,
+	} {
+		if !strings.Contains(got2, want) {
+			t.Fatalf("expected %s in direct output %s", want, got2)
+		}
+	}
 }

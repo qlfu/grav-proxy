@@ -2,11 +2,11 @@
 
 [Русский](./README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v2.3.2-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
+![Version](https://img.shields.io/badge/version-v2.3.3-blue) ![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Wails%20v2-sing--box%20%2B%20xray--core-00ADD8) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey) ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20%2F%20MPL--2.0-green)
 
 Fully open-source (**Open Source**) native single-binary local proxy (`127.0.0.1:28080`), PAC router (`127.0.0.1:28081`), and **system-wide Split-Tunnel TUN VPN (`Wintun`)** built with **Go + Wails v2 (WebView2)** and **in-process embedded `sing-box` (`v1.14.4`) + `xray-core` (`v1.260327.0`, `CGO_ENABLED=0`, `windows/amd64`)** for **Antigravity 2.0**, **v0.app**, **Gemini Desktop**, **NotebookLM**, **OpenCode Desktop / CLI**, **Claude Desktop**, and all Windows 10/11 x64 apps — supporting **VLESS / Happ / Blook VPN (`XHTTP`)** and built-in **SmartDNS (no-VPN)** mode.
 
-Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries (current release `v2.3.2`) and per-release `GravProxy.exe.sha256` checksums are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest).
+Prebuilt [`GravProxy.exe`](https://github.com/qlfu/grav-proxy/releases/latest) binaries (current release `v2.3.3`) and per-release `GravProxy.exe.sha256` checksums are published on GitHub [Releases](https://github.com/qlfu/grav-proxy/releases/latest).
 
 > Note: Installer and tray UI labels are currently in Russian; CLI flags and documentation are available in English below.
 
@@ -88,6 +88,7 @@ Key `v2.0.0` capabilities:
 
 # Unattended install (VLESS/Happ, optional VPN TUN / PAC / SmartDNS flags)
 .\GravProxy.exe --cli install
+.\GravProxy.exe --cli install --ag-launch-path="C:\Path\To\AntigravityUnlock\dist" --ag-auto-confirm
 .\GravProxy.exe --cli install --vpn-tun
 .\GravProxy.exe --cli install --no-vpn-tun
 .\GravProxy.exe --cli install --vpn-mode=ru-blocked

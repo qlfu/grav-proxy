@@ -346,6 +346,112 @@ func applyNoProxyEnv() {
 	_ = os.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
 }
 
+func upsertEnvVar(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], key) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, key+"="+value)
+}
+
+func buildAntigravityLaunchEnv(baseEnv []string, proxyURL string, isWrapper bool) []string {
+	env := append([]string(nil), baseEnv...)
+	env = upsertEnvVar(env, "NO_PROXY", "localhost,127.0.0.1,::1")
+	env = upsertEnvVar(env, "AG_LS_PROXY", proxyURL)
+	if isWrapper {
+		env = upsertEnvVar(env, "AGY_GRAVPROXY_URL", proxyURL)
+		env = upsertEnvVar(env, "HTTP_PROXY", proxyURL)
+		env = upsertEnvVar(env, "HTTPS_PROXY", proxyURL)
+	}
+	return env
+}
+
+func isBatchScript(path string) bool {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(path)))
+	return ext == ".bat" || ext == ".cmd"
+}
+
+func buildAntigravityLaunchCmd(
+	cfg config.Config,
+	dataDir, proxyURL string,
+	preferIDE bool,
+	forward []string,
+	findRoots func() []string,
+	patchBins func(string, []string) (int, int, []string),
+) (*exec.Cmd, func(), patcher.AntigravityLaunchTarget, error) {
+	var roots []string
+	if findRoots != nil {
+		roots = findRoots()
+	}
+	lt, err := patcher.ResolveAntigravityLaunchTarget(cfg.AntigravityLaunchPath, preferIDE, roots)
+	if err != nil {
+		return nil, nil, patcher.AntigravityLaunchTarget{}, err
+	}
+	if cfg.Components.Antigravity && len(roots) > 0 && patchBins != nil {
+		_, _, patchErrs := patchBins(dataDir, roots)
+		for _, pe := range patchErrs {
+			_, _ = fmt.Fprintf(os.Stderr, "[WARN] Antigravity patch: %s\n", pe)
+		}
+	}
+
+	var launchArgs []string
+	if !lt.IsWrapper {
+		launchArgs = append([]string{
+			"--proxy-server=" + proxyURL,
+			"--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+		}, forward...)
+	} else {
+		launchArgs = append([]string(nil), forward...)
+	}
+
+	var cmd *exec.Cmd
+	if isBatchScript(lt.ExePath) {
+		cmdArgs := append([]string{"/c", lt.ExePath}, launchArgs...)
+		cmd = exec.Command(resolveSystemCmdExe(), cmdArgs...)
+	} else {
+		cmd = exec.Command(lt.ExePath, launchArgs...)
+	}
+	if lt.WorkDir != "" {
+		cmd.Dir = lt.WorkDir
+	} else {
+		cmd.Dir = filepath.Dir(lt.ExePath)
+	}
+	cmd.Env = buildAntigravityLaunchEnv(os.Environ(), proxyURL, lt.IsWrapper)
+
+	cleanup := func() {}
+	if lt.IsWrapper && cfg.AntigravityAutoConfirm {
+		pr, pw, pipeErr := os.Pipe()
+		if pipeErr != nil {
+			return nil, nil, lt, pipeErr
+		}
+		if _, wErr := pw.Write([]byte("1\r\n")); wErr != nil {
+			_ = pw.Close()
+			_ = pr.Close()
+			return nil, nil, lt, wErr
+		}
+		_ = pw.Close()
+		cmd.Stdin = pr
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: win.CREATE_NO_WINDOW,
+		}
+		cleanup = func() {
+			_ = pr.Close()
+		}
+	}
+	return cmd, cleanup, lt, nil
+}
+
+func resolveSystemCmdExe() string {
+	if sysDir, err := win.GetSystemDirectory(); err == nil && strings.TrimSpace(sysDir) != "" {
+		return filepath.Join(sysDir, "cmd.exe")
+	}
+	return "cmd.exe"
+}
+
 func runLauncher(selfExe, target string, forward []string) int {
 	cfg, dataDir, _ := config.Load()
 	proxyPort := cfg.ProxyPort
@@ -380,32 +486,27 @@ func runLauncher(selfExe, target string, forward []string) int {
 
 	switch strings.ToLower(strings.TrimSpace(target)) {
 	case "antigravity", "antigravity-ide":
-		roots := patcher.FindAntigravityRoots()
-		var mainExe string
-		if strings.EqualFold(strings.TrimSpace(target), "antigravity-ide") {
-			mainExe = patcher.FindAntigravityIDEExe(roots)
-		} else {
-			mainExe = patcher.FindMainAntigravityExe(roots)
-		}
-		if mainExe == "" {
-			_, _ = fmt.Fprintln(os.Stderr, "[ERR] Antigravity не найден")
+		preferIDE := strings.EqualFold(strings.TrimSpace(target), "antigravity-ide")
+		cmd, cleanup, lt, err := buildAntigravityLaunchCmd(
+			cfg,
+			dataDir,
+			proxyURL,
+			preferIDE,
+			forward,
+			patcher.FindAntigravityRoots,
+			patcher.PatchAntigravityBinaries,
+		)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[ERR] %v\n", err)
 			return 3
 		}
-		_, _, patchErrs := patcher.PatchAntigravityBinaries(dataDir, roots)
-		for _, pe := range patchErrs {
-			_, _ = fmt.Fprintf(os.Stderr, "[WARN] Antigravity patch: %s\n", pe)
-		}
-		args := append([]string{
-			"--proxy-server=" + proxyURL,
-			"--proxy-bypass-list=localhost;127.0.0.1;[::1]",
-		}, forward...)
-		_ = os.Setenv("AG_LS_PROXY", proxyURL)
-		applyNoProxyEnv()
-		cmd := exec.Command(mainExe, args...)
-		cmd.Dir = filepath.Dir(mainExe)
+		defer cleanup()
 		if err := cmd.Start(); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "[ERR] Не удалось запустить Antigravity (%s): %v\n", mainExe, err)
+			_, _ = fmt.Fprintf(os.Stderr, "[ERR] Не удалось запустить Antigravity (%s): %v\n", lt.ExePath, err)
 			return 4
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Release()
 		}
 		return 0
 
@@ -1012,17 +1113,19 @@ func parseCLIArgs(args []string, cfg config.Config) (cliCommand, error) {
 
 	case "repatch":
 		req := InstallRequest{
-			Tray:          cfg.Components.Tray,
-			Antigravity:   cfg.Components.Antigravity,
-			BrowserPAC:    cfg.Components.BrowserPAC,
-			YouTubePAC:    cfg.Components.YouTubePAC,
-			VPNTun:        cfg.Components.VPNTun,
-			VPNMode:       cfg.VPNMode,
-			PACMode:       cfg.PACMode,
-			OpenCode:      cfg.Components.OpenCode,
-			ClaudeDesktop: cfg.Components.ClaudeDesktop,
-			ClaudeBaseURL: cfg.ClaudeBaseURL,
-			ClaudeScheme:  cfg.ClaudeAuthScheme,
+			Tray:                   cfg.Components.Tray,
+			Antigravity:            cfg.Components.Antigravity,
+			AntigravityLaunchPath:  cfg.AntigravityLaunchPath,
+			AntigravityAutoConfirm: cfg.AntigravityAutoConfirm,
+			BrowserPAC:             cfg.Components.BrowserPAC,
+			YouTubePAC:             cfg.Components.YouTubePAC,
+			VPNTun:                 cfg.Components.VPNTun,
+			VPNMode:                cfg.VPNMode,
+			PACMode:                cfg.PACMode,
+			OpenCode:               cfg.Components.OpenCode,
+			ClaudeDesktop:          cfg.Components.ClaudeDesktop,
+			ClaudeBaseURL:          cfg.ClaudeBaseURL,
+			ClaudeScheme:           cfg.ClaudeAuthScheme,
 		}
 		for _, a := range args[1:] {
 			switch {
@@ -1044,6 +1147,15 @@ func parseCLIArgs(args []string, cfg config.Config) (cliCommand, error) {
 				req.Antigravity = true
 			case a == "--no-antigravity":
 				req.Antigravity = false
+			case strings.HasPrefix(a, "--ag-launch-path="):
+				req.AntigravityLaunchPath = strings.TrimPrefix(a, "--ag-launch-path=")
+				req.AntigravityLaunchPathSet = true
+			case a == "--ag-auto-confirm":
+				req.AntigravityAutoConfirm = true
+				req.AntigravityAutoConfirmSet = true
+			case a == "--no-ag-auto-confirm":
+				req.AntigravityAutoConfirm = false
+				req.AntigravityAutoConfirmSet = true
 			case a == "--opencode":
 				req.OpenCode = true
 			case a == "--no-opencode":
@@ -1075,23 +1187,25 @@ func parseCLIArgs(args []string, cfg config.Config) (cliCommand, error) {
 			selectedRaw = cfg.EndpointURL
 		}
 		req := InstallRequest{
-			Mode:            cfg.Mode,
-			EndpointInput:   cfg.EndpointURL,
-			SubscriptionURL: cfg.SubscriptionURL,
-			SelectedNodeRaw: selectedRaw,
-			PinnedNode:      cfg.PinnedNode,
-			SmartDNSURL:     cfg.SmartDNSURL,
-			Tray:            cfg.Components.Tray,
-			Antigravity:     cfg.Components.Antigravity,
-			BrowserPAC:      cfg.Components.BrowserPAC,
-			YouTubePAC:      cfg.Components.YouTubePAC,
-			VPNTun:          cfg.Components.VPNTun,
-			VPNMode:         cfg.VPNMode,
-			PACMode:         cfg.PACMode,
-			OpenCode:        cfg.Components.OpenCode,
-			ClaudeDesktop:   cfg.Components.ClaudeDesktop,
-			ClaudeBaseURL:   cfg.ClaudeBaseURL,
-			ClaudeScheme:    cfg.ClaudeAuthScheme,
+			Mode:                   cfg.Mode,
+			EndpointInput:          cfg.EndpointURL,
+			SubscriptionURL:        cfg.SubscriptionURL,
+			SelectedNodeRaw:        selectedRaw,
+			PinnedNode:             cfg.PinnedNode,
+			SmartDNSURL:            cfg.SmartDNSURL,
+			Tray:                   cfg.Components.Tray,
+			Antigravity:            cfg.Components.Antigravity,
+			AntigravityLaunchPath:  cfg.AntigravityLaunchPath,
+			AntigravityAutoConfirm: cfg.AntigravityAutoConfirm,
+			BrowserPAC:             cfg.Components.BrowserPAC,
+			YouTubePAC:             cfg.Components.YouTubePAC,
+			VPNTun:                 cfg.Components.VPNTun,
+			VPNMode:                cfg.VPNMode,
+			PACMode:                cfg.PACMode,
+			OpenCode:               cfg.Components.OpenCode,
+			ClaudeDesktop:          cfg.Components.ClaudeDesktop,
+			ClaudeBaseURL:          cfg.ClaudeBaseURL,
+			ClaudeScheme:           cfg.ClaudeAuthScheme,
 		}
 		for _, a := range args[1:] {
 			switch {
@@ -1114,6 +1228,15 @@ func parseCLIArgs(args []string, cfg config.Config) (cliCommand, error) {
 				req.Antigravity = true
 			case a == "--no-antigravity":
 				req.Antigravity = false
+			case strings.HasPrefix(a, "--ag-launch-path="):
+				req.AntigravityLaunchPath = strings.TrimPrefix(a, "--ag-launch-path=")
+				req.AntigravityLaunchPathSet = true
+			case a == "--ag-auto-confirm":
+				req.AntigravityAutoConfirm = true
+				req.AntigravityAutoConfirmSet = true
+			case a == "--no-ag-auto-confirm":
+				req.AntigravityAutoConfirm = false
+				req.AntigravityAutoConfirmSet = true
 			case a == "--browser-pac":
 				req.BrowserPAC = true
 			case a == "--no-browser-pac":
@@ -1190,6 +1313,15 @@ func runCLIWithCode(selfExe string, args []string, stdout, stderr io.Writer) int
 		_, _ = fmt.Fprintf(stdout, "AG roots:  %v\n", agRoots)
 		_, _ = fmt.Fprintf(stdout, "AG IDE:    %s\n", patcher.FindAntigravityIDEExe(agRoots))
 		_, _ = fmt.Fprintf(stdout, "AG CLI:    %s\n", patcher.FindAntigravityCLI())
+		if cfg.AntigravityLaunchPath != "" {
+			if lt, ltErr := patcher.ResolveAntigravityLaunchTarget(cfg.AntigravityLaunchPath, false, agRoots); ltErr == nil {
+				_, _ = fmt.Fprintf(stdout, "AG launch: %s -> %s (wrapper=%v, auto1=%v)\n", cfg.AntigravityLaunchPath, lt.ExePath, lt.IsWrapper, cfg.AntigravityAutoConfirm)
+			} else {
+				_, _ = fmt.Fprintf(stdout, "AG launch: %s (ERR: %v)\n", cfg.AntigravityLaunchPath, ltErr)
+			}
+		} else {
+			_, _ = fmt.Fprintf(stdout, "AG launch: auto (auto1=%v)\n", cfg.AntigravityAutoConfirm)
+		}
 		_, _ = fmt.Fprintf(stdout, "OC CLI:    %s\n", patcher.FindOpenCodeCLI())
 		return 0
 

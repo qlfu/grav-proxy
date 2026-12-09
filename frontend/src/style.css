@@ -415,6 +415,42 @@ html, body {
 .divider { height: 1px; background: var(--border-subtle); margin: 1px 0; }
 
 .claude-inputs { margin: 2px 6px 4px 26px; }
+.ag-inputs {
+  margin: 0 6px 6px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ag-path-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.ag-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.ag-auto-check {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+.ag-launch-hint {
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.ag-launch-hint.ok { color: var(--status-ok); }
+.ag-launch-hint.warn { color: var(--status-warn); }
 .net-routing-block {
   padding: 7px 2px 6px;
   display: flex;

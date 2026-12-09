@@ -2,6 +2,17 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.3.3` — Configurable Antigravity Launch Path & Auto-Confirm `1` for External Launchers
+
+- **Custom Antigravity launch path (`internal/config`, `internal/patcher/ag_launch.go`, `main.go`, `app.go`, `frontend/`)**:
+  - Added folder/executable selection under the **Antigravity (2.0, IDE и CLI)** component (`antigravityLaunchPath` in `config.json`, **Folder**, **File**, and **Reset** controls with live target resolution preview).
+  - When a directory is configured (such as an `AntigravityUnlock` `dist` folder), `ResolveAntigravityLaunchTarget` resolves `AntigravityUnlock.exe` / `Antigravity.exe` / `Antigravity IDE.exe` / `ag_launch.exe` or a single executable inside it.
+- **Automatic `1` confirmation for wrapper launchers (`main.go`, `frontend/`)**:
+  - When launching a wrapper executable (`AntigravityUnlock.exe`, etc.) with **Auto-press «1» on launch** enabled (`antigravityAutoConfirm`, `true` by default), `GravProxy --launch antigravity` feeds `1\r\n` over a pre-populated `stdin` pipe, starts it cleanly with `CREATE_NO_WINDOW`, and exports `AGY_GRAVPROXY_URL`, `AG_LS_PROXY`, and `HTTP_PROXY`/`HTTPS_PROXY` pointing at the local proxy port.
+  - Added `--ag-launch-path=...`, `--ag-auto-confirm`, and `--no-ag-auto-confirm` CLI flags for `install`/`repatch`, `AG launch:` status reporting in `--cli status`, and legacy `ag_launch.exe` shortcut matching in `isAntigravityAppTarget`.
+
+---
+
 ## `v2.3.2` — Unified Browser/System Routing, Auto-UAC Install & Uninstall, Sleep Recovery, Google Drive & Muse AI
 
 - **Unified browser & system routing mode (`frontend/`, `app.go`, `internal/tray`)**:

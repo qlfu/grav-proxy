@@ -2,6 +2,18 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.3.3` — Настраиваемый путь запуска Antigravity и автовыбор `1` для внешних лаунчеров
+
+- **Свой путь запуска Antigravity (`internal/config`, `internal/patcher/ag_launch.go`, `main.go`, `app.go`, `frontend/`)**:
+  - Под компонентом **Antigravity (2.0, IDE и CLI)** добавлен выбор папки или `.exe`/`.cmd`/`.bat` файла запуска (`antigravityLaunchPath` в `config.json`, кнопки **«Папка»**, **«Файл»**, **«Сброс»** и живой предпросмотр резолва).
+  - При указании каталога (например, `dist` от `AntigravityUnlock`) автоматически выбирается `AntigravityUnlock.exe` / `Antigravity.exe` / `Antigravity IDE.exe` / `ag_launch.exe` или единственный исполняемый файл в папке.
+- **Автонажатие `1` при запуске через wrapper (`main.go`, `frontend/`)**:
+  - При запуске внешнего лаунчера (`AntigravityUnlock.exe` и др.) с включённым **«Автонажатие «1» при запуске»** (`antigravityAutoConfirm`, по умолчанию `true`) `GravProxy --launch antigravity` передаёт `1\r\n` в предзаполненный pipe `stdin`, запускает процесс без лишнего консольного окна (`CREATE_NO_WINDOW`) и прокидывает `AGY_GRAVPROXY_URL`, `AG_LS_PROXY`, `HTTP_PROXY`/`HTTPS_PROXY` на локальный порт прокси.
+  - В CLI добавлены флаги `--ag-launch-path=...`, `--ag-auto-confirm` / `--no-ag-auto-confirm` для `install`/`repatch` и отображение `AG launch:` в `--cli status`.
+  - В `isAntigravityAppTarget` добавлено распознавание legacy-ярлыков `ag_launch.exe` при патчинге ярлыков.
+
+---
+
 ## `v2.3.2` — Единый режим «Браузеры и система», авто-UAC для TUN и удаления, фиксы сна, Google Drive и Muse AI
 
 - **Единый выбор маршрутизации браузеров и системы (`frontend/`, `app.go`, `internal/tray`)**:

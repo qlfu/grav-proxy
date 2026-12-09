@@ -23,7 +23,7 @@ var (
 )
 
 const (
-	AppVersion     = "2.3.2"
+	AppVersion     = "2.3.3"
 	GitHubRepo     = "qlfu/grav-proxy"
 	DefaultProxyPt = 28080
 	DefaultPACPt   = 28081
@@ -52,10 +52,12 @@ type Config struct {
 	PACPort          int        `json:"pacPort"`
 	PACMode          string     `json:"pacMode,omitempty"` // "browser" | "system"
 	VPNMode          string     `json:"vpnMode,omitempty"` // "ru-blocked" | "global"
-	Theme            string     `json:"theme"`             // "auto" | "dark" | "light"
-	Components       Components `json:"components"`
-	ClaudeBaseURL    string     `json:"claudeBaseUrl,omitempty"`
-	ClaudeAuthScheme string     `json:"claudeAuthScheme,omitempty"` // "bearer" | "x-api-key"
+	Theme                 string     `json:"theme"`             // "auto" | "dark" | "light"
+	Components            Components `json:"components"`
+	AntigravityLaunchPath string     `json:"antigravityLaunchPath,omitempty"`
+	AntigravityAutoConfirm bool      `json:"antigravityAutoConfirm"`
+	ClaudeBaseURL         string     `json:"claudeBaseUrl,omitempty"`
+	ClaudeAuthScheme      string     `json:"claudeAuthScheme,omitempty"` // "bearer" | "x-api-key"
 }
 
 func Default() Config {
@@ -75,8 +77,24 @@ func Default() Config {
 			OpenCode:      true,
 			ClaudeDesktop: false,
 		},
-		ClaudeAuthScheme: "bearer",
+		AntigravityAutoConfirm: true,
+		ClaudeAuthScheme:       "bearer",
 	}
+}
+
+func NormalizeAntigravityLaunchPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		break
+	}
+	if s == "" {
+		return ""
+	}
+	return filepath.Clean(s)
 }
 
 func DefaultDataDir() (string, error) {
@@ -170,6 +188,7 @@ func (c *Config) normalize() {
 	} else {
 		c.ClaudeAuthScheme = "x-api-key"
 	}
+	c.AntigravityLaunchPath = NormalizeAntigravityLaunchPath(c.AntigravityLaunchPath)
 }
 
 func (c *Config) applyLegacyEnvMigration() {

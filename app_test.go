@@ -2796,3 +2796,80 @@ func TestUninstallAutomaticElevatedCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestSaveAntigravityLaunchConfigAndRepatchPreservation(t *testing.T) {
+	localAppData := t.TempDir()
+	t.Setenv("LOCALAPPDATA", localAppData)
+
+	dataDir, err := config.DefaultDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	distDir := filepath.Join(t.TempDir(), "dist")
+	if err := os.MkdirAll(distDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unlockExe := filepath.Join(distDir, "AntigravityUnlock.exe")
+	if err := os.WriteFile(unlockExe, []byte("MZ"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewApp("GravProxy.exe")
+	a.isElevatedFn = func() bool { return false }
+	a.applyTargetPatchesFn = func(dataDir, installedExe string, cfg *config.Config, req InstallRequest, emitSteps bool) []string {
+		return nil
+	}
+
+	// Before Install (no config.json), SaveAntigravityLaunchConfig returns preview without creating config.json.
+	pre := a.SaveAntigravityLaunchConfig(distDir, true)
+	if !pre.OK || !pre.IsWrapper || !strings.EqualFold(pre.ResolvedExe, unlockExe) {
+		t.Fatalf("unexpected pre-install preview: %+v", pre)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, config.ConfigFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected config.json not to be created before install, err=%v", err)
+	}
+
+	initCfg := config.Default()
+	initCfg.ProxyPort = freeLoopbackPort(t)
+	initCfg.PACPort = freeLoopbackPort(t)
+	if err := config.SaveToDir(dataDir, initCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	savedPrev := a.SaveAntigravityLaunchConfig(` "`+distDir+`" `, false)
+	if !savedPrev.OK || savedPrev.Path != distDir {
+		t.Fatalf("unexpected saved preview: %+v", savedPrev)
+	}
+
+	// Partial Repatch without Set flags preserves saved launch path and autoConfirm=false.
+	res1 := a.Repatch(InstallRequest{Antigravity: true})
+	if !res1.OK {
+		t.Fatalf("Repatch failed: %+v", res1)
+	}
+	cfg1, err := config.LoadFromDir(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg1.AntigravityLaunchPath != distDir || cfg1.AntigravityAutoConfirm {
+		t.Fatalf("expected Repatch to preserve launch settings, got path=%q autoConfirm=%v", cfg1.AntigravityLaunchPath, cfg1.AntigravityAutoConfirm)
+	}
+
+	// Explicit Set flags in Repatch clear path and restore autoConfirm=true.
+	res2 := a.Repatch(InstallRequest{
+		Antigravity:               true,
+		AntigravityLaunchPath:     "",
+		AntigravityLaunchPathSet:  true,
+		AntigravityAutoConfirm:    true,
+		AntigravityAutoConfirmSet: true,
+	})
+	if !res2.OK {
+		t.Fatalf("Repatch clear failed: %+v", res2)
+	}
+	cfg2, err := config.LoadFromDir(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.AntigravityLaunchPath != "" || !cfg2.AntigravityAutoConfirm {
+		t.Fatalf("expected Repatch with Set flags to clear path and enable autoConfirm, got path=%q autoConfirm=%v", cfg2.AntigravityLaunchPath, cfg2.AntigravityAutoConfirm)
+	}
+}

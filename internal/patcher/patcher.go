@@ -1317,7 +1317,7 @@ func isAntigravityAppTarget(target string) bool {
 	if strings.HasPrefix(base, "unins") || strings.Contains(base, "uninstall") || base == "msiexec.exe" {
 		return false
 	}
-	return strings.Contains(base, "antigravity") || base == "agy.exe"
+	return strings.Contains(base, "antigravity") || base == "agy.exe" || base == "ag_launch.exe"
 }
 
 func isOpenCodeAppTarget(target string) bool {
