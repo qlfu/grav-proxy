@@ -2,6 +2,21 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.3.2` — Unified Browser/System Routing, Auto-UAC Install & Uninstall, Sleep Recovery, Google Drive & Muse AI
+
+- **Unified browser & system routing mode (`frontend/`, `app.go`, `internal/tray`)**:
+  - Replaced competing Browser PAC and VPN (TUN) checkboxes with a single mutually exclusive **Browsers & System** 3-mode selector (`Off` / `PAC (no UAC)` / `VPN (TUN · UAC)`); when TUN VPN is active (`ru-blocked` or `global`), Browser PAC is automatically disabled, and if UAC is declined browsers stay unproxied instead of silently falling back to PAC.
+- **Automatic UAC elevation for TUN VPN setup & full uninstall (`main.go`, `app.go`, `internal/patcher/elevation.go`, `internal/patcher/browser_pac.go`)**:
+  - Added elevated `--setup-vpn [--no-autostart]` and `--cleanup-elevated` helpers (`ShellExecuteExW` wait via `LaunchElevatedWait` + `VerifySameInteractiveUser`) so users no longer need to manually run the installer as administrator to install/enable TUN VPN or completely uninstall `%ProgramFiles%\GravProxy`, the `GravProxyTray` task, and `ProgramData` browser shortcuts.
+  - Fixed exit code 4 when installing the protected copy into `Program Files` by adding `READ_CONTROL | FILE_READ_ATTRIBUTES` and `runtime.KeepAlive` in `SetAdminOnlyFileDACL` plus `FILE_SHARE_DELETE` in `readRegularFileNoReparse`; `restoreBrowserPACFlagsWith` now inspects shortcuts read-only before failing on non-writable `ProgramData` shortcuts.
+- **TUN VPN reliability, routing & bypass additions (`internal/engine`, `internal/pac`, `internal/tray`, `internal/patcher`)**:
+  - Blocked proxied QUIC (`udp:443`) for all non-HTTP-upstream TUN endpoints in both `ru-blocked` and `global` modes so browsers cleanly fall back to TCP over the tunnel.
+  - Fixed TUN wake-from-sleep / network-change recovery so the tray waits for physical internet before rebinding the current node without banning it.
+  - Routed `VPNTelegramCIDRs` and `pac.YouTubeDomains` via `vps-out` before `geoip-ru -> direct-out` in `global` mode (preventing Telegram DC and domestic GGC cache timeouts); disabled raw ANSI escape sequences in `sing-box` logs (`DisableColor = true` + log adapter stripping).
+  - Added **Google Drive / GGC video** domains (`drive.google.com`, `c.drive.google.com`, `drive.usercontent.google.com`, `docs.googleusercontent.com`) for Google Drive streaming and `yt-dlp`, **Muse AI / Meta AI** domains (`muse.ai`, `meta.ai`, `api.meta.ai`, `meta.com`, `llama.com`, `api.llama.com`, `fbsbx.com`), and **OpenCode Desktop** bundled CLI discovery (`ai.opencode.desktop\resources\opencode-cli.exe`).
+
+---
+
 ## `v2.3.1` — Security Hardening, Fail-Closed Updater, TUN / Stability & UI Fixes
 
 - **Updater, elevated paths, control-API & autostart hardening (`internal/updater`, `internal/pac`, `internal/patcher`, `app.go`, `SECURITY.en.md`, `.github/workflows/release.yml`)**:

@@ -39,8 +39,39 @@ var procAttachConsole = kernel32DLL.NewProc("AttachConsole")
 
 const (
 	guiInitMutexName = `Local\GravProxy.GUI.Init`
-	cliUsage         = "Usage: GravProxy.exe [--tray [--replace] | --launch antigravity|antigravity-ide|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n"
+	cliUsage         = "Usage: GravProxy.exe [--tray [--replace] | --setup-vpn [--no-autostart] | --cleanup-elevated | --launch antigravity|antigravity-ide|opencode|claude | --cli status|smartdns-test|test|install|repatch|uninstall]\n"
+
+	setupVPNExitOK              = 0
+	setupVPNExitNotElevated     = 2
+	setupVPNExitOTSMismatch     = 3
+	setupVPNExitCopyFailed      = 4
+	setupVPNExitTrayStartFailed = 5
+	setupVPNExitAutostartWarn   = 10 // Program Files copy + elevated tray succeeded, Task Scheduler failed
+
+	cleanupElevExitOK          = 0
+	cleanupElevExitNotElevated = 2
+	cleanupElevExitOTSMismatch = 3
+	cleanupElevExitFailed      = 4
 )
+
+func parseCleanupElevatedArgs(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("Unknown flag %q for --cleanup-elevated", args[0])
+	}
+	return nil
+}
+
+func parseSetupVPNArgs(args []string) (bool, error) {
+	registerAutostart := true
+	for _, a := range args {
+		if strings.EqualFold(strings.TrimSpace(a), "--no-autostart") {
+			registerAutostart = false
+		} else {
+			return false, fmt.Errorf("Unknown flag %q for --setup-vpn", a)
+		}
+	}
+	return registerAutostart, nil
+}
 
 type guiLaunchOptions struct {
 	restartTray bool
@@ -85,6 +116,30 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "--setup-vpn":
+			registerAutostart, parseErr := parseSetupVPNArgs(os.Args[2:])
+			if parseErr != nil {
+				attachParentConsole()
+				_, _ = fmt.Fprintf(os.Stderr, "%v\n%s", parseErr, cliUsage)
+				os.Exit(2)
+			}
+			// Always copy from the kernel-resolved running image, never os.Args[0] or CLI flags.
+			realSelf, exeErr := os.Executable()
+			if exeErr != nil || strings.TrimSpace(realSelf) == "" {
+				os.Exit(setupVPNExitCopyFailed)
+			}
+			os.Exit(runSetupVPN(realSelf, registerAutostart))
+		case "--cleanup-elevated":
+			if parseErr := parseCleanupElevatedArgs(os.Args[2:]); parseErr != nil {
+				attachParentConsole()
+				_, _ = fmt.Fprintf(os.Stderr, "%v\n%s", parseErr, cliUsage)
+				os.Exit(2)
+			}
+			realSelf, exeErr := os.Executable()
+			if exeErr != nil || strings.TrimSpace(realSelf) == "" {
+				os.Exit(cleanupElevExitFailed)
+			}
+			os.Exit(runCleanupElevated(realSelf))
 		case "--launch":
 			attachParentConsole()
 			target := ""
@@ -415,6 +470,362 @@ type trayProxyStartOps struct {
 	startTray        func(exe string, args ...string) error
 }
 
+func startHiddenTrayProcess(exe string, args ...string) error {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = filepath.Dir(exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: win.CREATE_NO_WINDOW}
+	return cmd.Start()
+}
+
+type setupVPNOps struct {
+	isElevated               func() bool
+	verifySameUser           func() error
+	ensureElevatedBinaryCopy func(srcExe string) (string, error)
+	setElevatedTrayAutostart func(exePath string) error
+	startTray                func(exe string, args ...string) error
+}
+
+func defaultSetupVPNOps() setupVPNOps {
+	return setupVPNOps{
+		isElevated:               patcher.IsProcessElevated,
+		verifySameUser:           patcher.VerifySameInteractiveUser,
+		ensureElevatedBinaryCopy: patcher.EnsureElevatedBinaryCopy,
+		setElevatedTrayAutostart: patcher.SetElevatedTrayAutostart,
+		startTray:                startHiddenTrayProcess,
+	}
+}
+
+func runSetupVPN(selfExe string, registerAutostart bool) int {
+	return runSetupVPNWith(selfExe, registerAutostart, defaultSetupVPNOps())
+}
+
+func runSetupVPNWith(selfExe string, registerAutostart bool, ops setupVPNOps) int {
+	if ops.isElevated == nil || !ops.isElevated() {
+		return setupVPNExitNotElevated
+	}
+	if ops.verifySameUser == nil || ops.verifySameUser() != nil {
+		return setupVPNExitOTSMismatch
+	}
+	if ops.ensureElevatedBinaryCopy == nil {
+		return setupVPNExitCopyFailed
+	}
+	elevExe, err := ops.ensureElevatedBinaryCopy(selfExe)
+	if err != nil || strings.TrimSpace(elevExe) == "" {
+		return setupVPNExitCopyFailed
+	}
+	var autostartErr error
+	if registerAutostart {
+		if ops.setElevatedTrayAutostart == nil {
+			autostartErr = fmt.Errorf("elevated autostart handler unavailable")
+		} else {
+			autostartErr = ops.setElevatedTrayAutostart(elevExe)
+		}
+	}
+	if ops.startTray == nil {
+		return setupVPNExitTrayStartFailed
+	}
+	if err := ops.startTray(elevExe, "--tray", "--replace"); err != nil {
+		return setupVPNExitTrayStartFailed
+	}
+	if registerAutostart && autostartErr != nil {
+		return setupVPNExitAutostartWarn
+	}
+	return setupVPNExitOK
+}
+
+type cleanupElevatedOps struct {
+	isElevated              func() bool
+	verifySameUser          func() error
+	stopElevatedTray        func() int
+	removeElevatedAutostart func() error
+	cleanupProgramDataPAC   func() (int, error)
+	elevatedInstallDir      func() string
+	removeAll               func(path string) error
+	scheduleSelfCleanup     func(cleanupTempExe, selfExe, dataDir string, pendingSelfDelete bool)
+	sleep                   func(time.Duration)
+}
+
+func defaultCleanupElevatedOps() cleanupElevatedOps {
+	return cleanupElevatedOps{
+		isElevated:              patcher.IsProcessElevated,
+		verifySameUser:          patcher.VerifySameInteractiveUser,
+		stopElevatedTray:        func() int { return patcher.StopGravProxyTrayProcesses("") },
+		removeElevatedAutostart: patcher.RemoveElevatedTrayAutostart,
+		cleanupProgramDataPAC:   patcher.CleanupProgramDataBrowserPACFlags,
+		elevatedInstallDir:      patcher.ElevatedInstallDir,
+		removeAll:               os.RemoveAll,
+		scheduleSelfCleanup:     scheduleSelfCleanup,
+		sleep:                   time.Sleep,
+	}
+}
+
+func runCleanupElevated(selfExe string) int {
+	return runCleanupElevatedWith(selfExe, defaultCleanupElevatedOps())
+}
+
+func runCleanupElevatedWith(selfExe string, ops cleanupElevatedOps) int {
+	if ops.isElevated == nil || !ops.isElevated() {
+		return cleanupElevExitNotElevated
+	}
+	if ops.verifySameUser == nil || ops.verifySameUser() != nil {
+		return cleanupElevExitOTSMismatch
+	}
+	sleep := ops.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	removeAll := ops.removeAll
+	if removeAll == nil {
+		removeAll = os.RemoveAll
+	}
+	if ops.stopElevatedTray != nil {
+		if stopped := ops.stopElevatedTray(); stopped > 0 {
+			sleep(250 * time.Millisecond)
+		}
+	}
+
+	hadErr := false
+	if ops.removeElevatedAutostart == nil || ops.removeElevatedAutostart() != nil {
+		hadErr = true
+	}
+	if ops.cleanupProgramDataPAC == nil {
+		hadErr = true
+	} else if _, err := ops.cleanupProgramDataPAC(); err != nil {
+		hadErr = true
+	}
+
+	if ops.elevatedInstallDir == nil {
+		hadErr = true
+	} else if elevDir := strings.TrimSpace(ops.elevatedInstallDir()); elevDir != "" {
+		if _, statErr := os.Lstat(elevDir); statErr == nil {
+			if !isSafeCleanupDir(elevDir) {
+				hadErr = true
+			} else if isInsideDir(selfExe, elevDir) {
+				if wd, wdErr := os.Getwd(); wdErr == nil && isInsideDir(wd, elevDir) {
+					_ = os.Chdir(os.TempDir())
+				}
+				if entries, rErr := os.ReadDir(elevDir); rErr == nil {
+					for _, ent := range entries {
+						p := filepath.Join(elevDir, ent.Name())
+						if isInsideDir(selfExe, p) {
+							continue
+						}
+						if err := removeAll(p); err != nil {
+							hadErr = true
+						}
+					}
+				} else {
+					hadErr = true
+				}
+				if ops.scheduleSelfCleanup != nil {
+					ops.scheduleSelfCleanup("", selfExe, elevDir, true)
+				} else {
+					hadErr = true
+				}
+			} else {
+				if wd, wdErr := os.Getwd(); wdErr == nil && isInsideDir(wd, elevDir) {
+					_ = os.Chdir(os.TempDir())
+				}
+				var rmErr error
+				for i := 0; i < 5; i++ {
+					rmErr = removeAll(elevDir)
+					if rmErr == nil {
+						break
+					}
+					if i < 4 {
+						sleep(200 * time.Millisecond)
+					}
+				}
+				if rmErr != nil {
+					hadErr = true
+				}
+			}
+		} else if !os.IsNotExist(statErr) {
+			hadErr = true
+		}
+	}
+
+	if hadErr {
+		return cleanupElevExitFailed
+	}
+	return cleanupElevExitOK
+}
+
+type elevatedUninstallCleanupOps struct {
+	elevatedInstallDir func() string
+	elevatedBinPath    func() string
+	fileExists         func(path string) bool
+	launchElevatedWait func(exe string, timeout time.Duration, args ...string) (uint32, error)
+}
+
+func defaultElevatedUninstallCleanupOps() elevatedUninstallCleanupOps {
+	return elevatedUninstallCleanupOps{
+		elevatedInstallDir: patcher.ElevatedInstallDir,
+		elevatedBinPath:    patcher.ElevatedBinaryPath,
+		fileExists: func(path string) bool {
+			st, err := os.Stat(path)
+			return err == nil && !st.IsDir()
+		},
+		launchElevatedWait: patcher.LaunchElevatedWait,
+	}
+}
+
+func formatCleanupElevatedExitError(code uint32) error {
+	switch code {
+	case cleanupElevExitNotElevated:
+		return fmt.Errorf("помощник очистки не получил права администратора (код %d)", code)
+	case cleanupElevExitOTSMismatch:
+		return fmt.Errorf("учётная запись администратора UAC отличается от текущего пользователя Windows (OTS UAC, код %d)", code)
+	case cleanupElevExitFailed:
+		return fmt.Errorf("не удалось полностью очистить защищённые системные элементы GravProxy (код %d)", code)
+	default:
+		return fmt.Errorf("ошибка очистки с правами администратора (код %d)", code)
+	}
+}
+
+func runElevatedUninstallCleanup(selfExe string) (uint32, error) {
+	return runElevatedUninstallCleanupWith(selfExe, defaultElevatedUninstallCleanupOps())
+}
+
+func runElevatedUninstallCleanupWith(selfExe string, ops elevatedUninstallCleanupOps) (uint32, error) {
+	trimmedSelf := strings.TrimSpace(selfExe)
+	elevDir := ""
+	if ops.elevatedInstallDir != nil {
+		elevDir = strings.TrimSpace(ops.elevatedInstallDir())
+	}
+	// Prefer selfExe outside Program Files so the elevated helper can delete ElevatedInstallDir synchronously.
+	targetBin := ""
+	if trimmedSelf != "" && (elevDir == "" || !isInsideDir(trimmedSelf, elevDir)) {
+		targetBin = trimmedSelf
+	} else {
+		if ops.elevatedBinPath != nil {
+			if elevBin := strings.TrimSpace(ops.elevatedBinPath()); elevBin != "" && (ops.fileExists == nil || ops.fileExists(elevBin)) {
+				targetBin = elevBin
+			}
+		}
+		if targetBin == "" {
+			targetBin = trimmedSelf
+		}
+	}
+	if targetBin == "" {
+		return 0, fmt.Errorf("не удалось определить путь к GravProxy.exe")
+	}
+	if ops.launchElevatedWait == nil {
+		return 0, fmt.Errorf("elevation launcher unavailable")
+	}
+	exitCode, err := ops.launchElevatedWait(targetBin, 30*time.Second, "--cleanup-elevated")
+	if err != nil {
+		return 0, err
+	}
+	if exitCode != cleanupElevExitOK {
+		return exitCode, formatCleanupElevatedExitError(exitCode)
+	}
+	return exitCode, nil
+}
+
+type elevatedVPNSetupOps struct {
+	elevatedBinPath    func() string
+	fileExists         func(path string) bool
+	isAdminProtected   func(path string) bool
+	filesMatch         func(a, b string) bool
+	launchElevatedWait func(exe string, timeout time.Duration, args ...string) (uint32, error)
+	isLoopbackOpen     func(port int, timeout time.Duration) bool
+	readyTimeout       time.Duration
+	pollInterval       time.Duration
+}
+
+func defaultElevatedVPNSetupOps() elevatedVPNSetupOps {
+	return elevatedVPNSetupOps{
+		elevatedBinPath: patcher.ElevatedBinaryPath,
+		fileExists: func(path string) bool {
+			st, err := os.Stat(path)
+			return err == nil && !st.IsDir()
+		},
+		isAdminProtected:   patcher.IsAdminProtectedPath,
+		filesMatch:         filesMatchSHA256,
+		launchElevatedWait: patcher.LaunchElevatedWait,
+		isLoopbackOpen:     isLoopbackOpen,
+	}
+}
+
+func formatSetupVPNExitError(code uint32) error {
+	switch code {
+	case setupVPNExitNotElevated:
+		return fmt.Errorf("помощник настройки VPN не получил права администратора (код %d)", code)
+	case setupVPNExitOTSMismatch:
+		return fmt.Errorf("учётная запись администратора UAC отличается от текущего пользователя Windows (OTS UAC, код %d)", code)
+	case setupVPNExitCopyFailed:
+		return fmt.Errorf("не удалось установить защищённую копию GravProxy в Program Files (код %d)", code)
+	case setupVPNExitTrayStartFailed:
+		return fmt.Errorf("не удалось запустить службу трея GravProxy с правами администратора (код %d)", code)
+	default:
+		return fmt.Errorf("ошибка настройки TUN VPN с правами администратора (код %d)", code)
+	}
+}
+
+func runElevatedVPNSetup(selfExe string, registerAutostart bool, proxyPort, pacPort int) (bool, uint32, error) {
+	return runElevatedVPNSetupWith(selfExe, registerAutostart, proxyPort, pacPort, defaultElevatedVPNSetupOps())
+}
+
+func runElevatedVPNSetupWith(selfExe string, registerAutostart bool, proxyPort, pacPort int, ops elevatedVPNSetupOps) (bool, uint32, error) {
+	targetBin := strings.TrimSpace(selfExe)
+	if ops.elevatedBinPath != nil && ops.isAdminProtected != nil && ops.filesMatch != nil {
+		if elevBin := strings.TrimSpace(ops.elevatedBinPath()); elevBin != "" &&
+			(ops.fileExists == nil || ops.fileExists(elevBin)) &&
+			ops.isAdminProtected(elevBin) &&
+			ops.filesMatch(selfExe, elevBin) {
+			targetBin = elevBin
+		}
+	}
+	if targetBin == "" {
+		return false, 0, fmt.Errorf("не удалось определить путь к GravProxy.exe")
+	}
+	if ops.launchElevatedWait == nil {
+		return false, 0, fmt.Errorf("elevation launcher unavailable")
+	}
+
+	args := []string{"--setup-vpn"}
+	if !registerAutostart {
+		args = append(args, "--no-autostart")
+	}
+	exitCode, err := ops.launchElevatedWait(targetBin, 30*time.Second, args...)
+	if err != nil {
+		return false, 0, err
+	}
+	if exitCode != setupVPNExitOK && exitCode != setupVPNExitAutostartWarn {
+		return false, exitCode, formatSetupVPNExitError(exitCode)
+	}
+
+	if ops.isLoopbackOpen == nil {
+		return false, exitCode, nil
+	}
+	readyTimeout := ops.readyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = 25 * time.Second
+	}
+	pollInterval := ops.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+	deadline := time.Now().Add(readyTimeout)
+	for time.Now().Before(deadline) {
+		if ops.isLoopbackOpen(proxyPort, 200*time.Millisecond) {
+			if pacPort > 0 {
+				pacDeadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(pacDeadline) {
+					if ops.isLoopbackOpen(pacPort, 150*time.Millisecond) {
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}
+			return true, exitCode, nil
+		}
+		time.Sleep(pollInterval)
+	}
+	return ops.isLoopbackOpen(proxyPort, 300*time.Millisecond), exitCode, nil
+}
+
 func defaultTrayProxyStartOps() trayProxyStartOps {
 	return trayProxyStartOps{
 		isLoopbackOpen:   isLoopbackOpen,
@@ -423,12 +834,7 @@ func defaultTrayProxyStartOps() trayProxyStartOps {
 		isAdminProtected: patcher.IsAdminProtectedPath,
 		filesMatch:       filesMatchSHA256,
 		launchElevated:   patcher.LaunchElevated,
-		startTray: func(exe string, args ...string) error {
-			cmd := exec.Command(exe, args...)
-			cmd.Dir = filepath.Dir(exe)
-			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: win.CREATE_NO_WINDOW}
-			return cmd.Start()
-		},
+		startTray:        startHiddenTrayProcess,
 	}
 }
 

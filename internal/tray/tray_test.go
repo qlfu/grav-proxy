@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -341,6 +342,18 @@ func TestPACCustomDomainsForConfig(t *testing.T) {
 	cfg.Mode = "smartdns"
 	if got := pacCustomDomainsForConfig(cfg); len(got) != 0 {
 		t.Fatalf("smartdns mode must exclude YouTube PAC domains even if flag is true, got %v", got)
+	}
+
+	cfg.Mode = "vless"
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+	if got := pacCustomDomainsForConfig(cfg); len(got) != 0 {
+		t.Fatalf("ru-blocked TUN mode must exclude YouTube PAC domains, got %v", got)
+	}
+
+	cfg.VPNMode = engine.VPNModeGlobal
+	if got := pacCustomDomainsForConfig(cfg); len(got) != 0 {
+		t.Fatalf("global TUN mode must exclude YouTube PAC domains, got %v", got)
 	}
 }
 
@@ -1361,6 +1374,21 @@ func TestReloadConfigKeepsOldProxyPortOnFailureAndRestoresSystemPAC(t *testing.T
 	if len(restoredPorts) != 2 || restoredPorts[1] != livePACPort {
 		t.Fatalf("expected RestoreSystemPAC with live pacSrv port %d when enabling Global TUN, got %v", livePACPort, restoredPorts)
 	}
+
+	svc.mu.Lock()
+	svc.cfg = cfg
+	svc.mu.Unlock()
+	nextCfg = cfg
+	nextCfg.PACPort = 29997
+	nextCfg.Components.BrowserPAC = true
+	nextCfg.Components.VPNTun = true
+	nextCfg.VPNMode = engine.VPNModeRUBlocked
+	if err := svc.reloadConfigCtx(context.Background()); err != nil {
+		t.Fatalf("reloadConfigCtx(RUBlocked TUN) failed: %v", err)
+	}
+	if len(restoredPorts) != 3 || restoredPorts[2] != livePACPort {
+		t.Fatalf("expected RestoreSystemPAC with live pacSrv port %d when enabling RUBlocked TUN, got %v", livePACPort, restoredPorts)
+	}
 }
 
 func TestWithStopContextCancelsOnShutdown(t *testing.T) {
@@ -2017,5 +2045,643 @@ func TestSwitchNodeSmartDNSToGlobalTUNRestoresSystemPACAndResolveSystemExe(t *te
 		if !strings.EqualFold(got, want) {
 			t.Fatalf("resolveSystemExe(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+func TestIsBrowserPACCoveredByTUN(t *testing.T) {
+	cases := []struct {
+		name    string
+		vpnTun  bool
+		mode    string
+		vpnMode string
+		want    bool
+	}{
+		{name: "vless ru-blocked", vpnTun: true, mode: "vless", vpnMode: engine.VPNModeRUBlocked, want: true},
+		{name: "vless global", vpnTun: true, mode: "vless", vpnMode: engine.VPNModeGlobal, want: true},
+		{name: "upstream ru-blocked", vpnTun: true, mode: "upstream", vpnMode: engine.VPNModeRUBlocked, want: true},
+		{name: "smartdns ru-blocked", vpnTun: true, mode: "smartdns", vpnMode: engine.VPNModeRUBlocked, want: false},
+		{name: "smartdns global", vpnTun: true, mode: "smartdns", vpnMode: engine.VPNModeGlobal, want: false},
+		{name: "tun disabled ru-blocked", vpnTun: false, mode: "vless", vpnMode: engine.VPNModeRUBlocked, want: false},
+		{name: "tun disabled global", vpnTun: false, mode: "vless", vpnMode: engine.VPNModeGlobal, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Mode = tc.mode
+			cfg.VPNMode = tc.vpnMode
+			cfg.Components.VPNTun = tc.vpnTun
+			if got := isBrowserPACCoveredByTUN(cfg); got != tc.want {
+				t.Fatalf("isBrowserPACCoveredByTUN(%+v) = %v, want %v", cfg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnsureBrowserPACSkipsTUNWithoutFallback(t *testing.T) {
+	ports, err := engine.ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA := "vless://11111111-2222-3333-4444-555555555555@tun-no-pac-fallback.example.com:443?security=tls"
+
+	cfg := config.Default()
+	cfg.Mode = "vless"
+	cfg.ProxyPort = ports[0]
+	cfg.PACMode = "system"
+	cfg.Components.BrowserPAC = true
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+	cfg.EndpointURL = nodeA
+
+	var queryCalls, ensureCalls int
+	svc := &Service{
+		dataDir:      t.TempDir(),
+		cfg:          cfg,
+		mgr:          engine.NewManager(),
+		logs:         NewLogBuffer("", 64),
+		failedNodes:  make(map[string]time.Time),
+		stopCh:       make(chan struct{}),
+		detectVPNFn:  func() string { return "" },
+		findHappFn:   func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+		isElevatedFn: func() bool { return false },
+		querySystemPACFn: func(int) pac.SystemPACState {
+			queryCalls++
+			return pac.SystemPACState{}
+		},
+		ensureSystemPACFn: func(string, string, int) (bool, error) {
+			ensureCalls++
+			return true, nil
+		},
+	}
+	svc.pacSrvStarted.Store(true)
+	defer svc.mgr.Stop()
+
+	if err := svc.startProxyFromConfig(); err != nil {
+		t.Fatalf("startProxyFromConfig failed: %v", err)
+	}
+	if !svc.mgr.Running() || svc.mgr.TUNActive() {
+		t.Fatalf("expected running proxy without active TUN (non-elevated), got running=%v tun=%v", svc.mgr.Running(), svc.mgr.TUNActive())
+	}
+
+	if svc.ensureBrowserPAC() {
+		t.Fatal("ensureBrowserPAC must skip System PAC in ru-blocked TUN even when TUN is not active")
+	}
+	if queryCalls != 0 || ensureCalls != 0 {
+		t.Fatalf("expected no System PAC queries/writes in ru-blocked TUN, got query=%d ensure=%d", queryCalls, ensureCalls)
+	}
+
+	svc.mu.Lock()
+	svc.cfg.VPNMode = engine.VPNModeGlobal
+	svc.mu.Unlock()
+	if svc.ensureBrowserPAC() {
+		t.Fatal("ensureBrowserPAC must skip System PAC in global TUN even when TUN is not active")
+	}
+	if queryCalls != 0 || ensureCalls != 0 {
+		t.Fatalf("expected no System PAC queries/writes in global TUN, got query=%d ensure=%d", queryCalls, ensureCalls)
+	}
+
+	svc.mu.Lock()
+	svc.cfg.Components.VPNTun = false
+	svc.mu.Unlock()
+	if !svc.ensureBrowserPAC() || ensureCalls != 1 {
+		t.Fatalf("expected ensureBrowserPAC to activate System PAC when VPNTun=false, ensureCalls=%d", ensureCalls)
+	}
+
+	svc.mu.Lock()
+	svc.cfg.Components.VPNTun = true
+	svc.cfg.Mode = "smartdns"
+	svc.mu.Unlock()
+	if !svc.ensureBrowserPAC() || ensureCalls != 2 {
+		t.Fatalf("expected ensureBrowserPAC to activate System PAC in smartdns mode even if VPNTun=true, ensureCalls=%d", ensureCalls)
+	}
+}
+
+func TestSwitchNodeSmartDNSToRUBlockedTUNRestoresSystemPAC(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = "smartdns"
+	cfg.SmartDNSURL = "smartdns://1.1.1.1"
+	cfg.PACMode = "system"
+	cfg.Components.BrowserPAC = true
+	cfg.Components.YouTubePAC = true
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+
+	pacSrv := pac.NewServer(0, "127.0.0.1", cfg.ProxyPort, "tok", func() bool { return true }, pac.ControlHooks{})
+	pacSrv.SetCustomDomains(pac.CustomDomainsForConfig(true))
+
+	var restoreCalls int
+	svc := &Service{
+		dataDir:       t.TempDir(),
+		cfg:           cfg,
+		mgr:           engine.NewManager(),
+		pacSrv:        pacSrv,
+		logs:          NewLogBuffer("", 64),
+		failedNodes:   make(map[string]time.Time),
+		stopCh:        make(chan struct{}),
+		startEngineFn: func(happ.Endpoint, int, engine.VPNOptions) error { return nil },
+		restoreSystemPACFn: func(string, int) error {
+			restoreCalls++
+			return nil
+		},
+	}
+
+	vlessURL := "vless://11111111-2222-3333-4444-555555555555@ru-blocked-tun.example.com:443?security=tls"
+	if _, err := svc.switchNodeCtx(context.Background(), vlessURL, true); err != nil {
+		t.Fatalf("switchNodeCtx(smartdns -> RUBlocked TUN) failed: %v", err)
+	}
+	if restoreCalls != 1 {
+		t.Fatalf("expected RestoreSystemPAC when switching smartdns -> RUBlocked TUN, got %d calls", restoreCalls)
+	}
+
+	w := httptest.NewRecorder()
+	pacSrv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/proxy.pac", nil))
+	if strings.Contains(w.Body.String(), "youtube.com") {
+		t.Fatalf("expected YouTube PAC custom domains to be cleared in RUBlocked TUN, got:\n%s", w.Body.String())
+	}
+}
+
+func TestElevateVPNTarget(t *testing.T) {
+	const (
+		elevBin = `C:\Program Files\GravProxy\GravProxy.exe`
+		userExe = `C:\Users\tester\Downloads\GravProxy.exe`
+	)
+
+	cases := []struct {
+		name          string
+		selfExe       string
+		wantAutostart bool
+		elevBin       string
+		protected     map[string]bool
+		wantExe       string
+		wantArgs      []string
+	}{
+		{
+			name:          "protected Program Files copy exists (autostart on)",
+			selfExe:       userExe,
+			wantAutostart: true,
+			elevBin:       elevBin,
+			protected:     map[string]bool{elevBin: true},
+			wantExe:       elevBin,
+			wantArgs:      []string{"--tray", "--replace"},
+		},
+		{
+			name:          "protected Program Files copy exists (autostart off)",
+			selfExe:       userExe,
+			wantAutostart: false,
+			elevBin:       elevBin,
+			protected:     map[string]bool{elevBin: true},
+			wantExe:       elevBin,
+			wantArgs:      []string{"--tray", "--replace"},
+		},
+		{
+			name:          "selfExe is already protected",
+			selfExe:       `C:\Program Files\Custom\GravProxy.exe`,
+			wantAutostart: true,
+			elevBin:       elevBin,
+			protected:     map[string]bool{`C:\Program Files\Custom\GravProxy.exe`: true},
+			wantExe:       `C:\Program Files\Custom\GravProxy.exe`,
+			wantArgs:      []string{"--tray", "--replace"},
+		},
+		{
+			name:          "not installed in Program Files (autostart on)",
+			selfExe:       userExe,
+			wantAutostart: true,
+			elevBin:       elevBin,
+			protected:     map[string]bool{},
+			wantExe:       userExe,
+			wantArgs:      []string{"--setup-vpn"},
+		},
+		{
+			name:          "not installed in Program Files (autostart off)",
+			selfExe:       userExe,
+			wantAutostart: false,
+			elevBin:       elevBin,
+			protected:     map[string]bool{},
+			wantExe:       userExe,
+			wantArgs:      []string{"--setup-vpn", "--no-autostart"},
+		},
+		{
+			name:          "empty selfExe and no protected copy",
+			selfExe:       "   ",
+			wantAutostart: true,
+			elevBin:       elevBin,
+			protected:     map[string]bool{},
+			wantExe:       "",
+			wantArgs:      nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotExe, gotArgs := elevateVPNTarget(
+				tc.selfExe,
+				tc.wantAutostart,
+				func() string { return tc.elevBin },
+				func(p string) bool { return tc.protected[p] },
+			)
+			if gotExe != tc.wantExe || !slices.Equal(gotArgs, tc.wantArgs) {
+				t.Fatalf("elevateVPNTarget() = (%q, %v), want (%q, %v)", gotExe, gotArgs, tc.wantExe, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestRecoverProxyWakeFromSleepTUNWaitsForInternetAndRebindsWithoutBan(t *testing.T) {
+	ports, err := engine.ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA := "vless://11111111-2222-3333-4444-555555555555@wake-a.example.com:443?security=tls"
+	nodeB := "vless://11111111-2222-3333-4444-555555555555@wake-b.example.com:443?security=tls"
+	subPayload := fmt.Sprintf("%s#A\n%s#B\n", nodeA, nodeB)
+
+	cfg := config.Default()
+	cfg.Mode = "vless"
+	cfg.ProxyPort = ports[0]
+	cfg.EndpointURL = nodeA
+	cfg.SubscriptionURL = "https://sub.example.test/sub"
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+
+	logs := NewLogBuffer("", 64)
+	var internetChecks, proxyChecks, restartCount atomic.Int32
+	var restarted atomic.Bool
+	var restartedEp happ.Endpoint
+	var restartedVPN engine.VPNOptions
+
+	svc := &Service{
+		dataDir:                  t.TempDir(),
+		cfg:                      cfg,
+		mgr:                      engine.NewManager(),
+		logs:                     logs,
+		failedNodes:              make(map[string]time.Time),
+		stopCh:                   make(chan struct{}),
+		retryDelay:               5 * time.Millisecond,
+		postRestartDelay:         5 * time.Millisecond,
+		wakeInternetWaitInterval: 5 * time.Millisecond,
+		wakeInternetWaitAttempts: 6,
+		detectVPNFn:              func() string { return "" },
+		findHappFn:               func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+		isElevatedFn:             func() bool { return false },
+		activePhysIfaceFn:        func() string { return "Wi-Fi" },
+		defaultPhysIfaceFn:       func() string { return "Wi-Fi" },
+		tunActiveFn:              func() bool { return true },
+		fetchSubFn: func(context.Context, string) happ.SubscriptionResult {
+			return happ.SubscriptionResult{Nodes: happ.ExtractAllVless(subPayload)}
+		},
+		checkInternetFn: func(context.Context) bool {
+			return internetChecks.Add(1) >= 3
+		},
+		checkProxyFn: func(int) (bool, int, string) {
+			proxyChecks.Add(1)
+			if restarted.Load() {
+				return true, 38, "HTTP 204"
+			}
+			return false, 0, "no route to internet"
+		},
+	}
+	defer svc.mgr.Stop()
+
+	if err := svc.startProxyFromConfig(); err != nil {
+		t.Fatalf("startProxyFromConfig failed: %v", err)
+	}
+	svc.startEngineFn = func(ep happ.Endpoint, _ int, vpn engine.VPNOptions) error {
+		restartCount.Add(1)
+		restartedEp = ep
+		restartedVPN = vpn
+		restarted.Store(true)
+		return nil
+	}
+
+	svc.recoverProxy("Выход из сна")
+
+	if got := internetChecks.Load(); got != 3 {
+		t.Fatalf("expected 3 physical internet checks before recovery, got %d", got)
+	}
+	if got := proxyChecks.Load(); got != 2 {
+		t.Fatalf("expected 2 proxy checks (before and after TUN restart), got %d", got)
+	}
+	if got := restartCount.Load(); got != 1 {
+		t.Fatalf("expected 1 in-place TUN restart, got %d", got)
+	}
+	if restartedEp.Raw != nodeA || !restartedVPN.Enabled {
+		t.Fatalf("expected in-place TUN restart on %q with VPN enabled, got raw=%q vpn=%+v", nodeA, restartedEp.Raw, restartedVPN)
+	}
+	if failed := svc.activeFailedNodes(); len(failed) != 0 {
+		t.Fatalf("wake TUN recovery must not ban current node in failedNodes: %v", failed)
+	}
+	if svc.recoverFailures != 0 {
+		t.Fatalf("expected recoverFailures=0 after successful TUN wake recovery, got %d", svc.recoverFailures)
+	}
+	entries, _ := logs.Since(0)
+	foundOK := false
+	for _, e := range entries {
+		if e.Level == "OK" && strings.Contains(e.Msg, "TUN переподключён после восстановления сети") {
+			foundOK = true
+			break
+		}
+	}
+	if !foundOK {
+		t.Fatalf("expected OK wake TUN rebind log entry, got %+v", entries)
+	}
+}
+
+func TestRecoverProxyWakeFromSleepTUNOfflineAndStopAbortWithoutBan(t *testing.T) {
+	nodeA := "vless://11111111-2222-3333-4444-555555555555@wake-offline.example.com:443?security=tls"
+
+	t.Run("offline remains down", func(t *testing.T) {
+		ports, err := engine.ReserveLoopbackPorts(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.Mode = "vless"
+		cfg.ProxyPort = ports[0]
+		cfg.EndpointURL = nodeA
+		cfg.Components.VPNTun = true
+		cfg.VPNMode = engine.VPNModeRUBlocked
+
+		logs := NewLogBuffer("", 64)
+		var internetChecks, proxyChecks, restartCount atomic.Int32
+		svc := &Service{
+			dataDir:                  t.TempDir(),
+			cfg:                      cfg,
+			mgr:                      engine.NewManager(),
+			logs:                     logs,
+			failedNodes:              make(map[string]time.Time),
+			stopCh:                   make(chan struct{}),
+			postRestartDelay:         5 * time.Millisecond,
+			wakeInternetWaitInterval: 5 * time.Millisecond,
+			wakeInternetWaitAttempts: 3,
+			detectVPNFn:              func() string { return "" },
+			findHappFn:               func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+			isElevatedFn:             func() bool { return false },
+			activePhysIfaceFn:        func() string { return "Wi-Fi" },
+			defaultPhysIfaceFn:       func() string { return "Wi-Fi" },
+			tunActiveFn:              func() bool { return true },
+			checkInternetFn: func(context.Context) bool {
+				internetChecks.Add(1)
+				return false
+			},
+			checkProxyFn: func(int) (bool, int, string) {
+				proxyChecks.Add(1)
+				return false, 0, "offline"
+			},
+		}
+		defer svc.mgr.Stop()
+
+		if err := svc.startProxyFromConfig(); err != nil {
+			t.Fatalf("startProxyFromConfig failed: %v", err)
+		}
+		svc.startEngineFn = func(happ.Endpoint, int, engine.VPNOptions) error {
+			restartCount.Add(1)
+			return nil
+		}
+
+		svc.recoverProxy("Выход из сна")
+
+		if got := internetChecks.Load(); got != 3 {
+			t.Fatalf("expected 3 internet wait attempts, got %d", got)
+		}
+		if proxyChecks.Load() != 0 || restartCount.Load() != 0 {
+			t.Fatalf("expected no proxy checks or restarts while offline, got proxy=%d restarts=%d", proxyChecks.Load(), restartCount.Load())
+		}
+		if failed := svc.activeFailedNodes(); len(failed) != 0 {
+			t.Fatalf("offline wake must not ban current node: %v", failed)
+		}
+		if svc.recoverFailures != 0 {
+			t.Fatalf("offline wake must not increment recoverFailures, got %d", svc.recoverFailures)
+		}
+		entries, _ := logs.Since(0)
+		foundWarn := false
+		for _, e := range entries {
+			if e.Level == "WARN" && strings.Contains(e.Msg, "сеть ещё не восстановилась — повторю позже") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected WARN offline log entry, got %+v", entries)
+		}
+	})
+
+	t.Run("stopCh closes during wait", func(t *testing.T) {
+		ports, err := engine.ReserveLoopbackPorts(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.Mode = "vless"
+		cfg.ProxyPort = ports[0]
+		cfg.EndpointURL = nodeA
+		cfg.Components.VPNTun = true
+		cfg.VPNMode = engine.VPNModeRUBlocked
+
+		firstCheck := make(chan struct{}, 1)
+		var proxyChecks, restartCount atomic.Int32
+		svc := &Service{
+			dataDir:                  t.TempDir(),
+			cfg:                      cfg,
+			mgr:                      engine.NewManager(),
+			logs:                     NewLogBuffer("", 64),
+			failedNodes:              make(map[string]time.Time),
+			stopCh:                   make(chan struct{}),
+			postRestartDelay:         5 * time.Millisecond,
+			wakeInternetWaitInterval: 2 * time.Second,
+			wakeInternetWaitAttempts: 8,
+			detectVPNFn:              func() string { return "" },
+			findHappFn:               func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+			isElevatedFn:             func() bool { return false },
+			activePhysIfaceFn:        func() string { return "Wi-Fi" },
+			defaultPhysIfaceFn:       func() string { return "Wi-Fi" },
+			tunActiveFn:              func() bool { return true },
+			checkInternetFn: func(context.Context) bool {
+				select {
+				case firstCheck <- struct{}{}:
+				default:
+				}
+				return false
+			},
+			checkProxyFn: func(int) (bool, int, string) {
+				proxyChecks.Add(1)
+				return false, 0, "offline"
+			},
+		}
+		defer svc.mgr.Stop()
+
+		if err := svc.startProxyFromConfig(); err != nil {
+			t.Fatalf("startProxyFromConfig failed: %v", err)
+		}
+		svc.startEngineFn = func(happ.Endpoint, int, engine.VPNOptions) error {
+			restartCount.Add(1)
+			return nil
+		}
+
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			svc.recoverProxy("Выход из сна")
+		}()
+
+		<-firstCheck
+		svc.markStopping()
+
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatal("recoverProxy did not abort promptly when stopCh closed during wake wait")
+		}
+		if elapsed := time.Since(start); elapsed >= 1*time.Second {
+			t.Fatalf("expected immediate abort on stopCh close, took %v", elapsed)
+		}
+		if proxyChecks.Load() != 0 || restartCount.Load() != 0 {
+			t.Fatalf("expected no proxy checks or restarts after stop abort, got proxy=%d restarts=%d", proxyChecks.Load(), restartCount.Load())
+		}
+		if failed := svc.activeFailedNodes(); len(failed) != 0 {
+			t.Fatalf("stop abort must not ban current node: %v", failed)
+		}
+	})
+}
+
+func TestRecoverProxyWakeFromSleepTUNFailsOverWhenRestartFailsVerify(t *testing.T) {
+	ports, err := engine.ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA := "vless://11111111-2222-3333-4444-555555555555@wake-dead-a.example.com:443?security=tls"
+	nodeB := "vless://11111111-2222-3333-4444-555555555555@wake-good-b.example.com:443?security=tls"
+	subPayload := fmt.Sprintf("%s#A\n%s#B\n", nodeA, nodeB)
+
+	cfg := config.Default()
+	cfg.Mode = "vless"
+	cfg.ProxyPort = ports[0]
+	cfg.EndpointURL = nodeA
+	cfg.SubscriptionURL = "https://sub.example.test/sub"
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+
+	svc := &Service{
+		dataDir:                  t.TempDir(),
+		cfg:                      cfg,
+		mgr:                      engine.NewManager(),
+		logs:                     NewLogBuffer("", 64),
+		failedNodes:              make(map[string]time.Time),
+		stopCh:                   make(chan struct{}),
+		postRestartDelay:         5 * time.Millisecond,
+		wakeInternetWaitInterval: 5 * time.Millisecond,
+		wakeInternetWaitAttempts: 3,
+		detectVPNFn:              func() string { return "" },
+		findHappFn:               func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+		isElevatedFn:             func() bool { return false },
+		activePhysIfaceFn:        func() string { return "Wi-Fi" },
+		defaultPhysIfaceFn:       func() string { return "Wi-Fi" },
+		tunActiveFn:              func() bool { return true },
+		checkInternetFn:          func(context.Context) bool { return true },
+		checkProxyFn:             func(int) (bool, int, string) { return false, 0, "EOF" },
+		fetchSubFn: func(context.Context, string) happ.SubscriptionResult {
+			return happ.SubscriptionResult{Nodes: happ.ExtractAllVless(subPayload)}
+		},
+		probeVlessFn: func(_ context.Context, nodes []happ.Endpoint) ([]engine.VlessProbeResult, error) {
+			var out []engine.VlessProbeResult
+			for _, n := range nodes {
+				if n.Raw == nodeB {
+					out = append(out, engine.VlessProbeResult{Endpoint: n, Reachable: true, GoogleClean: true})
+				}
+			}
+			return out, nil
+		},
+	}
+	defer svc.mgr.Stop()
+
+	if err := svc.startProxyFromConfig(); err != nil {
+		t.Fatalf("startProxyFromConfig failed: %v", err)
+	}
+
+	var started []string
+	svc.startEngineFn = func(ep happ.Endpoint, _ int, _ engine.VPNOptions) error {
+		started = append(started, ep.Raw)
+		return nil
+	}
+
+	svc.recoverProxy("Выход из сна")
+
+	if len(started) != 2 || started[0] != nodeA || started[1] != nodeB {
+		t.Fatalf("expected in-place restart of %q followed by failover to %q, got %v", nodeA, nodeB, started)
+	}
+	if !svc.activeFailedNodes()[nodeA] {
+		t.Fatalf("expected failed nodeA to be banned only after in-place TUN restart failed verification")
+	}
+}
+
+func TestRecoverProxyScheduledTUNRestartsInPlaceBeforeBan(t *testing.T) {
+	ports, err := engine.ReserveLoopbackPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA := "vless://11111111-2222-3333-4444-555555555555@sched-tun-a.example.com:443?security=tls"
+	nodeB := "vless://11111111-2222-3333-4444-555555555555@sched-tun-b.example.com:443?security=tls"
+	subPayload := fmt.Sprintf("%s#A\n%s#B\n", nodeA, nodeB)
+
+	cfg := config.Default()
+	cfg.Mode = "vless"
+	cfg.ProxyPort = ports[0]
+	cfg.EndpointURL = nodeA
+	cfg.SubscriptionURL = "https://sub.example.test/sub"
+	cfg.Components.VPNTun = true
+	cfg.VPNMode = engine.VPNModeRUBlocked
+
+	var restarted atomic.Bool
+	var restartCount atomic.Int32
+	var restartedEp happ.Endpoint
+
+	svc := &Service{
+		dataDir:            t.TempDir(),
+		cfg:                cfg,
+		mgr:                engine.NewManager(),
+		logs:               NewLogBuffer("", 64),
+		failedNodes:        make(map[string]time.Time),
+		stopCh:             make(chan struct{}),
+		retryDelay:         5 * time.Millisecond,
+		postRestartDelay:   5 * time.Millisecond,
+		detectVPNFn:        func() string { return "" },
+		findHappFn:         func(...string) happ.HappDiscovery { return happ.HappDiscovery{} },
+		isElevatedFn:       func() bool { return false },
+		activePhysIfaceFn:  func() string { return "Wi-Fi" },
+		defaultPhysIfaceFn: func() string { return "Wi-Fi" },
+		tunActiveFn:        func() bool { return true },
+		checkInternetFn:    func(context.Context) bool { return true },
+		fetchSubFn: func(context.Context, string) happ.SubscriptionResult {
+			return happ.SubscriptionResult{Nodes: happ.ExtractAllVless(subPayload)}
+		},
+		checkProxyFn: func(int) (bool, int, string) {
+			if restarted.Load() {
+				return true, 45, "HTTP 204"
+			}
+			return false, 0, "no route to internet"
+		},
+	}
+	defer svc.mgr.Stop()
+
+	if err := svc.startProxyFromConfig(); err != nil {
+		t.Fatalf("startProxyFromConfig failed: %v", err)
+	}
+	svc.startEngineFn = func(ep happ.Endpoint, _ int, _ engine.VPNOptions) error {
+		restartCount.Add(1)
+		restartedEp = ep
+		restarted.Store(true)
+		return nil
+	}
+
+	svc.recoverProxy("Плановая проверка")
+
+	if got := restartCount.Load(); got != 1 {
+		t.Fatalf("expected 1 in-place TUN restart during scheduled check, got %d", got)
+	}
+	if restartedEp.Raw != nodeA {
+		t.Fatalf("expected restart on %q, got %q", nodeA, restartedEp.Raw)
+	}
+	if failed := svc.activeFailedNodes(); len(failed) != 0 {
+		t.Fatalf("scheduled TUN in-place recovery must not ban current node: %v", failed)
 	}
 }

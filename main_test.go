@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -16,6 +17,7 @@ import (
 	win "golang.org/x/sys/windows"
 
 	"github.com/qlfu/grav-proxy/internal/config"
+	"github.com/qlfu/grav-proxy/internal/patcher"
 )
 
 func TestCleanupOldUpdateFilesWithBracketsInPath(t *testing.T) {
@@ -419,4 +421,638 @@ func TestParseGUIArgsAndTrayArgs(t *testing.T) {
 	if got := trayArgs(true); !reflect.DeepEqual(got, []string{"--tray", "--replace"}) {
 		t.Fatalf("trayArgs(true) = %v, want [--tray --replace]", got)
 	}
+}
+
+func TestParseSetupVPNArgsRejectsUnknownFlagsAndPaths(t *testing.T) {
+	reg, err := parseSetupVPNArgs(nil)
+	if err != nil || !reg {
+		t.Fatalf("expected empty args -> registerAutostart=true, got reg=%v err=%v", reg, err)
+	}
+	reg, err = parseSetupVPNArgs([]string{"--no-autostart"})
+	if err != nil || reg {
+		t.Fatalf("expected --no-autostart -> registerAutostart=false, got reg=%v err=%v", reg, err)
+	}
+	reg, err = parseSetupVPNArgs([]string{" --NO-AUTOSTART "})
+	if err != nil || reg {
+		t.Fatalf("expected case-insensitive --NO-AUTOSTART -> registerAutostart=false, got reg=%v err=%v", reg, err)
+	}
+
+	rejected := [][]string{
+		{`C:\evil\payload.exe`},
+		{"--exe=C:\\evil.exe"},
+		{"--unknown"},
+		{"--no-autostart", `C:\evil\payload.exe`},
+		{""},
+	}
+	for _, args := range rejected {
+		if _, err := parseSetupVPNArgs(args); err == nil {
+			t.Fatalf("expected parseSetupVPNArgs(%v) to reject arbitrary flags/paths", args)
+		}
+	}
+}
+
+func TestRunSetupVPNWithExitCodes(t *testing.T) {
+	const (
+		selfExe = `C:\Users\Test\Downloads\GravProxy.exe`
+		elevExe = `C:\Program Files\GravProxy\GravProxy.exe`
+	)
+
+	t.Run("exit_0_ok_with_autostart", func(t *testing.T) {
+		var copiedFrom, autostartExe, startedExe string
+		var startedArgs []string
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:     func() bool { return true },
+			verifySameUser: func() error { return nil },
+			ensureElevatedBinaryCopy: func(src string) (string, error) {
+				copiedFrom = src
+				return elevExe, nil
+			},
+			setElevatedTrayAutostart: func(exe string) error {
+				autostartExe = exe
+				return nil
+			},
+			startTray: func(exe string, args ...string) error {
+				startedExe = exe
+				startedArgs = append([]string(nil), args...)
+				return nil
+			},
+		})
+		if code != setupVPNExitOK {
+			t.Fatalf("expected exit %d, got %d", setupVPNExitOK, code)
+		}
+		if copiedFrom != selfExe || autostartExe != elevExe || startedExe != elevExe {
+			t.Fatalf("unexpected paths: copiedFrom=%q autostartExe=%q startedExe=%q", copiedFrom, autostartExe, startedExe)
+		}
+		if !reflect.DeepEqual(startedArgs, []string{"--tray", "--replace"}) {
+			t.Fatalf("expected [--tray --replace], got %v", startedArgs)
+		}
+	})
+
+	t.Run("exit_0_ok_without_autostart", func(t *testing.T) {
+		autostartCalled := false
+		code := runSetupVPNWith(selfExe, false, setupVPNOps{
+			isElevated:               func() bool { return true },
+			verifySameUser:           func() error { return nil },
+			ensureElevatedBinaryCopy: func(string) (string, error) { return elevExe, nil },
+			setElevatedTrayAutostart: func(string) error {
+				autostartCalled = true
+				return errors.New("must not run")
+			},
+			startTray: func(string, ...string) error { return nil },
+		})
+		if code != setupVPNExitOK {
+			t.Fatalf("expected exit %d, got %d", setupVPNExitOK, code)
+		}
+		if autostartCalled {
+			t.Fatal("expected setElevatedTrayAutostart not to be called when registerAutostart=false")
+		}
+	})
+
+	t.Run("exit_10_autostart_warn_still_starts_tray", func(t *testing.T) {
+		trayStarted := false
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:               func() bool { return true },
+			verifySameUser:           func() error { return nil },
+			ensureElevatedBinaryCopy: func(string) (string, error) { return elevExe, nil },
+			setElevatedTrayAutostart: func(string) error { return errors.New("schtasks denied") },
+			startTray: func(string, ...string) error {
+				trayStarted = true
+				return nil
+			},
+		})
+		if code != setupVPNExitAutostartWarn {
+			t.Fatalf("expected exit %d, got %d", setupVPNExitAutostartWarn, code)
+		}
+		if !trayStarted {
+			t.Fatal("expected elevated tray to start despite Task Scheduler failure")
+		}
+	})
+
+	t.Run("exit_2_not_elevated", func(t *testing.T) {
+		copyCalled := false
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:               func() bool { return false },
+			verifySameUser:           func() error { return nil },
+			ensureElevatedBinaryCopy: func(string) (string, error) { copyCalled = true; return elevExe, nil },
+			setElevatedTrayAutostart: func(string) error { return nil },
+			startTray:                func(string, ...string) error { return nil },
+		})
+		if code != setupVPNExitNotElevated || copyCalled {
+			t.Fatalf("expected exit %d without copy, got code=%d copyCalled=%v", setupVPNExitNotElevated, code, copyCalled)
+		}
+	})
+
+	t.Run("exit_3_ots_mismatch", func(t *testing.T) {
+		copyCalled := false
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:               func() bool { return true },
+			verifySameUser:           func() error { return errors.New("OTS UAC mismatch") },
+			ensureElevatedBinaryCopy: func(string) (string, error) { copyCalled = true; return elevExe, nil },
+			setElevatedTrayAutostart: func(string) error { return nil },
+			startTray:                func(string, ...string) error { return nil },
+		})
+		if code != setupVPNExitOTSMismatch || copyCalled {
+			t.Fatalf("expected exit %d without copy, got code=%d copyCalled=%v", setupVPNExitOTSMismatch, code, copyCalled)
+		}
+	})
+
+	t.Run("exit_4_copy_failed", func(t *testing.T) {
+		trayCalled := false
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:               func() bool { return true },
+			verifySameUser:           func() error { return nil },
+			ensureElevatedBinaryCopy: func(string) (string, error) { return "", errors.New("copy denied") },
+			setElevatedTrayAutostart: func(string) error { return nil },
+			startTray:                func(string, ...string) error { trayCalled = true; return nil },
+		})
+		if code != setupVPNExitCopyFailed || trayCalled {
+			t.Fatalf("expected exit %d without starting tray, got code=%d trayCalled=%v", setupVPNExitCopyFailed, code, trayCalled)
+		}
+	})
+
+	t.Run("exit_5_tray_start_failed", func(t *testing.T) {
+		code := runSetupVPNWith(selfExe, true, setupVPNOps{
+			isElevated:               func() bool { return true },
+			verifySameUser:           func() error { return nil },
+			ensureElevatedBinaryCopy: func(string) (string, error) { return elevExe, nil },
+			setElevatedTrayAutostart: func(string) error { return errors.New("schtasks failed") },
+			startTray:                func(string, ...string) error { return errors.New("spawn failed") },
+		})
+		if code != setupVPNExitTrayStartFailed {
+			t.Fatalf("expected exit %d when tray start fails, got %d", setupVPNExitTrayStartFailed, code)
+		}
+	})
+}
+
+func TestRunElevatedVPNSetupWith(t *testing.T) {
+	dir := t.TempDir()
+	selfExe := filepath.Join(dir, "Downloads-GravProxy.exe")
+	elevBin := filepath.Join(dir, "ProgramFiles-GravProxy.exe")
+	if err := os.WriteFile(selfExe, []byte("binary-v2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(elevBin, []byte("binary-v2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("prefers_matching_program_files_binary", func(t *testing.T) {
+		var launchedExe string
+		var launchedArgs []string
+		up, code, err := runElevatedVPNSetupWith(selfExe, true, 10808, 0, elevatedVPNSetupOps{
+			elevatedBinPath:  func() string { return elevBin },
+			fileExists:       func(p string) bool { _, err := os.Stat(p); return err == nil },
+			isAdminProtected: func(p string) bool { return strings.EqualFold(filepath.Clean(p), filepath.Clean(elevBin)) },
+			filesMatch:       filesMatchSHA256,
+			launchElevatedWait: func(exe string, _ time.Duration, args ...string) (uint32, error) {
+				launchedExe = exe
+				launchedArgs = append([]string(nil), args...)
+				return setupVPNExitOK, nil
+			},
+			isLoopbackOpen: func(int, time.Duration) bool { return true },
+			readyTimeout:   200 * time.Millisecond,
+			pollInterval:   10 * time.Millisecond,
+		})
+		if err != nil || !up || code != setupVPNExitOK {
+			t.Fatalf("expected up=true code=0 err=nil, got up=%v code=%d err=%v", up, code, err)
+		}
+		if launchedExe != elevBin {
+			t.Fatalf("expected matching Program Files binary %q, got %q", elevBin, launchedExe)
+		}
+		if !reflect.DeepEqual(launchedArgs, []string{"--setup-vpn"}) {
+			t.Fatalf("expected [--setup-vpn], got %v", launchedArgs)
+		}
+	})
+
+	t.Run("falls_back_to_selfExe_when_outdated_or_missing_and_propagates_no_autostart", func(t *testing.T) {
+		if err := os.WriteFile(elevBin, []byte("old-binary-v1"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var launchedExe string
+		var launchedArgs []string
+		up, code, err := runElevatedVPNSetupWith(selfExe, false, 10808, 0, elevatedVPNSetupOps{
+			elevatedBinPath:  func() string { return elevBin },
+			fileExists:       func(p string) bool { _, err := os.Stat(p); return err == nil },
+			isAdminProtected: func(string) bool { return true },
+			filesMatch:       filesMatchSHA256,
+			launchElevatedWait: func(exe string, _ time.Duration, args ...string) (uint32, error) {
+				launchedExe = exe
+				launchedArgs = append([]string(nil), args...)
+				return setupVPNExitOK, nil
+			},
+			isLoopbackOpen: func(int, time.Duration) bool { return true },
+			readyTimeout:   200 * time.Millisecond,
+			pollInterval:   10 * time.Millisecond,
+		})
+		if err != nil || !up || code != setupVPNExitOK {
+			t.Fatalf("expected up=true code=0 err=nil, got up=%v code=%d err=%v", up, code, err)
+		}
+		if launchedExe != selfExe {
+			t.Fatalf("expected selfExe %q when Program Files copy is outdated, got %q", selfExe, launchedExe)
+		}
+		if !reflect.DeepEqual(launchedArgs, []string{"--setup-vpn", "--no-autostart"}) {
+			t.Fatalf("expected [--setup-vpn --no-autostart], got %v", launchedArgs)
+		}
+
+		missingBin := filepath.Join(dir, "missing.exe")
+		launchedExe = ""
+		up, _, err = runElevatedVPNSetupWith(selfExe, true, 10808, 0, elevatedVPNSetupOps{
+			elevatedBinPath:  func() string { return missingBin },
+			fileExists:       func(p string) bool { _, err := os.Stat(p); return err == nil },
+			isAdminProtected: func(string) bool { return true },
+			filesMatch:       func(string, string) bool { return true },
+			launchElevatedWait: func(exe string, _ time.Duration, _ ...string) (uint32, error) {
+				launchedExe = exe
+				return setupVPNExitOK, nil
+			},
+			isLoopbackOpen: func(int, time.Duration) bool { return true },
+			readyTimeout:   200 * time.Millisecond,
+			pollInterval:   10 * time.Millisecond,
+		})
+		if err != nil || !up || launchedExe != selfExe {
+			t.Fatalf("expected selfExe when elevBin missing, got up=%v exe=%q err=%v", up, launchedExe, err)
+		}
+	})
+
+	t.Run("propagates_uac_cancelled_error", func(t *testing.T) {
+		up, code, err := runElevatedVPNSetupWith(selfExe, true, 10808, 0, elevatedVPNSetupOps{
+			elevatedBinPath:  func() string { return "" },
+			isAdminProtected: func(string) bool { return false },
+			filesMatch:       func(string, string) bool { return false },
+			launchElevatedWait: func(string, time.Duration, ...string) (uint32, error) {
+				return 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, win.ERROR_CANCELLED)
+			},
+			isLoopbackOpen: func(int, time.Duration) bool { return false },
+		})
+		if up || code != 0 || !patcher.IsUACCancelled(err) {
+			t.Fatalf("expected ErrUACCancelled propagation, got up=%v code=%d err=%v", up, code, err)
+		}
+	})
+
+	t.Run("exit_10_autostart_warn_succeeds_when_proxy_opens", func(t *testing.T) {
+		up, code, err := runElevatedVPNSetupWith(selfExe, true, 10808, 0, elevatedVPNSetupOps{
+			elevatedBinPath:  func() string { return "" },
+			isAdminProtected: func(string) bool { return false },
+			filesMatch:       func(string, string) bool { return false },
+			launchElevatedWait: func(string, time.Duration, ...string) (uint32, error) {
+				return setupVPNExitAutostartWarn, nil
+			},
+			isLoopbackOpen: func(int, time.Duration) bool { return true },
+			readyTimeout:   200 * time.Millisecond,
+			pollInterval:   10 * time.Millisecond,
+		})
+		if err != nil || !up || code != setupVPNExitAutostartWarn {
+			t.Fatalf("expected up=true code=10 err=nil, got up=%v code=%d err=%v", up, code, err)
+		}
+	})
+
+	t.Run("fails_on_exit_codes_2_3_4_5", func(t *testing.T) {
+		for _, tc := range []struct {
+			code uint32
+			want string
+		}{
+			{setupVPNExitNotElevated, "права администратора"},
+			{setupVPNExitOTSMismatch, "OTS UAC"},
+			{setupVPNExitCopyFailed, "Program Files"},
+			{setupVPNExitTrayStartFailed, "службу трея"},
+		} {
+			up, gotCode, err := runElevatedVPNSetupWith(selfExe, true, 10808, 0, elevatedVPNSetupOps{
+				elevatedBinPath:  func() string { return "" },
+				isAdminProtected: func(string) bool { return false },
+				filesMatch:       func(string, string) bool { return false },
+				launchElevatedWait: func(string, time.Duration, ...string) (uint32, error) {
+					return tc.code, nil
+				},
+				isLoopbackOpen: func(int, time.Duration) bool { return true },
+			})
+			if up || gotCode != tc.code || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("exit code %d: got up=%v code=%d err=%v (want substring %q)", tc.code, up, gotCode, err, tc.want)
+			}
+		}
+	})
+}
+
+func TestParseCleanupElevatedArgsRejectsExtraArgs(t *testing.T) {
+	if err := parseCleanupElevatedArgs(nil); err != nil {
+		t.Fatalf("expected nil args to succeed, got %v", err)
+	}
+	if err := parseCleanupElevatedArgs([]string{}); err != nil {
+		t.Fatalf("expected empty args to succeed, got %v", err)
+	}
+	rejected := [][]string{
+		{"--force"},
+		{"--no-autostart"},
+		{`C:\evil\dir`},
+		{""},
+		{"--a", "--b"},
+	}
+	for _, args := range rejected {
+		if err := parseCleanupElevatedArgs(args); err == nil {
+			t.Fatalf("expected parseCleanupElevatedArgs(%v) to reject extra arguments", args)
+		}
+	}
+}
+
+func TestRunCleanupElevatedWithExitCodesAndAllSteps(t *testing.T) {
+	noSleep := func(time.Duration) {}
+
+	t.Run("exit_0_ok_stops_tray_cleans_task_pac_and_removes_elev_dir", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		subDir := filepath.Join(elevDir, ".staging")
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(elevDir, "GravProxy.exe"), []byte("MZ"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "tmp.bin"), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+
+		stopCalled, taskCalled, pacCalled, sleepCalls := false, false, false, 0
+		code := runCleanupElevatedWith(selfExe, cleanupElevatedOps{
+			isElevated:     func() bool { return true },
+			verifySameUser: func() error { return nil },
+			stopElevatedTray: func() int {
+				stopCalled = true
+				return 1
+			},
+			removeElevatedAutostart: func() error {
+				taskCalled = true
+				return nil
+			},
+			cleanupProgramDataPAC: func() (int, error) {
+				pacCalled = true
+				return 2, nil
+			},
+			elevatedInstallDir: func() string { return elevDir },
+			removeAll:          os.RemoveAll,
+			sleep:              func(time.Duration) { sleepCalls++ },
+		})
+		if code != cleanupElevExitOK {
+			t.Fatalf("expected exit %d, got %d", cleanupElevExitOK, code)
+		}
+		if !stopCalled || !taskCalled || !pacCalled || sleepCalls != 1 {
+			t.Fatalf("expected all steps + post-stop wait to run, got stop=%v task=%v pac=%v sleepCalls=%d", stopCalled, taskCalled, pacCalled, sleepCalls)
+		}
+		if _, err := os.Stat(elevDir); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", elevDir, err)
+		}
+	})
+
+	t.Run("exit_0_self_inside_elev_dir_removes_siblings_and_schedules_self_cleanup", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		subDir := filepath.Join(elevDir, ".staging")
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		selfExe := filepath.Join(elevDir, "GravProxy.exe")
+		sibling := filepath.Join(elevDir, "old.tmp")
+		if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sibling, []byte("old"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotTemp, gotExe, gotDir string
+		var gotPending bool
+		code := runCleanupElevatedWith(selfExe, cleanupElevatedOps{
+			isElevated:              func() bool { return true },
+			verifySameUser:          func() error { return nil },
+			stopElevatedTray:        func() int { return 0 },
+			removeElevatedAutostart: func() error { return nil },
+			cleanupProgramDataPAC:   func() (int, error) { return 0, nil },
+			elevatedInstallDir:      func() string { return elevDir },
+			removeAll:               os.RemoveAll,
+			scheduleSelfCleanup: func(cleanupTempExe, exe, dir string, pending bool) {
+				gotTemp, gotExe, gotDir, gotPending = cleanupTempExe, exe, dir, pending
+			},
+			sleep: noSleep,
+		})
+		if code != cleanupElevExitOK {
+			t.Fatalf("expected exit %d, got %d", cleanupElevExitOK, code)
+		}
+		if _, err := os.Stat(sibling); !os.IsNotExist(err) {
+			t.Fatalf("expected sibling file %s removed", sibling)
+		}
+		if _, err := os.Stat(subDir); !os.IsNotExist(err) {
+			t.Fatalf("expected sibling dir %s removed", subDir)
+		}
+		if _, err := os.Stat(selfExe); err != nil {
+			t.Fatalf("expected running selfExe %s to remain for deferred cleanup: %v", selfExe, err)
+		}
+		if gotTemp != "" || gotExe != selfExe || gotDir != elevDir || !gotPending {
+			t.Fatalf("unexpected scheduleSelfCleanup args: temp=%q exe=%q dir=%q pending=%v", gotTemp, gotExe, gotDir, gotPending)
+		}
+	})
+
+	t.Run("exit_2_not_elevated_runs_nothing", func(t *testing.T) {
+		ran := false
+		code := runCleanupElevatedWith(`C:\Users\Test\GravProxy.exe`, cleanupElevatedOps{
+			isElevated:              func() bool { return false },
+			verifySameUser:          func() error { ran = true; return nil },
+			stopElevatedTray:        func() int { ran = true; return 0 },
+			removeElevatedAutostart: func() error { ran = true; return nil },
+			cleanupProgramDataPAC:   func() (int, error) { ran = true; return 0, nil },
+			elevatedInstallDir:      func() string { ran = true; return "" },
+			sleep:                   noSleep,
+		})
+		if code != cleanupElevExitNotElevated || ran {
+			t.Fatalf("expected exit %d without running cleanup, got code=%d ran=%v", cleanupElevExitNotElevated, code, ran)
+		}
+	})
+
+	t.Run("exit_3_ots_mismatch_runs_nothing", func(t *testing.T) {
+		ran := false
+		code := runCleanupElevatedWith(`C:\Users\Test\GravProxy.exe`, cleanupElevatedOps{
+			isElevated:              func() bool { return true },
+			verifySameUser:          func() error { return errors.New("OTS UAC mismatch") },
+			stopElevatedTray:        func() int { ran = true; return 0 },
+			removeElevatedAutostart: func() error { ran = true; return nil },
+			cleanupProgramDataPAC:   func() (int, error) { ran = true; return 0, nil },
+			elevatedInstallDir:      func() string { ran = true; return "" },
+			sleep:                   noSleep,
+		})
+		if code != cleanupElevExitOTSMismatch || ran {
+			t.Fatalf("expected exit %d without running cleanup, got code=%d ran=%v", cleanupElevExitOTSMismatch, code, ran)
+		}
+	})
+
+	t.Run("exit_4_task_failure_still_cleans_pac_and_dir", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		pacCalled := false
+		code := runCleanupElevatedWith(filepath.Join(t.TempDir(), "GravProxy.exe"), cleanupElevatedOps{
+			isElevated:              func() bool { return true },
+			verifySameUser:          func() error { return nil },
+			stopElevatedTray:        func() int { return 0 },
+			removeElevatedAutostart: func() error { return errors.New("schtasks denied") },
+			cleanupProgramDataPAC: func() (int, error) {
+				pacCalled = true
+				return 1, nil
+			},
+			elevatedInstallDir: func() string { return elevDir },
+			removeAll:          os.RemoveAll,
+			sleep:              noSleep,
+		})
+		if code != cleanupElevExitFailed {
+			t.Fatalf("expected exit %d, got %d", cleanupElevExitFailed, code)
+		}
+		if !pacCalled {
+			t.Fatal("expected cleanupProgramDataPAC to run despite autostart removal failure")
+		}
+		if _, err := os.Stat(elevDir); !os.IsNotExist(err) {
+			t.Fatalf("expected elevDir %s to be deleted despite autostart removal failure", elevDir)
+		}
+	})
+
+	t.Run("exit_4_pac_failure_still_removes_dir", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		taskCalled := false
+		code := runCleanupElevatedWith(filepath.Join(t.TempDir(), "GravProxy.exe"), cleanupElevatedOps{
+			isElevated:       func() bool { return true },
+			verifySameUser:   func() error { return nil },
+			stopElevatedTray: func() int { return 0 },
+			removeElevatedAutostart: func() error {
+				taskCalled = true
+				return nil
+			},
+			cleanupProgramDataPAC: func() (int, error) { return 0, errors.New("shortcut locked") },
+			elevatedInstallDir:    func() string { return elevDir },
+			removeAll:             os.RemoveAll,
+			sleep:                 noSleep,
+		})
+		if code != cleanupElevExitFailed {
+			t.Fatalf("expected exit %d, got %d", cleanupElevExitFailed, code)
+		}
+		if !taskCalled {
+			t.Fatal("expected autostart removal to run")
+		}
+		if _, err := os.Stat(elevDir); !os.IsNotExist(err) {
+			t.Fatalf("expected elevDir %s to be deleted despite PAC shortcut failure", elevDir)
+		}
+	})
+
+	t.Run("exit_4_dir_remove_failure_retries_5_times", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		rmAttempts, sleepCalls := 0, 0
+		code := runCleanupElevatedWith(filepath.Join(t.TempDir(), "GravProxy.exe"), cleanupElevatedOps{
+			isElevated:              func() bool { return true },
+			verifySameUser:          func() error { return nil },
+			stopElevatedTray:        func() int { return 0 },
+			removeElevatedAutostart: func() error { return nil },
+			cleanupProgramDataPAC:   func() (int, error) { return 0, nil },
+			elevatedInstallDir:      func() string { return elevDir },
+			removeAll: func(string) error {
+				rmAttempts++
+				return errors.New("file locked")
+			},
+			sleep: func(time.Duration) { sleepCalls++ },
+		})
+		if code != cleanupElevExitFailed {
+			t.Fatalf("expected exit %d, got %d", cleanupElevExitFailed, code)
+		}
+		if rmAttempts != 5 || sleepCalls != 4 {
+			t.Fatalf("expected 5 removeAll attempts with 4 sleeps, got attempts=%d sleeps=%d", rmAttempts, sleepCalls)
+		}
+	})
+}
+
+func TestRunElevatedUninstallCleanupWith(t *testing.T) {
+	elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+	if err := os.MkdirAll(elevDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	elevBin := filepath.Join(elevDir, "GravProxy.exe")
+	if err := os.WriteFile(elevBin, []byte("MZ"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	selfOutside := filepath.Join(t.TempDir(), "GravProxy.exe")
+
+	t.Run("prefers_selfExe_outside_program_files_over_elevated_copy", func(t *testing.T) {
+		var launchedExe string
+		var launchedArgs []string
+		code, err := runElevatedUninstallCleanupWith(selfOutside, elevatedUninstallCleanupOps{
+			elevatedInstallDir: func() string { return elevDir },
+			elevatedBinPath:    func() string { return elevBin },
+			fileExists:         func(p string) bool { _, err := os.Stat(p); return err == nil },
+			launchElevatedWait: func(exe string, _ time.Duration, args ...string) (uint32, error) {
+				launchedExe = exe
+				launchedArgs = append([]string(nil), args...)
+				return cleanupElevExitOK, nil
+			},
+		})
+		if err != nil || code != cleanupElevExitOK {
+			t.Fatalf("expected code=0 err=nil, got code=%d err=%v", code, err)
+		}
+		if launchedExe != selfOutside {
+			t.Fatalf("expected selfExe outside Program Files %q, got %q", selfOutside, launchedExe)
+		}
+		if !reflect.DeepEqual(launchedArgs, []string{"--cleanup-elevated"}) {
+			t.Fatalf("expected [--cleanup-elevated], got %v", launchedArgs)
+		}
+	})
+
+	t.Run("uses_elevated_binary_when_selfExe_empty_or_inside_elev_dir", func(t *testing.T) {
+		for _, selfIn := range []string{"", elevBin, filepath.Join(elevDir, "copy.exe")} {
+			var launchedExe string
+			code, err := runElevatedUninstallCleanupWith(selfIn, elevatedUninstallCleanupOps{
+				elevatedInstallDir: func() string { return elevDir },
+				elevatedBinPath:    func() string { return elevBin },
+				fileExists:         func(p string) bool { _, err := os.Stat(p); return err == nil },
+				launchElevatedWait: func(exe string, _ time.Duration, _ ...string) (uint32, error) {
+					launchedExe = exe
+					return cleanupElevExitOK, nil
+				},
+			})
+			if err != nil || code != cleanupElevExitOK {
+				t.Fatalf("selfIn=%q: expected ok, got code=%d err=%v", selfIn, code, err)
+			}
+			if launchedExe != elevBin {
+				t.Fatalf("selfIn=%q: expected elevated binary %q, got %q", selfIn, elevBin, launchedExe)
+			}
+		}
+	})
+
+	t.Run("propagates_uac_cancelled_and_formats_exit_codes", func(t *testing.T) {
+		code, err := runElevatedUninstallCleanupWith(selfOutside, elevatedUninstallCleanupOps{
+			elevatedInstallDir: func() string { return elevDir },
+			elevatedBinPath:    func() string { return elevBin },
+			launchElevatedWait: func(string, time.Duration, ...string) (uint32, error) {
+				return 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, win.ERROR_CANCELLED)
+			},
+		})
+		if code != 0 || !patcher.IsUACCancelled(err) {
+			t.Fatalf("expected ErrUACCancelled propagation, got code=%d err=%v", code, err)
+		}
+
+		for _, tc := range []struct {
+			code uint32
+			want string
+		}{
+			{cleanupElevExitNotElevated, "права администратора"},
+			{cleanupElevExitOTSMismatch, "OTS UAC"},
+			{cleanupElevExitFailed, "защищённые системные элементы"},
+		} {
+			gotCode, err := runElevatedUninstallCleanupWith(selfOutside, elevatedUninstallCleanupOps{
+				elevatedInstallDir: func() string { return elevDir },
+				elevatedBinPath:    func() string { return elevBin },
+				launchElevatedWait: func(string, time.Duration, ...string) (uint32, error) {
+					return tc.code, nil
+				},
+			})
+			if gotCode != tc.code || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("exit code %d: got code=%d err=%v (want %q)", tc.code, gotCode, err, tc.want)
+			}
+		}
+	})
 }

@@ -478,6 +478,11 @@ func ParseSingBoxOptions(cfgJSON []byte) (context.Context, option.Options, error
 	if err := opts.UnmarshalJSONContext(ctx, cfgJSON); err != nil {
 		return nil, opts, err
 	}
+	// sing-box marks LogOptions.DisableColor as json:"-", so disable ANSI output after unmarshaling.
+	if opts.Log == nil {
+		opts.Log = &option.LogOptions{}
+	}
+	opts.Log.DisableColor = true
 	return ctx, opts, nil
 }
 
@@ -508,7 +513,18 @@ func (m *Manager) SetLogSink(fn func(level, msg string)) {
 	m.mu.Unlock()
 }
 
-var logConnPrefixRe = regexp.MustCompile(`^\[\d+(?:\s+[^\]]+)?\]\s*`)
+var (
+	ansiCSIRe        = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+	logLevelPrefixRe = regexp.MustCompile(`^(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\[\d+\]\s*`)
+	logConnPrefixRe  = regexp.MustCompile(`^\[\d+(?:\s+[^\]]+)?\]\s*`)
+)
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return ansiCSIRe.ReplaceAllString(s, "")
+}
 
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
@@ -525,7 +541,9 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 func normalizeLogThrottleKey(msg string) string {
-	k := strings.TrimSpace(logConnPrefixRe.ReplaceAllString(strings.TrimSpace(msg), ""))
+	k := strings.TrimSpace(stripANSI(msg))
+	k = strings.TrimSpace(logLevelPrefixRe.ReplaceAllString(k, ""))
+	k = strings.TrimSpace(logConnPrefixRe.ReplaceAllString(k, ""))
 	return strings.ToLower(k)
 }
 
@@ -544,7 +562,8 @@ func (w *singBoxLogAdapter) WriteMessage(level sblog.Level, message string) {
 	if w.sink == nil || level > sblog.LevelWarn {
 		return
 	}
-	msg := strings.TrimSpace(message)
+	// sing-box's platformFormatter leaves DisableColors=false, so strip ANSI before filtering and forwarding.
+	msg := strings.TrimSpace(stripANSI(message))
 	if msg == "" {
 		return
 	}

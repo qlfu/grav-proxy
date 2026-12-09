@@ -31,6 +31,12 @@ func TestGeneratePACScriptIsolation(t *testing.T) {
 		"api.anthropic.com",
 		"v0.app",
 		"opencode.ai",
+		"muse.ai",
+		"meta.ai",
+		"api.meta.ai",
+		"meta.com",
+		"llama.com",
+		"api.llama.com",
 		"github.com",
 		"api.github.com",
 		"githubusercontent.com",
@@ -302,7 +308,7 @@ func TestYouTubePACOptInDomains(t *testing.T) {
 		t.Fatalf("expected no custom domains when YouTube PAC disabled, got %v", got)
 	}
 	base := GeneratePACScript("127.0.0.1", 28080, CustomDomainsForConfig(false), true)
-	for _, host := range []string{"youtube.com", "googlevideo.com", "ytimg.com"} {
+	for _, host := range []string{"youtube.com", "googlevideo.com", "ytimg.com", "drive.google.com", "c.drive.google.com"} {
 		if strings.Contains(base, host) {
 			t.Fatalf("default PAC script must not include YouTube host %s", host)
 		}

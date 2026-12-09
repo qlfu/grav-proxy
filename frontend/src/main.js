@@ -1,25 +1,32 @@
 import {
   classifyConnectivityResult,
+  deriveNetMode,
   describeSourceItem,
   hasRemoteSource,
   isDirectEndpointInput,
   isMultiNodeSource,
+  resolveNetModeRequest,
   splitSources
 } from './sources.js';
 
 const app = () => window.go && window.go.main && window.go.main.App;
 const rt = () => window.runtime;
 
+const NET_MODE_DESC = {
+  off: 'Браузеры и Windows не изменяются — работают только патчи AI-приложений',
+  pac: 'Локальный PAC без прав админа (AI-сервисы и GitHub в браузере, без конфликта с внешним VPN)',
+  vpn: 'Виртуальный адаптер Wintun для всех приложений (браузеры, YouTube, Discord, игры) · права UAC запросятся автоматически'
+};
+
 const state = {
   mode: 'vless',
   theme: 'auto',
   sdUrl: 'smartdns://auto',
+  netMode: 'pac',
+  savedNonVpnNetMode: 'pac',
   pacMode: 'browser',
   pacPort: 28081,
   vpnMode: 'ru-blocked',
-  pacLockedByGlobalVpn: false,
-  savedPacBeforeGlobal: true,
-  savedYtBeforeGlobal: false,
   isAdmin: false,
   claudeScheme: 'bearer',
   busy: false,
@@ -98,14 +105,12 @@ function setBusy(v) {
     const el = $(id);
     if (el) el.disabled = v;
   });
-  document.querySelectorAll('[data-mode], [data-sd-url], [data-vpn-mode]').forEach((b) => {
+  document.querySelectorAll('[data-mode], [data-sd-url], [data-net-mode], [data-pac-mode], [data-vpn-mode]').forEach((b) => {
     b.disabled = v;
   });
   const uninstallBtn = $('btn-uninstall');
   if (uninstallBtn) uninstallBtn.disabled = v || !state.installed;
-  updateYouTubePacState();
-  updateVpnTunState();
-  syncGlobalVpnPacState();
+  updateNetRoutingUI();
 }
 
 function onSystemThemeChange() {
@@ -255,127 +260,139 @@ function selectExecTab(name) {
   $('panel-log').classList.toggle('hidden', isSteps);
 }
 
-function setPacMode(mode) {
-  state.pacMode = mode === 'system' ? 'system' : 'browser';
-  document.querySelectorAll('[data-pac-mode]').forEach((b) => b.classList.toggle('active', b.dataset.pacMode === state.pacMode));
-}
-
-function setVpnMode(mode) {
-  state.vpnMode = mode === 'global' ? 'global' : 'ru-blocked';
-  document.querySelectorAll('[data-vpn-mode]').forEach((b) => b.classList.toggle('active', b.dataset.vpnMode === state.vpnMode));
-  updateComponentCounter();
-}
-
-function loadSavedPacPrefs() {
+function loadSavedNetPrefs() {
   try {
-    const raw = localStorage.getItem('gravproxy.pacPrefs');
+    const raw = localStorage.getItem('gravproxy.netPrefs');
     if (!raw) return null;
     const obj = JSON.parse(raw);
     if (obj && typeof obj === 'object') {
-      return { pac: obj.pac !== false, yt: !!obj.yt };
+      return {
+        pacMode: obj.pacMode === 'system' ? 'system' : 'browser',
+        youtubePac: !!obj.youtubePac,
+        nonVpnNetMode: obj.nonVpnNetMode === 'off' ? 'off' : 'pac'
+      };
     }
   } catch {}
   return null;
 }
 
-function persistPacPrefs(pac, yt) {
+function persistNetPrefs() {
+  if (!state.initialized) return;
   try {
-    localStorage.setItem('gravproxy.pacPrefs', JSON.stringify({ pac: !!pac, yt: !!yt }));
+    const ytChk = $('chk-youtube-pac');
+    localStorage.setItem('gravproxy.netPrefs', JSON.stringify({
+      pacMode: state.pacMode,
+      youtubePac: !!(ytChk && ytChk.checked),
+      nonVpnNetMode: state.savedNonVpnNetMode === 'off' ? 'off' : 'pac'
+    }));
   } catch {}
 }
 
-function isBrowserPacCoveredByGlobalVpn() {
-  return state.mode !== 'smartdns' && $('chk-vpn-tun').checked && state.vpnMode === 'global';
+function getResolvedNetState() {
+  const ytChk = $('chk-youtube-pac');
+  return resolveNetModeRequest({
+    netMode: state.netMode,
+    mode: state.mode,
+    pacMode: state.pacMode,
+    youtubePac: ytChk ? ytChk.checked : false,
+    vpnMode: state.vpnMode,
+    savedNonVpnMode: state.savedNonVpnNetMode
+  });
 }
 
-function syncGlobalVpnPacState() {
-  const pacChk = $('chk-pac');
-  const ytChk = $('chk-youtube-pac');
-  const pacLbl = $('lbl-browser-pac');
-  const pacDesc = $('txt-browser-pac-desc');
-  const pacPanel = $('panel-pac-mode');
-  if (!pacChk || !ytChk) return;
-
-  const covered = isBrowserPacCoveredByGlobalVpn();
-  if (state.initialized) {
-    if (covered && !state.pacLockedByGlobalVpn) {
-      state.savedPacBeforeGlobal = pacChk.checked;
-      state.savedYtBeforeGlobal = ytChk.checked;
-      persistPacPrefs(pacChk.checked, ytChk.checked);
-      state.pacLockedByGlobalVpn = true;
-      pacChk.checked = false;
-      ytChk.checked = false;
-    } else if (!covered && state.pacLockedByGlobalVpn) {
-      state.pacLockedByGlobalVpn = false;
-      pacChk.checked = state.savedPacBeforeGlobal;
-      ytChk.checked = state.savedPacBeforeGlobal ? state.savedYtBeforeGlobal : false;
-    } else if (!covered) {
-      state.savedPacBeforeGlobal = pacChk.checked;
-      state.savedYtBeforeGlobal = ytChk.checked;
-      persistPacPrefs(pacChk.checked, ytChk.checked);
-    }
+function setNetMode(mode) {
+  const next = mode === 'vpn' || mode === 'pac' || mode === 'off' ? mode : 'off';
+  if (next === 'vpn' && state.mode === 'smartdns') return;
+  state.netMode = next;
+  if (next === 'pac' || next === 'off') {
+    state.savedNonVpnNetMode = next;
   }
+  persistNetPrefs();
+  updateComponentCounter();
+}
 
-  pacChk.disabled = covered || state.busy;
-  if (pacLbl) pacLbl.classList.toggle('disabled', covered);
+function setPacMode(mode) {
+  state.pacMode = mode === 'system' ? 'system' : 'browser';
+  persistNetPrefs();
+  updateNetRoutingUI();
+}
+
+function setVpnMode(mode) {
+  state.vpnMode = mode === 'global' ? 'global' : 'ru-blocked';
+  updateNetRoutingUI();
+}
+
+function updateNetRoutingUI() {
+  const isSmartDns = state.mode === 'smartdns';
+  const resolved = getResolvedNetState();
+  const eff = resolved.effectiveNetMode;
+
+  document.querySelectorAll('[data-net-mode]').forEach((b) => {
+    const m = b.dataset.netMode;
+    const isActive = m === eff;
+    const isVpnBlocked = m === 'vpn' && isSmartDns;
+    b.classList.toggle('active', isActive);
+    b.setAttribute('aria-pressed', String(isActive));
+    b.disabled = state.busy || isVpnBlocked;
+    if (m === 'vpn') {
+      b.title = isVpnBlocked
+        ? 'Недоступно в режиме SmartDNS — переключитесь на VLESS / Happ / Blook'
+        : NET_MODE_DESC.vpn;
+    }
+  });
+
+  const desc = $('txt-net-mode-desc');
+  if (desc) desc.textContent = NET_MODE_DESC[eff] || NET_MODE_DESC.off;
+
+  const pacPanel = $('panel-net-pac');
   if (pacPanel) {
-    pacPanel.classList.toggle('hidden', covered || !pacChk.checked);
+    pacPanel.classList.toggle('hidden', eff !== 'pac');
     pacPanel.querySelectorAll('[data-pac-mode]').forEach((b) => {
-      b.disabled = covered || state.busy;
+      const isActive = b.dataset.pacMode === state.pacMode;
+      b.classList.toggle('active', isActive);
+      b.setAttribute('aria-pressed', String(isActive));
+      b.disabled = state.busy;
     });
   }
-  if (pacDesc) {
-    pacDesc.textContent = covered
-      ? 'Не требуется в режиме «Весь мир (кроме РФ)» — браузеры и YouTube уже идут через TUN VPN'
-      : 'Локальный PAC-маршрут для AI-сервисов и GitHub (Chrome, Edge, Gemini)';
-  }
-}
 
-function updateVpnTunState() {
-  const chk = $('chk-vpn-tun');
-  const lbl = $('lbl-vpn-tun');
-  const desc = $('txt-vpn-tun-desc');
-  const panel = $('panel-vpn-mode');
-  if (!chk || !lbl || !panel) return;
-  const blocked = state.mode === 'smartdns';
-  chk.disabled = blocked || state.busy;
-  lbl.classList.toggle('disabled', blocked);
-  panel.classList.toggle('hidden', blocked || !chk.checked);
-  if (desc) {
-    desc.textContent = blocked
-      ? 'Недоступно в режиме SmartDNS — переключитесь на VLESS / Happ / Blook'
-      : 'Виртуальный сетевой адаптер Wintun для всех приложений (Discord, игры, браузеры) по спискам Re-filter и itdog · требует UAC';
-  }
-}
-
-function updateYouTubePacState() {
-  const chk = $('chk-youtube-pac');
-  const lbl = $('lbl-youtube-pac');
-  const txt = $('txt-youtube-pac-label');
-  if (!chk || !lbl) return;
-  const covered = isBrowserPacCoveredByGlobalVpn();
-  const blocked = covered || state.mode === 'smartdns' || !$('chk-pac').checked;
-  chk.disabled = blocked || state.busy;
-  lbl.classList.toggle('disabled', blocked);
-  if (txt) {
-    if (covered) {
-      txt.textContent = 'YouTube в браузере (уже через TUN VPN)';
-    } else if (state.mode === 'smartdns') {
-      txt.textContent = 'YouTube в браузере (недоступно в SmartDNS)';
-    } else {
-      txt.textContent = 'YouTube в браузере (только VLESS / прокси)';
+  const ytChk = $('chk-youtube-pac');
+  const ytLbl = $('lbl-youtube-pac');
+  const ytTxt = $('txt-youtube-pac-label');
+  if (ytChk && ytLbl) {
+    const ytBlocked = isSmartDns;
+    ytChk.disabled = ytBlocked || state.busy;
+    ytLbl.classList.toggle('disabled', ytBlocked);
+    if (ytTxt) {
+      ytTxt.textContent = ytBlocked
+        ? 'YouTube (недоступно в SmartDNS)'
+        : 'YouTube в браузере';
     }
+  }
+
+  const vpnPanel = $('panel-net-vpn');
+  if (vpnPanel) {
+    vpnPanel.classList.toggle('hidden', eff !== 'vpn' || isSmartDns);
+    vpnPanel.querySelectorAll('[data-vpn-mode]').forEach((b) => {
+      const isActive = b.dataset.vpnMode === state.vpnMode;
+      b.classList.toggle('active', isActive);
+      b.setAttribute('aria-pressed', String(isActive));
+      b.disabled = state.busy;
+    });
+  }
+
+  const uacHint = $('txt-vpn-uac-hint');
+  if (uacHint) {
+    uacHint.classList.toggle('hidden', state.isAdmin);
   }
 }
 
 function updateComponentCounter() {
-  syncGlobalVpnPacState();
-  const ids = ['chk-tray', 'chk-ag', 'chk-pac', 'chk-vpn-tun', 'chk-oc', 'chk-claude'];
-  const cnt = ids.filter((id) => !(id === 'chk-vpn-tun' && state.mode === 'smartdns') && $(id).checked).length;
-  $('txt-comp-count').textContent = `${cnt} / 6`;
+  updateNetRoutingUI();
+  const resolved = getResolvedNetState();
+  const appIds = ['chk-tray', 'chk-ag', 'chk-oc', 'chk-claude'];
+  const cnt = appIds.filter((id) => $(id)?.checked).length + (resolved.effectiveNetMode !== 'off' ? 1 : 0);
+  $('txt-comp-count').textContent = `${cnt} / 5`;
   $('panel-claude-inputs').classList.toggle('hidden', !$('chk-claude').checked);
-  updateYouTubePacState();
-  updateVpnTunState();
 }
 
 function formatNodeOptionLabel(n) {
@@ -472,8 +489,7 @@ function collectRequest() {
   const sdUrl = isCustom ? $('txt-smartdns').value.trim() : state.sdUrl;
   const typed = $('txt-vless').value.trim();
   const preservedSub = (state.savedSubUrl && (!typed || typed === state.savedEndpointUrl)) ? state.savedSubUrl : '';
-  const isSmartDns = state.mode === 'smartdns';
-  const browserPac = $('chk-pac').checked;
+  const net = getResolvedNetState();
   return {
     mode: state.mode,
     endpointInput: typed,
@@ -483,11 +499,11 @@ function collectRequest() {
     smartDnsUrl: sdUrl,
     tray: $('chk-tray').checked,
     antigravity: $('chk-ag').checked,
-    browserPac,
-    youtubePac: (isSmartDns || !browserPac) ? false : $('chk-youtube-pac').checked,
-    vpnTun: isSmartDns ? false : $('chk-vpn-tun').checked,
-    vpnMode: state.vpnMode,
-    pacMode: state.pacMode,
+    browserPac: net.browserPac,
+    youtubePac: net.youtubePac,
+    vpnTun: net.vpnTun,
+    vpnMode: net.vpnMode,
+    pacMode: net.pacMode,
     openCode: $('chk-oc').checked,
     claudeDesktop: $('chk-claude').checked,
     claudeApiKey: $('txt-claude-key').value.trim(),
@@ -557,34 +573,38 @@ function applyLiveStatus(st) {
     repickBtn.classList.toggle('hidden', !(st.proxyRunning && !st.paused && st.pacRunning && allowRepick));
   }
 
+  const tunKnown = typeof st.tunActive === 'boolean' && typeof st.trayAdmin === 'boolean';
   const pacDot = $('dot-pac-state');
   const pacTxt = $('txt-pac-state');
   if (pacDot && pacTxt) {
-    switch (st.pacState) {
-      case 'browser':
-        pacDot.className = 'sq-dot ok';
-        pacTxt.textContent = st.youtubePac ? `Браузеры + YT (:${state.pacPort})` : `Браузеры (:${state.pacPort})`;
-        break;
-      case 'ok':
-        pacDot.className = 'sq-dot ok';
-        pacTxt.textContent = st.youtubePac ? `WinINet + YT (:${state.pacPort})` : `WinINet (:${state.pacPort})`;
-        break;
-      case 'external':
-        pacDot.className = 'sq-dot warn';
-        pacTxt.textContent = 'Внешний прокси / VPN';
-        break;
-      case 'missing':
-        pacDot.className = 'sq-dot err';
-        pacTxt.textContent = 'Не применён';
-        break;
-      default:
-        if (st.tunActive && st.vpnMode === 'global') {
+    if (st.tunActive) {
+      pacDot.className = 'sq-dot ok';
+      pacTxt.textContent = st.vpnMode === 'global' ? 'Через TUN (Весь мир)' : 'Через TUN (РФ-обход)';
+    } else if (st.vpnTun) {
+      pacDot.className = (st.paused || !tunKnown) ? 'sq-dot' : 'sq-dot warn';
+      pacTxt.textContent = 'Без прокси (нужен TUN)';
+    } else {
+      switch (st.pacState) {
+        case 'browser':
           pacDot.className = 'sq-dot ok';
-          pacTxt.textContent = 'Через TUN (Весь мир)';
-        } else {
+          pacTxt.textContent = st.youtubePac ? `Браузеры + YT (:${state.pacPort})` : `Браузеры (:${state.pacPort})`;
+          break;
+        case 'ok':
+          pacDot.className = 'sq-dot ok';
+          pacTxt.textContent = st.youtubePac ? `WinINet + YT (:${state.pacPort})` : `WinINet (:${state.pacPort})`;
+          break;
+        case 'external':
+          pacDot.className = 'sq-dot warn';
+          pacTxt.textContent = 'Внешний прокси / VPN';
+          break;
+        case 'missing':
+          pacDot.className = 'sq-dot err';
+          pacTxt.textContent = 'Не применён';
+          break;
+        default:
           pacDot.className = 'sq-dot';
           pacTxt.textContent = 'Отключён';
-        }
+      }
     }
   }
   const vpnRow = $('row-vpn-state');
@@ -597,7 +617,6 @@ function applyLiveStatus(st) {
     if (showVpn) {
       const modeLbl = st.vpnMode === 'global' ? 'Весь мир' : 'РФ-обход';
       const rsLbl = st.rulesetsTotal > 0 ? ` · ${st.rulesetsReady || 0}/${st.rulesetsTotal} .srs` : '';
-      const tunKnown = typeof st.tunActive === 'boolean' && typeof st.trayAdmin === 'boolean';
       if (st.paused) {
         vpnDot.className = 'sq-dot warn';
         vpnTxt.textContent = 'На паузе';
@@ -615,8 +634,11 @@ function applyLiveStatus(st) {
         vpnTxt.textContent = 'Не запущен';
       }
       if (elevBtn) {
-        elevBtn.classList.toggle('hidden', !!(!tunKnown || st.tunActive || st.paused || state.isAdmin));
+        const showElevate = !!(tunKnown && !st.tunActive && !st.paused && st.vpnTun);
+        elevBtn.classList.toggle('hidden', !showElevate);
       }
+    } else if (elevBtn) {
+      elevBtn.classList.add('hidden');
     }
   }
   const rsBadge = $('txt-rulesets-badge');
@@ -638,6 +660,7 @@ function applyLiveStatus(st) {
 function refreshSidebarState(st) {
   state.installed = !!st.installed;
   state.isAdmin = !!st.isAdmin;
+  updateNetRoutingUI();
   const pacPort = Number(st.config?.pacPort);
   state.pacPort = (Number.isFinite(pacPort) && pacPort > 0) ? pacPort : 28081;
   const proxyPort = Number(st.config?.proxyPort);
@@ -713,6 +736,10 @@ async function init() {
       if (state.busy) return;
       setSmartDnsPreset(b.dataset.sdUrl);
     }));
+    document.querySelectorAll('[data-net-mode]').forEach((b) => b.addEventListener('click', () => {
+      if (state.busy) return;
+      setNetMode(b.dataset.netMode);
+    }));
     document.querySelectorAll('[data-pac-mode]').forEach((b) => b.addEventListener('click', () => {
       if (state.busy) return;
       setPacMode(b.dataset.pacMode);
@@ -724,8 +751,12 @@ async function init() {
     $('txt-vless').addEventListener('input', updateEndpointSummary);
     $('txt-smartdns').addEventListener('input', updateEndpointSummary);
 
-    ['chk-tray', 'chk-ag', 'chk-pac', 'chk-youtube-pac', 'chk-vpn-tun', 'chk-oc', 'chk-claude'].forEach((id) => {
+    ['chk-tray', 'chk-ag', 'chk-oc', 'chk-claude'].forEach((id) => {
       $(id)?.addEventListener('change', updateComponentCounter);
+    });
+    $('chk-youtube-pac')?.addEventListener('change', () => {
+      persistNetPrefs();
+      updateNetRoutingUI();
     });
 
     $('btn-update-rulesets')?.addEventListener('click', async () => {
@@ -749,9 +780,28 @@ async function init() {
     $('btn-elevate-vpn')?.addEventListener('click', async () => {
       if (state.busy || !app()) return;
       setBusy(true);
+      selectExecTab('log');
+      $('txt-progress-header').textContent = 'Запуск TUN VPN...';
       try {
-        const res = await app().RequestElevation();
-        if (res && !res.ok && res.message) appendLog('  [WARN] UAC: ' + res.message);
+        const res = typeof app().EnableElevatedTUN === 'function'
+          ? await app().EnableElevatedTUN()
+          : await app().RequestElevation();
+        if (res && res.message) {
+          appendLog((res.ok ? '  [OK] ' : '  [WARN] UAC: ') + res.message);
+        }
+        let tunUp = false;
+        try {
+          const live = await app().GetLiveStatus();
+          if (live) {
+            applyLiveStatus(live);
+            tunUp = !!live.tunActive;
+          }
+        } catch {}
+        if (res && res.ok) {
+          $('txt-progress-header').textContent = tunUp ? 'TUN VPN активен' : 'Готово';
+        } else {
+          $('txt-progress-header').textContent = 'С замечаниями';
+        }
       } catch (e) {
         appendLog('Ошибка: ' + e);
         $('txt-progress-header').textContent = 'Ошибка';
@@ -1038,6 +1088,17 @@ async function init() {
         state.savedEndpointUrl = cfg.endpointUrl || '';
         state.pinnedNode = !!cfg.pinnedNode;
         state.selectedNodeRaw = state.pinnedNode ? (cfg.endpointUrl || '') : '';
+        if (res && res.ok) {
+          if (cfg.pacMode) state.pacMode = cfg.pacMode === 'system' ? 'system' : 'browser';
+          if (cfg.vpnMode) state.vpnMode = cfg.vpnMode === 'global' ? 'global' : 'ru-blocked';
+          if (!(state.mode === 'smartdns' && state.netMode === 'vpn')) {
+            const syncedNet = deriveNetMode(cfg);
+            state.netMode = syncedNet;
+            if (syncedNet === 'pac' || syncedNet === 'off') {
+              state.savedNonVpnNetMode = syncedNet;
+            }
+          }
+        }
         ++nodeListReqId;
         const cfgSource = splitSources(cfg.subscriptionUrl || cfg.endpointUrl || '').join('\n');
         state.nodesSource = cfgSource || ((st.nodes && st.nodes.length) ? getSourceInput() : '');
@@ -1046,6 +1107,7 @@ async function init() {
         if (state.mode === 'vless' && isMultiNodeSource($('txt-vless').value) && hasRemoteSource($('txt-vless').value)) {
           refreshNodeList(false);
         }
+        updateComponentCounter();
         refreshSidebarState(st);
         const live = await app().GetLiveStatus();
         if (live) applyLiveStatus(live);
@@ -1112,6 +1174,7 @@ async function init() {
         if (state.mode === 'vless' && isMultiNodeSource($('txt-vless').value) && hasRemoteSource($('txt-vless').value)) {
           refreshNodeList(false);
         }
+        updateComponentCounter();
         refreshSidebarState(st);
         const live = await app().GetLiveStatus();
         if (live) applyLiveStatus(live);
@@ -1166,22 +1229,20 @@ async function init() {
 
       $('chk-tray').checked = !!comps.tray;
       $('chk-ag').checked = !!comps.antigravity;
-      const loadedGlobalTun = loadedMode !== 'smartdns' && !!comps.vpnTun && loadedVpnMode === 'global';
-      const storedPrefs = loadSavedPacPrefs();
-      if (loadedGlobalTun) {
-        $('chk-pac').checked = false;
-        $('chk-youtube-pac').checked = false;
-        state.savedPacBeforeGlobal = storedPrefs ? storedPrefs.pac : true;
-        state.savedYtBeforeGlobal = storedPrefs ? storedPrefs.yt : false;
-        state.pacLockedByGlobalVpn = true;
+      const loadedNetMode = deriveNetMode(cfg);
+      const storedPrefs = loadSavedNetPrefs();
+      const loadedPacMode = cfg.pacMode === 'system'
+        ? 'system'
+        : (cfg.pacMode === 'browser' ? 'browser' : (storedPrefs ? storedPrefs.pacMode : 'browser'));
+      state.netMode = loadedNetMode;
+      if (loadedNetMode === 'vpn') {
+        state.savedNonVpnNetMode = storedPrefs ? storedPrefs.nonVpnNetMode : 'pac';
+        $('chk-youtube-pac').checked = storedPrefs ? !!storedPrefs.youtubePac : false;
       } else {
-        $('chk-pac').checked = !!comps.browserPac;
+        state.savedNonVpnNetMode = loadedNetMode;
         $('chk-youtube-pac').checked = !!comps.youtubePac;
-        state.savedPacBeforeGlobal = !!comps.browserPac;
-        state.savedYtBeforeGlobal = !!comps.youtubePac;
-        state.pacLockedByGlobalVpn = false;
       }
-      $('chk-vpn-tun').checked = !!comps.vpnTun;
+      state.pacMode = loadedPacMode;
       state.vpnMode = loadedVpnMode;
       $('chk-oc').checked = !!comps.openCode;
       $('chk-claude').checked = !!comps.claudeDesktop;
@@ -1189,8 +1250,6 @@ async function init() {
       state.claudeScheme = cfg.claudeAuthScheme || 'bearer';
       $('btn-claude-scheme').textContent = state.claudeScheme === 'bearer' ? 'Схема: Bearer' : 'Схема: x-api-key';
 
-      setPacMode(cfg.pacMode || 'browser');
-      setVpnMode(loadedVpnMode);
       setMode(loadedMode);
 
       const savedSd = cfg.smartDnsUrl || 'smartdns://auto';

@@ -263,9 +263,42 @@ func TestTUNUpstream_AcceptsRemoteSocksAndHTTP(t *testing.T) {
 				_ = inst.Close()
 
 				if ep.Protocol == "socks" {
+					isUDP443Reject := func(d option.DefaultRule) bool {
+						return d.Action == C.RuleActionTypeReject &&
+							len(d.Network) == 1 && d.Network[0] == "udp" &&
+							len(d.Port) == 1 && d.Port[0] == 443
+					}
+					lastDirectRUIdx := -1
+					blanketRejectIdx := -1
+					vpsRules := 0
 					for i, r := range opts.Route.Rules {
-						if r.Type == C.RuleTypeDefault && r.DefaultOptions.Action == C.RuleActionTypeReject {
-							t.Fatalf("remote socks5 upstream should not add reject rule (index %d): %+v", i, r.DefaultOptions)
+						d := r.DefaultOptions
+						if r.Type == C.RuleTypeDefault && d.Action == C.RuleActionTypeReject && !isUDP443Reject(d) {
+							t.Fatalf("remote socks5 upstream reject rule[%d] must reject udp:443 only, got %+v", i, d)
+						}
+						if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && (len(d.RuleSet) > 0 || len(d.DomainSuffix) > 5) {
+							lastDirectRUIdx = i
+						}
+						if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 {
+							blanketRejectIdx = i
+						}
+						if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" {
+							vpsRules++
+							if i == 0 || !isUDP443Reject(opts.Route.Rules[i-1].DefaultOptions) {
+								t.Fatalf("remote socks5 vps-out rule[%d] must be preceded by udp/443 reject", i)
+							}
+						}
+					}
+					if mode == VPNModeGlobal {
+						if lastDirectRUIdx < 0 || blanketRejectIdx <= lastDirectRUIdx || blanketRejectIdx != len(opts.Route.Rules)-1 {
+							t.Fatalf("remote socks5 global catch-all udp/443 reject (idx=%d) must be last rule after RU direct rules (idx=%d)", blanketRejectIdx, lastDirectRUIdx)
+						}
+					} else {
+						if blanketRejectIdx >= 0 {
+							t.Fatalf("remote socks5 ru-blocked must not contain blanket udp/443 reject (idx=%d)", blanketRejectIdx)
+						}
+						if vpsRules < 4 {
+							t.Fatalf("remote socks5 ru-blocked expected at least 4 vps-out rules, got %d", vpsRules)
 						}
 					}
 				}
@@ -361,18 +394,21 @@ func TestTUNUpstream_HTTPRejectsProxiedUDPAndPreservesDNS(t *testing.T) {
 		}
 
 		last := opts.Route.Rules[len(opts.Route.Rules)-1].DefaultOptions
-		if last.Action != C.RuleActionTypeReject || !hasNetworkUDP(last) || len(last.DomainSuffix) != 0 || len(last.RuleSet) != 0 || len(last.Inbound) != 0 {
-			t.Fatalf("last rule in global HTTP TUN mode must be catch-all UDP reject before final vps-out, got %+v", last)
+		if last.Action != C.RuleActionTypeReject || !hasNetworkUDP(last) || len(last.Port) != 0 || len(last.DomainSuffix) != 0 || len(last.RuleSet) != 0 || len(last.Inbound) != 0 {
+			t.Fatalf("last rule in global HTTP TUN mode must be catch-all all-UDP reject (no port restriction) before final vps-out, got %+v", last)
 		}
 
 		foundDirectRUBeforeReject := false
 		foundAgInUDPRejectBeforeRoute := false
 		for i, r := range opts.Route.Rules {
 			d := r.DefaultOptions
+			if d.Action == C.RuleActionTypeReject && (!hasNetworkUDP(d) || len(d.Port) != 0) {
+				t.Fatalf("HTTP TUN reject rule[%d] must reject all UDP without port restriction, got %+v", i, d)
+			}
 			if i < len(opts.Route.Rules)-1 && d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && len(d.RuleSet) > 0 {
 				foundDirectRUBeforeReject = true
 			}
-			if d.Action == C.RuleActionTypeReject && hasNetworkUDP(d) && len(d.Inbound) == 1 && d.Inbound[0] == "ag-in" {
+			if d.Action == C.RuleActionTypeReject && hasNetworkUDP(d) && len(d.Port) == 0 && len(d.Inbound) == 1 && d.Inbound[0] == "ag-in" {
 				if i+1 < len(opts.Route.Rules) {
 					next := opts.Route.Rules[i+1].DefaultOptions
 					if next.Action == C.RuleActionTypeRoute && next.RouteOptions.Outbound == "vps-out" && len(next.Inbound) == 1 && next.Inbound[0] == "ag-in" {
@@ -417,6 +453,9 @@ func TestTUNUpstream_HTTPRejectsProxiedUDPAndPreservesDNS(t *testing.T) {
 		vpsRouteCount := 0
 		for i, r := range opts.Route.Rules {
 			d := r.DefaultOptions
+			if d.Action == C.RuleActionTypeReject && (!hasNetworkUDP(d) || len(d.Port) != 0) {
+				t.Fatalf("HTTP TUN ru-blocked reject rule[%d] must reject all UDP without port restriction, got %+v", i, d)
+			}
 			if d.Action == C.RuleActionTypeReject && hasNetworkUDP(d) && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 && len(d.Inbound) == 0 {
 				t.Fatalf("ru-blocked mode must not have a blanket UDP reject rule (would break direct UDP)")
 			}
@@ -426,8 +465,8 @@ func TestTUNUpstream_HTTPRejectsProxiedUDPAndPreservesDNS(t *testing.T) {
 					t.Fatalf("vps-out rule at index 0 has no preceding UDP reject rule")
 				}
 				prev := opts.Route.Rules[i-1].DefaultOptions
-				if prev.Action != C.RuleActionTypeReject || !hasNetworkUDP(prev) {
-					t.Fatalf("vps-out rule[%d] must be preceded by matching UDP reject rule, got rule[%d]=%+v", i, i-1, prev)
+				if prev.Action != C.RuleActionTypeReject || !hasNetworkUDP(prev) || len(prev.Port) != 0 {
+					t.Fatalf("vps-out rule[%d] must be preceded by matching all-UDP reject rule (no port restriction), got rule[%d]=%+v", i, i-1, prev)
 				}
 			}
 		}

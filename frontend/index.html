@@ -14,7 +14,7 @@
           <path d="M 7,2 L 12.5,12 L 1.5,12 Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
         </svg>
         <span class="brand-title">GravProxy</span>
-        <span id="version-label" class="brand-sub">Установщик · v2.3.1</span>
+        <span id="version-label" class="brand-sub">Установщик · v2.3.2</span>
         <button id="btn-update" class="title-tab title-update hidden" type="button" title="Нажмите, чтобы скачать и запустить обновление GravProxy"></button>
       </div>
       <div class="title-right">
@@ -87,7 +87,7 @@
         <div class="components-section">
           <div class="comp-head">
             <span class="section-label">Компоненты</span>
-            <span id="txt-comp-count" class="mono-tag">4 / 6</span>
+            <span id="txt-comp-count" class="mono-tag">4 / 5</span>
           </div>
 
           <div class="comp-list">
@@ -111,38 +111,34 @@
             </label>
             <div class="divider"></div>
 
-            <label id="lbl-browser-pac" class="comp-item">
-              <input id="chk-pac" type="checkbox" checked />
-              <span class="chk-box"></span>
-              <span class="comp-copy">
-                <span class="comp-title">v0.app, Gemini Desktop, NotebookLM и GitHub (PAC)</span>
-                <span id="txt-browser-pac-desc" class="comp-desc">Локальный PAC-маршрут для AI-сервисов и GitHub (Chrome, Edge, Gemini)</span>
-              </span>
-            </label>
-            <div id="panel-pac-mode" class="pac-mode-row">
-              <button class="seg-tab seg-tab-sm active" data-pac-mode="browser" type="button" title="Прописывает --proxy-pac-url в ярлыки и URL-обработчики Chrome / Edge / Gemini без записи в системный WinINet (не мешает Blook VPN)">Браузеры (без конфликта VPN)</button>
-              <button class="seg-tab seg-tab-sm" data-pac-mode="system" type="button" title="Прописывает AutoConfigURL в системный WinINet для всех приложений, включая Playwright (chrome.exe) и portable-браузеры">Системный WinINet</button>
-              <label id="lbl-youtube-pac" class="pac-sub-check" title="Добавляет YouTube (youtube.com, googlevideo.com, ytimg.com, ggpht.com) в браузерный PAC. Работает только в режиме VLESS / прокси; в SmartDNS автоматически отключается.">
-                <input id="chk-youtube-pac" type="checkbox" />
-                <span class="chk-box chk-box-sm"></span>
-                <span id="txt-youtube-pac-label">YouTube в браузере (только VLESS / прокси)</span>
-              </label>
-            </div>
-            <div class="divider"></div>
+            <div id="block-net-routing" class="net-routing-block">
+              <div class="net-routing-head">
+                <span id="lbl-net-routing" class="comp-title">Браузеры и система</span>
+              </div>
+              <div class="net-seg-track" role="group" aria-labelledby="lbl-net-routing" aria-describedby="txt-net-mode-desc">
+                <button class="net-seg-btn" data-net-mode="off" type="button" aria-pressed="false">Выкл</button>
+                <button class="net-seg-btn active" data-net-mode="pac" type="button" aria-pressed="true">PAC (без UAC)</button>
+                <button class="net-seg-btn" data-net-mode="vpn" type="button" aria-pressed="false" title="Виртуальный адаптер Wintun для всех приложений (браузеры, YouTube, Discord, игры) · права UAC запросятся автоматически">VPN (TUN · UAC)</button>
+              </div>
+              <span id="txt-net-mode-desc" class="comp-desc">Локальный PAC без прав админа (AI-сервисы и GitHub в браузере, без конфликта с внешним VPN)</span>
 
-            <label id="lbl-vpn-tun" class="comp-item">
-              <input id="chk-vpn-tun" type="checkbox" />
-              <span class="chk-box"></span>
-              <span class="comp-copy">
-                <span class="comp-title">Режим VPN (TUN — обход блокировок РФ)</span>
-                <span id="txt-vpn-tun-desc" class="comp-desc">Виртуальный сетевой адаптер Wintun для всех приложений (Discord, игры, браузеры) по спискам Re-filter и itdog · требует UAC</span>
-              </span>
-            </label>
-            <div id="panel-vpn-mode" class="pac-mode-row hidden">
-              <button class="seg-tab seg-tab-sm active" data-vpn-mode="ru-blocked" type="button" title="Через VPN идут только заблокированные в РФ домены и IP (Re-filter + itdog + YouTube + Discord + AI); РФ-сайты, банки, LAN и игры идут напрямую">Заблокированное в РФ</button>
-              <button class="seg-tab seg-tab-sm" data-vpn-mode="global" type="button" title="Весь зарубежный трафик идёт через VPN; домены .ru/.рф, российские IP (geoip-ru) и LAN идут напрямую">Весь мир (кроме РФ)</button>
-              <button id="btn-update-rulesets" class="link-btn vpn-action-link" type="button" title="Принудительно скачать свежие списки Re-filter, itdog и geoip-ru с GitHub">Обновить списки</button>
-              <span id="txt-rulesets-badge" class="mono-tag vpn-rs-badge"></span>
+              <div id="panel-net-pac" class="net-sub-panel">
+                <button class="seg-tab seg-tab-sm active" data-pac-mode="browser" type="button" aria-pressed="true" title="Прописывает --proxy-pac-url в ярлыки и URL-обработчики Chrome / Edge / Gemini без записи в системный WinINet (не мешает внешнему VPN)">Ярлыки браузеров (без конфликта VPN)</button>
+                <button class="seg-tab seg-tab-sm" data-pac-mode="system" type="button" aria-pressed="false" title="Прописывает AutoConfigURL в системный WinINet для всех приложений, включая Playwright (chrome.exe) и portable-браузеры">Системный WinINet</button>
+                <label id="lbl-youtube-pac" for="chk-youtube-pac" class="pac-sub-check" title="Добавляет YouTube (youtube.com, googlevideo.com, ytimg.com, ggpht.com) в браузерный PAC. Работает только в режиме VLESS / прокси; в SmartDNS автоматически отключается.">
+                  <input id="chk-youtube-pac" type="checkbox" />
+                  <span class="chk-box chk-box-sm"></span>
+                  <span id="txt-youtube-pac-label">YouTube в браузере</span>
+                </label>
+              </div>
+
+              <div id="panel-net-vpn" class="net-sub-panel hidden">
+                <button class="seg-tab seg-tab-sm active" data-vpn-mode="ru-blocked" type="button" aria-pressed="true" title="Через VPN идут только заблокированные в РФ домены и IP (Re-filter + itdog + YouTube + Discord + AI); РФ-сайты, банки, LAN и игры идут напрямую">Заблокированное в РФ</button>
+                <button class="seg-tab seg-tab-sm" data-vpn-mode="global" type="button" aria-pressed="false" title="Весь зарубежный трафик идёт через VPN; домены .ru/.рф, российские IP (geoip-ru) и LAN идут напрямую">Весь мир (кроме РФ)</button>
+                <button id="btn-update-rulesets" class="link-btn vpn-action-link" type="button" title="Принудительно скачать свежие списки Re-filter, itdog и geoip-ru с GitHub">Обновить списки</button>
+                <span id="txt-rulesets-badge" class="mono-tag vpn-rs-badge hidden"></span>
+                <span id="txt-vpn-uac-hint" class="net-uac-hint">Права UAC запросятся автоматически при установке или перепатче</span>
+              </div>
             </div>
             <div class="divider"></div>
 
@@ -198,7 +194,7 @@
             </span>
           </div>
           <div class="info-row">
-            <span class="info-label">Browser PAC</span>
+            <span class="info-label">Браузеры</span>
             <span class="info-value state-wrap">
               <span id="dot-pac-state" class="sq-dot"></span>
               <span id="txt-pac-state">—</span>
@@ -211,7 +207,7 @@
                 <span id="dot-vpn-state" class="sq-dot"></span>
                 <span id="txt-vpn-state">—</span>
               </span>
-              <button id="btn-elevate-vpn" class="link-btn hidden" type="button" title="Перезапустить GravProxy от администратора для включения Wintun">UAC</button>
+              <button id="btn-elevate-vpn" class="link-btn hidden" type="button" title="Запросить права администратора (UAC) и запустить Wintun VPN">UAC</button>
             </span>
           </div>
           <div class="info-row">

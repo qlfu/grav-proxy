@@ -501,6 +501,9 @@ func TestOpRunningCASContention(t *testing.T) {
 	if res := a.RequestElevation(); res.OK || res.Message != errOpAlreadyRunning || res.Issues != 1 {
 		t.Fatalf("expected RequestElevation contention rejection, got %+v", res)
 	}
+	if res := a.EnableElevatedTUN(); res.OK || res.Message != errOpAlreadyRunning || res.Issues != 1 {
+		t.Fatalf("expected EnableElevatedTUN contention rejection, got %+v", res)
+	}
 	if len(busyLogs) < 2 || !strings.Contains(strings.Join(busyLogs, "\n"), errOpAlreadyRunning) {
 		t.Fatalf("expected busy warning logs for ListNodes and RunConnectivityTest, got %v", busyLogs)
 	}
@@ -1568,7 +1571,7 @@ func TestRepatchBeforeInstallAndVPNTunAndReloadErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("vpntun_non_elevated_warns_and_adds_issue", func(t *testing.T) {
+	t.Run("vpntun_non_elevated_uac_cancel_keeps_pac_off_and_restarts_plain_proxy", func(t *testing.T) {
 		t.Setenv("LOCALAPPDATA", t.TempDir())
 		dataDir, err := config.DefaultDataDir()
 		if err != nil {
@@ -1577,6 +1580,9 @@ func TestRepatchBeforeInstallAndVPNTunAndReloadErrors(t *testing.T) {
 		cfg := config.Default()
 		cfg.ProxyPort = freeLoopbackPort(t)
 		cfg.PACPort = freeLoopbackPort(t)
+		cfg.Components.Tray = true
+		cfg.Components.BrowserPAC = true
+		cfg.Components.YouTubePAC = true
 		if err := config.SaveToDir(dataDir, cfg); err != nil {
 			t.Fatal(err)
 		}
@@ -1586,13 +1592,154 @@ func TestRepatchBeforeInstallAndVPNTunAndReloadErrors(t *testing.T) {
 		a.logFn = func(s string) { logs = append(logs, s) }
 		a.isElevatedFn = func() bool { return false }
 		a.applyTargetPatchesFn = func(string, string, *config.Config, InstallRequest, bool) []string { return nil }
-
-		res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: "ru-blocked"})
-		if res.OK || res.Issues == 0 {
-			t.Fatalf("expected non-elevated Repatch with VPNTun=true to report issue, got %+v", res)
+		a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+			return engine.RuleSetSummary{Ready: 2, Total: 2}
 		}
-		if !strings.Contains(strings.Join(logs, "\n"), "администратора") {
-			t.Fatalf("expected admin warning log, got %v", logs)
+		stopped := false
+		a.stopRunningTrayFn = func(string, int, int) { stopped = true }
+		uacCalled := false
+		a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+			uacCalled = true
+			return false, 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, windows.ERROR_CANCELLED)
+		}
+		plainRestarted := false
+		a.startPlainTrayFn = func(string, string, int) bool {
+			plainRestarted = true
+			return true
+		}
+
+		res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: "ru-blocked", BrowserPAC: true, YouTubePAC: true})
+		if res.OK || res.Issues == 0 {
+			t.Fatalf("expected UAC-cancelled Repatch with VPNTun=true to report issue, got %+v", res)
+		}
+		if !stopped || !uacCalled || !plainRestarted {
+			t.Fatalf("expected stop + UAC + plain tray restart, got stopped=%v uac=%v plain=%v", stopped, uacCalled, plainRestarted)
+		}
+		if !strings.Contains(strings.Join(logs, "\n"), "UAC") {
+			t.Fatalf("expected UAC cancel warning log, got %v", logs)
+		}
+		saved, err := config.LoadFromDir(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Components.BrowserPAC || saved.Components.YouTubePAC || !saved.Components.VPNTun {
+			t.Fatalf("expected BrowserPAC=false YouTubePAC=false VPNTun=true (no PAC fallback), got %+v", saved.Components)
+		}
+	})
+
+	t.Run("vpntun_non_elevated_uac_success_skips_reload", func(t *testing.T) {
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.EnsureControlToken(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		var reloadHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/_ctl/status":
+				_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": false, "tunActive": false})
+			case "/_ctl/reload":
+				reloadHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := config.Default()
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = srv.Listener.Addr().(*net.TCPAddr).Port
+		cfg.Components.Tray = true
+		cfg.Components.VPNTun = false
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return false }
+		a.applyTargetPatchesFn = func(string, string, *config.Config, InstallRequest, bool) []string { return nil }
+		a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+			return engine.RuleSetSummary{Ready: 2, Total: 2}
+		}
+		a.stopRunningTrayFn = func(string, int, int) {}
+		uacCalled := false
+		var gotAuto bool
+		a.runElevatedVPNSetupFn = func(_ string, regAuto bool, _, _ int) (bool, uint32, error) {
+			uacCalled = true
+			gotAuto = regAuto
+			return true, setupVPNExitOK, nil
+		}
+
+		res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: "ru-blocked", BrowserPAC: true, YouTubePAC: true})
+		if !res.OK || res.Issues != 0 {
+			t.Fatalf("expected Repatch to succeed after UAC, got %+v", res)
+		}
+		if !uacCalled || !gotAuto {
+			t.Fatalf("expected runElevatedVPNSetupFn(regAuto=true) called, got uacCalled=%v gotAuto=%v", uacCalled, gotAuto)
+		}
+		if reloadHits.Load() != 0 {
+			t.Fatalf("expected /_ctl/reload to be skipped after fresh elevated tray startup, got %d hits", reloadHits.Load())
+		}
+	})
+
+	t.Run("vpntun_non_elevated_already_elevated_tray_skips_uac_and_reloads", func(t *testing.T) {
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.EnsureControlToken(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		var reloadHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/_ctl/status":
+				_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": true, "tunActive": true})
+			case "/_ctl/reload":
+				reloadHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := config.Default()
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = srv.Listener.Addr().(*net.TCPAddr).Port
+		cfg.Components.VPNTun = true
+		cfg.VPNMode = engine.VPNModeRUBlocked
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return false }
+		a.applyTargetPatchesFn = func(string, string, *config.Config, InstallRequest, bool) []string { return nil }
+		a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+			return engine.RuleSetSummary{Ready: 2, Total: 2}
+		}
+		a.elevatedBinMatchesFn = func(string) bool { return true }
+		uacCalled := false
+		a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+			uacCalled = true
+			return true, setupVPNExitOK, nil
+		}
+
+		res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: engine.VPNModeGlobal})
+		if !res.OK {
+			t.Fatalf("expected in-place reload Repatch to succeed, got %+v", res)
+		}
+		if uacCalled {
+			t.Fatal("expected zero UAC prompts when tray is already elevated with matching binary")
+		}
+		if reloadHits.Load() != 1 {
+			t.Fatalf("expected 1 POST /_ctl/reload hit for mode switch, got %d", reloadHits.Load())
 		}
 	})
 
@@ -1803,4 +1950,849 @@ func TestApplyTargetPatchesMarksPACStepSkipWhenUnused(t *testing.T) {
 	if stepStates["pac"] != "fail" {
 		t.Fatalf("expected emitPACStep(true, false, true) to preserve fail, got %q", stepStates["pac"])
 	}
+}
+
+func TestIsBrowserPACCoveredByVPNInInstallRepatchPatchesAndLiveStatus(t *testing.T) {
+	t.Run("helper_matrix", func(t *testing.T) {
+		cases := []struct {
+			mode   string
+			vpnTun bool
+			vpnMod string
+			want   bool
+		}{
+			{"vless", true, engine.VPNModeRUBlocked, true},
+			{"vless", true, engine.VPNModeGlobal, true},
+			{"upstream", true, engine.VPNModeRUBlocked, true},
+			{"smartdns", true, engine.VPNModeRUBlocked, false},
+			{"smartdns", true, engine.VPNModeGlobal, false},
+			{"vless", false, engine.VPNModeRUBlocked, false},
+			{"vless", false, engine.VPNModeGlobal, false},
+		}
+		for _, tc := range cases {
+			cfg := config.Default()
+			cfg.Mode = tc.mode
+			cfg.VPNMode = tc.vpnMod
+			cfg.Components.VPNTun = tc.vpnTun
+			if got := isBrowserPACCoveredByVPN(cfg); got != tc.want {
+				t.Fatalf("isBrowserPACCoveredByVPN(mode=%q vpnTun=%v vpnMode=%q) = %v, want %v", tc.mode, tc.vpnTun, tc.vpnMod, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("install_disables_pac_for_both_tun_modes_and_handles_uac", func(t *testing.T) {
+		for _, vpnMode := range []string{engine.VPNModeRUBlocked, engine.VPNModeGlobal} {
+			t.Run("ok_"+vpnMode, func(t *testing.T) {
+				t.Setenv("LOCALAPPDATA", t.TempDir())
+				dataDir, err := config.DefaultDataDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				baseCfg := config.Default()
+				baseCfg.ProxyPort = freeLoopbackPort(t)
+				baseCfg.PACPort = freeLoopbackPort(t)
+				if err := config.SaveToDir(dataDir, baseCfg); err != nil {
+					t.Fatal(err)
+				}
+				selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+				if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+					t.Fatal(err)
+				}
+
+				a := NewApp(selfExe)
+				a.isElevatedFn = func() bool { return false }
+				a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+					return engine.RuleSetSummary{Ready: 2, Total: 2}
+				}
+				a.stopRunningTrayFn = func(string, int, int) {}
+				hkcuRunWritten := false
+				a.setTrayAutostartFn = func(string) error {
+					hkcuRunWritten = true
+					return nil
+				}
+				uacCalled := false
+				a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+					if hkcuRunWritten {
+						t.Errorf("SetTrayAutostart must NOT be called before --setup-vpn UAC")
+					}
+					uacCalled = true
+					return true, setupVPNExitOK, nil
+				}
+				var patchedReq InstallRequest
+				a.applyTargetPatchesFn = func(_ string, _ string, _ *config.Config, req InstallRequest, _ bool) []string {
+					patchedReq = req
+					return nil
+				}
+
+				res := a.Install(InstallRequest{
+					Mode:          "upstream",
+					EndpointInput: "socks5://127.0.0.1:1080",
+					Tray:          true,
+					VPNTun:        true,
+					VPNMode:       vpnMode,
+					BrowserPAC:    true,
+					YouTubePAC:    true,
+				})
+				if !res.OK {
+					t.Fatalf("expected Install(%s) OK, got %+v", vpnMode, res)
+				}
+				if !uacCalled {
+					t.Fatalf("expected runElevatedVPNSetupFn called for %s", vpnMode)
+				}
+				if hkcuRunWritten {
+					t.Fatalf("expected no HKCU Run write when --setup-vpn succeeded with exit 0")
+				}
+				if patchedReq.BrowserPAC || patchedReq.YouTubePAC {
+					t.Fatalf("expected BrowserPAC=false YouTubePAC=false passed to applyTargetPatches, got %+v", patchedReq)
+				}
+				saved, err := config.LoadFromDir(dataDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if saved.Components.BrowserPAC || saved.Components.YouTubePAC || !saved.Components.VPNTun {
+					t.Fatalf("expected saved config BrowserPAC=false YouTubePAC=false VPNTun=true, got %+v", saved.Components)
+				}
+			})
+		}
+
+		t.Run("uac_cancel_sets_fallback_autostart_starts_plain_proxy_and_keeps_pac_off", func(t *testing.T) {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			dataDir, err := config.DefaultDataDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseCfg := config.Default()
+			baseCfg.ProxyPort = freeLoopbackPort(t)
+			baseCfg.PACPort = freeLoopbackPort(t)
+			if err := config.SaveToDir(dataDir, baseCfg); err != nil {
+				t.Fatal(err)
+			}
+			selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+			if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			a := NewApp(selfExe)
+			var logs []string
+			a.logFn = func(s string) { logs = append(logs, s) }
+			a.isElevatedFn = func() bool { return false }
+			a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+				return engine.RuleSetSummary{Ready: 2, Total: 2}
+			}
+			a.stopRunningTrayFn = func(string, int, int) {}
+			fallbackAutostart := false
+			a.setTrayAutostartFn = func(string) error {
+				fallbackAutostart = true
+				return nil
+			}
+			a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+				if fallbackAutostart {
+					t.Errorf("SetTrayAutostart must not run before UAC attempt")
+				}
+				return false, 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, windows.ERROR_CANCELLED)
+			}
+			plainStarted := false
+			a.startPlainTrayFn = func(string, string, int) bool {
+				plainStarted = true
+				return true
+			}
+			a.applyTargetPatchesFn = func(_ string, _ string, _ *config.Config, req InstallRequest, _ bool) []string {
+				if req.BrowserPAC || req.YouTubePAC {
+					t.Errorf("expected no PAC fallback on UAC cancel, got %+v", req)
+				}
+				return nil
+			}
+
+			res := a.Install(InstallRequest{
+				Mode:          "upstream",
+				EndpointInput: "socks5://127.0.0.1:1080",
+				Tray:          true,
+				VPNTun:        true,
+				VPNMode:       engine.VPNModeRUBlocked,
+				BrowserPAC:    true,
+				YouTubePAC:    true,
+			})
+			if res.OK || res.Issues == 0 {
+				t.Fatalf("expected Install to report issue on UAC cancel, got %+v", res)
+			}
+			if !fallbackAutostart || !plainStarted {
+				t.Fatalf("expected fallback autostart + plain proxy on UAC cancel, got autostart=%v plain=%v", fallbackAutostart, plainStarted)
+			}
+			if !strings.Contains(strings.Join(logs, "\n"), "отменён") {
+				t.Fatalf("expected UAC cancel notice in logs, got %v", logs)
+			}
+		})
+
+		t.Run("uac_autostart_warn_sets_fallback_autostart_and_succeeds", func(t *testing.T) {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			dataDir, err := config.DefaultDataDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.EnsureControlToken(dataDir); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_ctl/status" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": true, "tunActive": true})
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			baseCfg := config.Default()
+			baseCfg.ProxyPort = freeLoopbackPort(t)
+			baseCfg.PACPort = srv.Listener.Addr().(*net.TCPAddr).Port
+			if err := config.SaveToDir(dataDir, baseCfg); err != nil {
+				t.Fatal(err)
+			}
+			selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+			if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			a := NewApp(selfExe)
+			var logs []string
+			a.logFn = func(s string) { logs = append(logs, s) }
+			a.isElevatedFn = func() bool { return false }
+			a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+				return engine.RuleSetSummary{Ready: 2, Total: 2}
+			}
+			a.stopRunningTrayFn = func(string, int, int) {}
+			fallbackAutostart := false
+			a.setTrayAutostartFn = func(string) error {
+				fallbackAutostart = true
+				return nil
+			}
+			a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+				if fallbackAutostart {
+					t.Errorf("SetTrayAutostart must not run before UAC attempt")
+				}
+				return true, setupVPNExitAutostartWarn, nil
+			}
+			a.applyTargetPatchesFn = func(string, string, *config.Config, InstallRequest, bool) []string { return nil }
+
+			res := a.Install(InstallRequest{
+				Mode:          "upstream",
+				EndpointInput: "socks5://127.0.0.1:1080",
+				Tray:          true,
+				VPNTun:        true,
+				VPNMode:       engine.VPNModeRUBlocked,
+				BrowserPAC:    true,
+				YouTubePAC:    true,
+			})
+			if !res.OK {
+				t.Fatalf("expected Install OK on exit code 10 autostart warn, got %+v", res)
+			}
+			if !fallbackAutostart {
+				t.Fatal("expected fallback SetTrayAutostart on setupVPNExitAutostartWarn")
+			}
+			if !strings.Contains(strings.Join(logs, "\n"), "Планировщике") {
+				t.Fatalf("expected Task Scheduler warning in logs, got %v", logs)
+			}
+		})
+
+		t.Run("smartdns_preserves_browser_pac_even_if_vpntun_requested", func(t *testing.T) {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			dataDir, err := config.DefaultDataDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseCfg := config.Default()
+			baseCfg.ProxyPort = freeLoopbackPort(t)
+			baseCfg.PACPort = freeLoopbackPort(t)
+			if err := config.SaveToDir(dataDir, baseCfg); err != nil {
+				t.Fatal(err)
+			}
+			selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+			if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			a := NewApp(selfExe)
+			a.isElevatedFn = func() bool { return false }
+			a.stopRunningTrayFn = func(string, int, int) {}
+			a.disableTrayAutostartFn = func() {}
+			var patchedReq InstallRequest
+			a.applyTargetPatchesFn = func(_ string, _ string, _ *config.Config, req InstallRequest, _ bool) []string {
+				patchedReq = req
+				return nil
+			}
+
+			res := a.Install(InstallRequest{
+				Mode:        "smartdns",
+				SmartDNSURL: "smartdns://https://dns.dns-ai.ru/dns-query",
+				Tray:        false,
+				VPNTun:      true,
+				VPNMode:     engine.VPNModeRUBlocked,
+				BrowserPAC:  true,
+				YouTubePAC:  true,
+			})
+			if !res.OK {
+				t.Fatalf("expected smartdns Install OK, got %+v", res)
+			}
+			if !patchedReq.BrowserPAC || !patchedReq.YouTubePAC {
+				t.Fatalf("expected smartdns mode not to force-disable BrowserPAC/YouTubePAC, got %+v", patchedReq)
+			}
+		})
+	})
+
+	t.Run("repatch_disables_pac_in_both_tun_modes_and_preserves_in_smartdns", func(t *testing.T) {
+		for _, vpnMode := range []string{engine.VPNModeRUBlocked, engine.VPNModeGlobal} {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			dataDir, err := config.DefaultDataDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Default()
+			cfg.Mode = "vless"
+			cfg.ProxyPort = freeLoopbackPort(t)
+			cfg.PACPort = freeLoopbackPort(t)
+			cfg.Components.BrowserPAC = true
+			cfg.Components.YouTubePAC = true
+			if err := config.SaveToDir(dataDir, cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			a := NewApp("GravProxy.exe")
+			a.isElevatedFn = func() bool { return false }
+			a.ensureRuleSetsFn = func(context.Context, string, string, bool) engine.RuleSetSummary {
+				return engine.RuleSetSummary{Ready: 2, Total: 2}
+			}
+			a.stopRunningTrayFn = func(string, int, int) {}
+			a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+				return true, setupVPNExitOK, nil
+			}
+			var gotReq InstallRequest
+			a.applyTargetPatchesFn = func(_ string, _ string, _ *config.Config, req InstallRequest, _ bool) []string {
+				gotReq = req
+				return nil
+			}
+
+			res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: vpnMode, BrowserPAC: true, YouTubePAC: true})
+			if !res.OK {
+				t.Fatalf("Repatch(%s) failed: %+v", vpnMode, res)
+			}
+			if gotReq.BrowserPAC || gotReq.YouTubePAC {
+				t.Fatalf("Repatch(%s): expected BrowserPAC=false YouTubePAC=false, got %+v", vpnMode, gotReq)
+			}
+			saved, err := config.LoadFromDir(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Components.BrowserPAC || saved.Components.YouTubePAC {
+				t.Fatalf("Repatch(%s): expected persisted BrowserPAC=false YouTubePAC=false, got %+v", vpnMode, saved.Components)
+			}
+		}
+
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.Mode = "smartdns"
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = freeLoopbackPort(t)
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return false }
+		uacCalled := false
+		a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+			uacCalled = true
+			return true, setupVPNExitOK, nil
+		}
+		var gotReq InstallRequest
+		a.applyTargetPatchesFn = func(_ string, _ string, _ *config.Config, req InstallRequest, _ bool) []string {
+			gotReq = req
+			return nil
+		}
+
+		res := a.Repatch(InstallRequest{VPNTun: true, VPNMode: engine.VPNModeRUBlocked, BrowserPAC: true, YouTubePAC: true})
+		if !res.OK {
+			t.Fatalf("Repatch(smartdns) failed: %+v", res)
+		}
+		if uacCalled {
+			t.Fatal("Repatch(smartdns) must not trigger UAC elevation")
+		}
+		if !gotReq.BrowserPAC || !gotReq.YouTubePAC {
+			t.Fatalf("Repatch(smartdns) must preserve BrowserPAC/YouTubePAC, got %+v", gotReq)
+		}
+	})
+
+	t.Run("apply_target_patches_logs_and_sets_pac_step_skip_via_tun", func(t *testing.T) {
+		for _, vpnMode := range []string{engine.VPNModeRUBlocked, engine.VPNModeGlobal} {
+			dataDir := t.TempDir()
+			cfg := config.Default()
+			cfg.Mode = "vless"
+			cfg.ProxyPort = freeLoopbackPort(t)
+			cfg.PACPort = freeLoopbackPort(t)
+			cfg.Components.VPNTun = true
+			cfg.VPNMode = vpnMode
+			cfg.Components.BrowserPAC = false
+
+			a := NewApp("GravProxy.exe")
+			var logs []string
+			a.logFn = func(s string) { logs = append(logs, s) }
+			var pacState, pacText string
+			a.emitFn = func(ev string, data ...any) {
+				if ev == "step:update" && len(data) > 0 {
+					if m, ok := data[0].(map[string]any); ok && m["key"] == "pac" {
+						pacState, _ = m["state"].(string)
+						pacText, _ = m["text"].(string)
+					}
+				}
+			}
+
+			_ = a.applyTargetPatches(dataDir, "GravProxy.exe", &cfg, InstallRequest{
+				BrowserPAC: false,
+				VPNTun:     true,
+				VPNMode:    vpnMode,
+			}, true)
+
+			if pacState != "skip" || pacText != "через TUN" {
+				t.Fatalf("vpnMode=%s: expected pac step skip/'через TUN', got %q/%q", vpnMode, pacState, pacText)
+			}
+			if !strings.Contains(strings.Join(logs, "\n"), "Browser PAC отключён") {
+				t.Fatalf("vpnMode=%s: expected clear TUN PAC-disabled log, got %v", vpnMode, logs)
+			}
+		}
+	})
+
+	t.Run("live_status_forces_pac_off_and_youtube_false_in_all_tun_modes", func(t *testing.T) {
+		dataDir := t.TempDir()
+		for _, vpnMode := range []string{engine.VPNModeRUBlocked, engine.VPNModeGlobal} {
+			cfg := config.Default()
+			cfg.Mode = "vless"
+			cfg.ProxyPort = freeLoopbackPort(t)
+			cfg.PACPort = freeLoopbackPort(t)
+			cfg.VPNMode = vpnMode
+			cfg.Components.VPNTun = true
+			cfg.Components.BrowserPAC = true
+			cfg.Components.YouTubePAC = true
+
+			a := NewApp("GravProxy.exe")
+			ls := a.getLiveStatusWithConfig(&cfg, dataDir)
+			if ls.YouTubePAC || ls.PACState != "off" || !ls.VPNTun {
+				t.Fatalf("vpnMode=%s: expected YouTubePAC=false PACState=off VPNTun=true, got %+v", vpnMode, ls)
+			}
+		}
+	})
+}
+
+func TestEnableElevatedTUN(t *testing.T) {
+	t.Run("rejects_when_vpntun_disabled_or_smartdns", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mode   string
+			vpnTun bool
+		}{
+			{"vpntun_false", "vless", false},
+			{"smartdns", "smartdns", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LOCALAPPDATA", t.TempDir())
+				dataDir, err := config.DefaultDataDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := config.Default()
+				cfg.Mode = tc.mode
+				cfg.Components.VPNTun = tc.vpnTun
+				if err := config.SaveToDir(dataDir, cfg); err != nil {
+					t.Fatal(err)
+				}
+
+				a := NewApp("GravProxy.exe")
+				res := a.EnableElevatedTUN()
+				if res.OK {
+					t.Fatalf("expected EnableElevatedTUN to reject %s, got %+v", tc.name, res)
+				}
+			})
+		}
+	})
+
+	t.Run("non_elevated_success_activates_tun", func(t *testing.T) {
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.EnsureControlToken(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/_ctl/status" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": true, "tunActive": true})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cfg := config.Default()
+		cfg.Mode = "vless"
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = srv.Listener.Addr().(*net.TCPAddr).Port
+		cfg.Components.Tray = true
+		cfg.Components.VPNTun = true
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return false }
+		stopped := false
+		a.stopRunningTrayFn = func(string, int, int) { stopped = true }
+		uacCalled := false
+		a.runElevatedVPNSetupFn = func(_ string, regAuto bool, _, _ int) (bool, uint32, error) {
+			uacCalled = true
+			if !regAuto {
+				t.Errorf("expected registerAutostart=true")
+			}
+			return true, setupVPNExitOK, nil
+		}
+
+		res := a.EnableElevatedTUN()
+		if !res.OK || res.Message != "VPN (TUN) активирован" {
+			t.Fatalf("expected OK with activation message, got %+v", res)
+		}
+		if !stopped || !uacCalled {
+			t.Fatalf("expected stop + runElevatedVPNSetupFn, got stopped=%v uacCalled=%v", stopped, uacCalled)
+		}
+	})
+
+	t.Run("non_elevated_uac_cancel_restarts_plain_proxy", func(t *testing.T) {
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.Mode = "vless"
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = freeLoopbackPort(t)
+		cfg.Components.Tray = true
+		cfg.Components.VPNTun = true
+		cfg.Components.BrowserPAC = false
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return false }
+		a.stopRunningTrayFn = func(string, int, int) {}
+		a.runElevatedVPNSetupFn = func(string, bool, int, int) (bool, uint32, error) {
+			return false, 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, windows.ERROR_CANCELLED)
+		}
+		plainStarted := false
+		a.startPlainTrayFn = func(string, string, int) bool {
+			plainStarted = true
+			return true
+		}
+
+		res := a.EnableElevatedTUN()
+		if res.OK || !strings.Contains(res.Message, "отменён") {
+			t.Fatalf("expected clean UAC cancel failure, got %+v", res)
+		}
+		if !plainStarted {
+			t.Fatal("expected plain non-elevated proxy to restart on UAC cancel when Tray=true")
+		}
+	})
+
+	t.Run("already_elevated_copies_sets_autostart_and_restarts_directly", func(t *testing.T) {
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.EnsureControlToken(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/_ctl/status" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"isAdmin": true, "tunActive": true})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cfg := config.Default()
+		cfg.Mode = "vless"
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = srv.Listener.Addr().(*net.TCPAddr).Port
+		cfg.Components.Tray = true
+		cfg.Components.VPNTun = true
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		a := NewApp("GravProxy.exe")
+		a.isElevatedFn = func() bool { return true }
+		copyCalled, autoCalled, stopCalled, startElevCalled := false, false, false, false
+		a.ensureElevatedCopyFn = func(string) (string, error) {
+			copyCalled = true
+			return `C:\Program Files\GravProxy\GravProxy.exe`, nil
+		}
+		a.setElevatedAutostartFn = func(string) error {
+			autoCalled = true
+			return nil
+		}
+		a.stopRunningTrayFn = func(string, int, int) { stopCalled = true }
+		a.startElevatedTrayFn = func(string, string, int, int) bool {
+			startElevCalled = true
+			return true
+		}
+
+		res := a.EnableElevatedTUN()
+		if !res.OK {
+			t.Fatalf("expected elevated EnableElevatedTUN to succeed, got %+v", res)
+		}
+		if !copyCalled || !autoCalled || !stopCalled || !startElevCalled {
+			t.Fatalf("expected all elevated steps to run, got copy=%v auto=%v stop=%v startElev=%v", copyCalled, autoCalled, stopCalled, startElevCalled)
+		}
+	})
+}
+
+func noopUninstallSystemOps(elevDir string) *uninstallSystemOps {
+	return &uninstallSystemOps{
+		stopTrayProcesses:     func(string) int { return 0 },
+		stopLegacyProcesses:   func() int { return 0 },
+		removeRunKeyAutostart: func() {},
+		removeElevatedAutost:  func() error { return nil },
+		cleanupLegacyStartup:  func() {},
+		restoreSystemPAC:      func(string, int) error { return nil },
+		cleanupProgramDataPAC: func() (int, error) { return 0, nil },
+		restoreBrowserPAC:     func(string) (patcher.BrowserPACSummary, error) { return patcher.BrowserPACSummary{}, nil },
+		stopTargetApps:        func(bool, bool, bool) []string { return nil },
+		restoreAGBinaries:     func(string) (int, []string) { return 0, nil },
+		restoreShortcuts:      func(string) int { return 0 },
+		removeOpenCode:        func(string) {},
+		removeClaudeProxy:     func(string) (int, error) { return 0, nil },
+		cleanupEnvVars:        func() bool { return false },
+		restoreHappSettings:   func(string) (bool, error) { return false, nil },
+		elevatedInstallDir:    func() string { return elevDir },
+	}
+}
+
+func TestNeedsElevatedUninstallCleanupWith(t *testing.T) {
+	if needsElevatedUninstallCleanupWith(
+		`C:\data`,
+		func() string { return `C:\Program Files\GravProxy` },
+		func(string) bool { return false },
+		func() bool { return false },
+		func(string) bool { return false },
+	) {
+		t.Fatal("expected false when no elevated artifacts exist")
+	}
+
+	if !needsElevatedUninstallCleanupWith(
+		`C:\data`,
+		func() string { return `C:\Program Files\GravProxy` },
+		func(string) bool { return true },
+		func() bool { return false },
+		func(string) bool { return false },
+	) {
+		t.Fatal("expected true when elevated install dir exists")
+	}
+
+	if !needsElevatedUninstallCleanupWith(
+		`C:\data`,
+		func() string { return `C:\Program Files\GravProxy` },
+		func(string) bool { return false },
+		func() bool { return true },
+		func(string) bool { return false },
+	) {
+		t.Fatal("expected true when elevated autostart task exists")
+	}
+
+	if !needsElevatedUninstallCleanupWith(
+		`C:\data`,
+		func() string { return "" },
+		func(string) bool { return false },
+		func() bool { return false },
+		func(dir string) bool { return dir == `C:\data` },
+	) {
+		t.Fatal("expected true when non-writable patched browser shortcuts exist")
+	}
+}
+
+func TestUninstallAutomaticElevatedCleanup(t *testing.T) {
+	setupApp := func(t *testing.T, elevDir string) (*App, string, string, *[]string) {
+		t.Helper()
+		t.Setenv("LOCALAPPDATA", t.TempDir())
+		t.Setenv("APPDATA", t.TempDir())
+		dataDir, err := config.DefaultDataDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.ProxyPort = freeLoopbackPort(t)
+		cfg.PACPort = freeLoopbackPort(t)
+		if err := config.SaveToDir(dataDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+		selfExe := filepath.Join(t.TempDir(), "GravProxy.exe")
+		if err := os.WriteFile(selfExe, []byte("MZ"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		a := NewApp(selfExe)
+		var logs []string
+		a.logFn = func(s string) { logs = append(logs, s) }
+		a.emitFn = func(string, ...any) {}
+		a.scheduleSelfCleanupFn = func(string, string, string, bool) {}
+		a.uninstallOps = noopUninstallSystemOps(elevDir)
+		return a, dataDir, selfExe, &logs
+	}
+
+	t.Run("non_elevated_triggers_uac_cleanup_and_completes_ok", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(elevDir, "GravProxy.exe"), []byte("MZ"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		a, dataDir, selfExe, logs := setupApp(t, elevDir)
+		taskExists := true
+		a.uninstallOps.removeElevatedAutost = func() error {
+			if taskExists {
+				return errors.New("access denied")
+			}
+			return nil
+		}
+		a.isElevatedFn = func() bool { return false }
+		a.needsElevatedUninstallCleanupFn = func(gotDir string) bool {
+			if gotDir != dataDir {
+				t.Errorf("expected dataDir=%q, got %q", dataDir, gotDir)
+			}
+			return true
+		}
+		var uacExe string
+		uacCalls := 0
+		a.runElevatedUninstallCleanupFn = func(exe string) (uint32, error) {
+			uacCalls++
+			uacExe = exe
+			taskExists = false
+			if err := os.RemoveAll(elevDir); err != nil {
+				return cleanupElevExitFailed, err
+			}
+			return cleanupElevExitOK, nil
+		}
+
+		res := a.Uninstall()
+		if !res.OK || res.Issues != 0 {
+			t.Fatalf("expected OK=true Issues=0, got %+v (logs=%v)", res, *logs)
+		}
+		if uacCalls != 1 || uacExe != selfExe {
+			t.Fatalf("expected 1 UAC cleanup call with selfExe=%q, got calls=%d exe=%q", selfExe, uacCalls, uacExe)
+		}
+		if _, err := os.Stat(elevDir); !os.IsNotExist(err) {
+			t.Fatalf("expected elevDir %s to be deleted", elevDir)
+		}
+		if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+			t.Fatalf("expected dataDir %s to be deleted", dataDir)
+		}
+		joined := strings.Join(*logs, "\n")
+		if !strings.Contains(joined, "[INFO] Запрашиваю права администратора (UAC)") || !strings.Contains(joined, "[OK] Защищённая копия в Program Files") {
+			t.Fatalf("expected UAC info + ok logs, got:\n%s", joined)
+		}
+	})
+
+	t.Run("non_elevated_skips_uac_when_not_needed", func(t *testing.T) {
+		missingElevDir := filepath.Join(t.TempDir(), "missing-elev")
+		a, _, _, _ := setupApp(t, missingElevDir)
+		a.isElevatedFn = func() bool { return false }
+		a.needsElevatedUninstallCleanupFn = func(string) bool { return false }
+		a.runElevatedUninstallCleanupFn = func(string) (uint32, error) {
+			t.Fatal("runElevatedUninstallCleanupFn must not be called when elevated cleanup is not needed")
+			return 0, nil
+		}
+
+		res := a.Uninstall()
+		if !res.OK || res.Issues != 0 {
+			t.Fatalf("expected OK=true Issues=0 without UAC, got %+v", res)
+		}
+	})
+
+	t.Run("non_elevated_uac_cancelled_logs_warning_and_avoids_double_issue_count", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		a, _, _, logs := setupApp(t, elevDir)
+		a.uninstallOps.removeElevatedAutost = func() error {
+			return errors.New("schtasks delete: access denied")
+		}
+		a.isElevatedFn = func() bool { return false }
+		a.needsElevatedUninstallCleanupFn = func(string) bool { return true }
+		a.runElevatedUninstallCleanupFn = func(string) (uint32, error) {
+			return 0, fmt.Errorf("%w: %w", patcher.ErrUACCancelled, windows.ERROR_CANCELLED)
+		}
+
+		res := a.Uninstall()
+		if res.OK || res.Issues != 2 {
+			t.Fatalf("expected OK=false Issues=2 (task + elevDir without double-counting UAC cancel), got %+v", res)
+		}
+		joined := strings.Join(*logs, "\n")
+		if !strings.Contains(joined, "[WARN] Запрос прав администратора (UAC) отменён") {
+			t.Fatalf("expected clear UAC-cancelled warning, got:\n%s", joined)
+		}
+	})
+
+	t.Run("non_elevated_uac_cancelled_still_fails_when_downstream_checks_pass", func(t *testing.T) {
+		missingElevDir := filepath.Join(t.TempDir(), "missing-elev")
+		a, _, _, logs := setupApp(t, missingElevDir)
+		a.isElevatedFn = func() bool { return false }
+		a.needsElevatedUninstallCleanupFn = func(string) bool { return true }
+		a.runElevatedUninstallCleanupFn = func(string) (uint32, error) {
+			return 0, patcher.ErrUACCancelled
+		}
+
+		res := a.Uninstall()
+		if res.OK || res.Issues != 1 {
+			t.Fatalf("expected OK=false Issues=1 when UAC was cancelled, got %+v", res)
+		}
+		if !strings.Contains(strings.Join(*logs, "\n"), "[WARN] Запрос прав администратора (UAC) отменён") {
+			t.Fatalf("expected UAC-cancelled warning in logs, got %v", *logs)
+		}
+	})
+
+	t.Run("already_elevated_cleans_programdata_pac_before_restore_without_uac", func(t *testing.T) {
+		elevDir := filepath.Join(t.TempDir(), "ProgramFilesGravProxy")
+		if err := os.MkdirAll(elevDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		a, _, _, logs := setupApp(t, elevDir)
+		a.isElevatedFn = func() bool { return true }
+		a.runElevatedUninstallCleanupFn = func(string) (uint32, error) {
+			t.Fatal("already-elevated Uninstall must not prompt UAC")
+			return 0, nil
+		}
+		var order []string
+		a.uninstallOps.cleanupProgramDataPAC = func() (int, error) {
+			order = append(order, "programdata")
+			return 2, nil
+		}
+		a.uninstallOps.restoreBrowserPAC = func(string) (patcher.BrowserPACSummary, error) {
+			order = append(order, "restore")
+			return patcher.BrowserPACSummary{}, nil
+		}
+
+		res := a.Uninstall()
+		if !res.OK || res.Issues != 0 {
+			t.Fatalf("expected elevated Uninstall OK=true Issues=0, got %+v (logs=%v)", res, *logs)
+		}
+		if strings.Join(order, ",") != "programdata,restore" {
+			t.Fatalf("expected ProgramData PAC cleanup before RestoreBrowserPACFlags, got order=%v", order)
+		}
+		if _, err := os.Stat(elevDir); !os.IsNotExist(err) {
+			t.Fatalf("expected elevated Uninstall to remove %s directly", elevDir)
+		}
+	})
 }

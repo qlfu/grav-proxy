@@ -1107,6 +1107,8 @@ func FindOpenCodeCLI() string {
 			filepath.Join(la, "Programs", "@opencode-aidesktop", "opencode-cli.exe"),
 			filepath.Join(la, "Programs", "OpenCode", "resources", "opencode-cli.exe"),
 			filepath.Join(la, "Programs", "OpenCode", "resources", "opencode.exe"),
+			filepath.Join(la, "Programs", "ai.opencode.desktop", "resources", "opencode-cli.exe"),
+			filepath.Join(la, "Programs", "ai.opencode.desktop", "resources", "opencode.exe"),
 			filepath.Join(la, "Programs", "ai.opencode.desktop", "opencode-cli.exe"),
 		)
 	}

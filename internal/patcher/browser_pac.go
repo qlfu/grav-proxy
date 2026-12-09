@@ -14,6 +14,7 @@ import (
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
 	"github.com/qlfu/grav-proxy/internal/pac"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -196,6 +197,20 @@ func hasGravProxyPacArg(s string) bool {
 	return false
 }
 
+func hasGravProxyPacArgForBackup(args, backupPACURL string) bool {
+	if hasGravProxyPacArg(args) {
+		return true
+	}
+	if port := pacURLPort(backupPACURL); port > 0 {
+		for _, tok := range tokenizeWindowsCmd(args) {
+			if isGravProxyPacArgForPort(tok.unquoted, port) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func buildHandlerBackup(progID, cmd string, valType uint32, hadHKCU bool, hklmCmd string) BrowserPACHandlerBackup {
 	stripped := stripProxyPacArg(cmd)
 	bakHadHKCU := hadHKCU
@@ -224,19 +239,29 @@ func buildRunBackup(valueName, rawCmd string, valType uint32) BrowserPACRunBacku
 	}
 }
 
-func stripProxyPacArg(s string) string {
+func stripGravPACFlag(s string) (string, bool) {
 	tokens := tokenizeWindowsCmd(s)
 	if len(tokens) == 0 {
-		return ""
+		return "", false
 	}
 	kept := make([]string, 0, len(tokens))
+	changed := false
 	for _, tok := range tokens {
 		if isGravProxyPacArg(tok.unquoted) {
+			changed = true
 			continue
 		}
 		kept = append(kept, tok.raw)
 	}
-	return strings.Join(kept, " ")
+	if !changed {
+		return s, false
+	}
+	return strings.Join(kept, " "), true
+}
+
+func stripProxyPacArg(s string) string {
+	cleaned, _ := stripGravPACFlag(s)
+	return cleaned
 }
 
 func insertPacFlagInTokens(tokens []cmdToken, pacURL string) []string {
@@ -690,6 +715,15 @@ func applyBrowserPACFlagsWithReg(
 	return sum, nil
 }
 
+func oleStrPropChecked(d *ole.IDispatch, name string) (string, error) {
+	v, err := oleutil.GetProperty(d, name)
+	if err != nil {
+		return "", err
+	}
+	defer v.Clear()
+	return v.ToString(), nil
+}
+
 func RestoreBrowserPACFlags(dataDir string) (BrowserPACSummary, error) {
 	return restoreBrowserPACFlagsWith(dataDir, withWScriptShell, defaultRegStore)
 }
@@ -727,19 +761,31 @@ func restoreBrowserPACFlagsWith(
 					restoredIdx[i] = true
 					continue
 				}
-				if !isFileWritable(s.ShortcutPath) {
-					recordErr(fmt.Errorf("shortcut not writable: %s", s.ShortcutPath))
-					continue
-				}
 				scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", s.ShortcutPath)
 				if err != nil {
-					recordErr(err)
+					if !isFileWritable(s.ShortcutPath) {
+						recordErr(fmt.Errorf("shortcut not writable: %s", s.ShortcutPath))
+					} else {
+						recordErr(err)
+					}
 					continue
 				}
 				sc := scVar.ToIDispatch()
 				if sc == nil {
 					_ = scVar.Clear()
 					recordErr(fmt.Errorf("nil IDispatch for shortcut: %s", s.ShortcutPath))
+					continue
+				}
+				if curArgs, propErr := oleStrPropChecked(sc, "Arguments"); propErr == nil {
+					if strings.TrimSpace(curArgs) == strings.TrimSpace(s.Arguments) || !hasGravProxyPacArgForBackup(curArgs, bak.PACURL) {
+						sc.Release()
+						restoredIdx[i] = true
+						continue
+					}
+				}
+				if !isFileWritable(s.ShortcutPath) {
+					sc.Release()
+					recordErr(fmt.Errorf("shortcut not writable: %s", s.ShortcutPath))
 					continue
 				}
 				_, putErr := oleutil.PutProperty(sc, "Arguments", s.Arguments)
@@ -1092,4 +1138,202 @@ func browserPACNeedsReapplyWith(
 		}
 	}
 	return false
+}
+
+func HasNonWritablePatchedBrowserShortcuts(dataDir string) bool {
+	return hasNonWritablePatchedBrowserShortcutsWith(dataDir, withWScriptShell)
+}
+
+func hasNonWritablePatchedBrowserShortcutsWith(
+	dataDir string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	bak, err := loadBrowserPACBackup(dataDir)
+	if err != nil || len(bak.Shortcuts) == 0 {
+		return false
+	}
+	var nonWritable []BrowserPACShortcutBackup
+	for _, s := range bak.Shortcuts {
+		if strings.TrimSpace(s.ShortcutPath) == "" {
+			continue
+		}
+		if _, statErr := os.Stat(s.ShortcutPath); os.IsNotExist(statErr) {
+			continue
+		}
+		if !isFileWritable(s.ShortcutPath) {
+			nonWritable = append(nonWritable, s)
+		}
+	}
+	if len(nonWritable) == 0 {
+		return false
+	}
+
+	needsElevation := false
+	if err := wscriptFn(func(wshell *ole.IDispatch) error {
+		for _, s := range nonWritable {
+			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", s.ShortcutPath)
+			if err != nil {
+				needsElevation = true
+				return nil
+			}
+			sc := scVar.ToIDispatch()
+			if sc == nil {
+				_ = scVar.Clear()
+				needsElevation = true
+				return nil
+			}
+			curArgs, propErr := oleStrPropChecked(sc, "Arguments")
+			sc.Release()
+			if propErr != nil {
+				needsElevation = true
+				return nil
+			}
+			if strings.TrimSpace(curArgs) != strings.TrimSpace(s.Arguments) && hasGravProxyPacArgForBackup(curArgs, bak.PACURL) {
+				needsElevation = true
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return true
+	}
+	return needsElevation
+}
+
+func programDataBrowserShortcutDirs() []string {
+	var dirs []string
+	commonPrograms, err := windows.KnownFolderPath(windows.FOLDERID_CommonPrograms, 0)
+	if err != nil || strings.TrimSpace(commonPrograms) == "" {
+		if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+			commonPrograms = filepath.Join(filepath.Clean(pd), "Microsoft", "Windows", "Start Menu", "Programs")
+		}
+	}
+	if commonPrograms != "" {
+		dirs = append(dirs, filepath.Clean(commonPrograms))
+	}
+
+	publicDesktop, err := windows.KnownFolderPath(windows.FOLDERID_PublicDesktop, 0)
+	if err != nil || strings.TrimSpace(publicDesktop) == "" {
+		publicDesktop = `C:\Users\Public\Desktop`
+	}
+	if publicDesktop != "" {
+		dirs = append(dirs, filepath.Clean(publicDesktop))
+	}
+	return dirs
+}
+
+func collectShortcutFilesNoReparse(dirs []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > 3 || isReparsePoint(dir) {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ent := range entries {
+			p := filepath.Join(dir, ent.Name())
+			if ent.Type()&os.ModeSymlink != 0 || isReparsePoint(p) {
+				continue
+			}
+			if ent.IsDir() {
+				walk(p, depth+1)
+				continue
+			}
+			if !strings.EqualFold(filepath.Ext(ent.Name()), ".lnk") {
+				continue
+			}
+			low := strings.ToLower(filepath.Clean(p))
+			if _, ok := seen[low]; ok {
+				continue
+			}
+			seen[low] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, d := range dirs {
+		if clean := strings.TrimSpace(d); clean != "" {
+			walk(filepath.Clean(clean), 0)
+		}
+	}
+	return out
+}
+
+// Elevated cleanup scans only fixed system-wide shortcut folders and never trusts user-supplied path lists.
+func CleanupProgramDataBrowserPACFlags() (int, error) {
+	return cleanupShortcutDirsPACFlagsWith(programDataBrowserShortcutDirs(), withWScriptShell)
+}
+
+func cleanupShortcutDirsPACFlagsWith(
+	dirs []string,
+	wscriptFn func(func(*ole.IDispatch) error) error,
+) (int, error) {
+	lnkPaths := collectShortcutFilesNoReparse(dirs)
+	if len(lnkPaths) == 0 {
+		return 0, nil
+	}
+
+	cleanedCount := 0
+	var errs []error
+	wErr := wscriptFn(func(wshell *ole.IDispatch) error {
+		for _, lnkPath := range lnkPaths {
+			if isReparsePoint(lnkPath) {
+				continue
+			}
+			scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", lnkPath)
+			if err != nil {
+				continue
+			}
+			sc := scVar.ToIDispatch()
+			if sc == nil {
+				_ = scVar.Clear()
+				continue
+			}
+			curArgs, propErr := oleStrPropChecked(sc, "Arguments")
+			if propErr != nil {
+				sc.Release()
+				continue
+			}
+			cleaned, changed := stripGravPACFlag(curArgs)
+			if !changed {
+				sc.Release()
+				continue
+			}
+			if isReparsePoint(lnkPath) {
+				sc.Release()
+				continue
+			}
+			if !isFileWritable(lnkPath) {
+				sc.Release()
+				errs = append(errs, fmt.Errorf("shortcut not writable: %s", lnkPath))
+				continue
+			}
+			_, putErr := oleutil.PutProperty(sc, "Arguments", cleaned)
+			var saveErr error
+			if putErr == nil {
+				_, saveErr = oleutil.CallMethod(sc, "Save")
+			}
+			sc.Release()
+			if putErr != nil {
+				errs = append(errs, fmt.Errorf("update shortcut %s: %w", lnkPath, putErr))
+				continue
+			}
+			if saveErr != nil {
+				errs = append(errs, fmt.Errorf("save shortcut %s: %w", lnkPath, saveErr))
+				continue
+			}
+			cleanedCount++
+		}
+		return nil
+	})
+	if wErr != nil {
+		errs = append(errs, wErr)
+	}
+	return cleanedCount, errors.Join(errs...)
 }

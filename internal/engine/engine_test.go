@@ -829,11 +829,111 @@ func TestStartWithOptionsContextRespectsCancel(t *testing.T) {
 		Server: "198.51.100.1",
 		Raw:    "smartdns://198.51.100.1",
 	}
-	err := mgr.StartWithOptionsContext(ctx, ep, 28995, VPNOptions{})
-	if !errors.Is(err, context.Canceled) {
+	if err := mgr.StartWithOptionsContext(ctx, ep, 28995, VPNOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 	if mgr.Running() {
 		t.Fatal("manager must not be running after canceled StartWithOptionsContext")
+	}
+}
+
+func TestSingBoxDisableColorAndStripANSI(t *testing.T) {
+	vlessEP := sampleVlessEndpoint()
+	directEP := happ.Endpoint{Kind: happ.KindDirect, Raw: "direct://", Name: "Direct"}
+	smartEP, ok := happ.ParseSmartDNSURL("smartdns://1.1.1.1")
+	if !ok {
+		t.Fatal("ParseSmartDNSURL failed")
+	}
+	for _, ep := range []happ.Endpoint{directEP, smartEP, vlessEP} {
+		cfgBytes, err := BuildConfigJSONWithLocalDNS(ep, 28910, 0, "warn")
+		if err != nil {
+			t.Fatalf("BuildConfigJSONWithLocalDNS(%s): %v", ep.Kind, err)
+		}
+		_, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions(%s): %v", ep.Kind, err)
+		}
+		if opts.Log == nil || !opts.Log.DisableColor {
+			t.Fatalf("expected opts.Log.DisableColor=true for %s, got %+v", ep.Kind, opts.Log)
+		}
+	}
+
+	batchBytes, err := buildSingBoxBatchConfig([]happ.Endpoint{vlessEP}, []int{28911})
+	if err != nil {
+		t.Fatalf("buildSingBoxBatchConfig: %v", err)
+	}
+	_, batchOpts, err := ParseSingBoxOptions(batchBytes)
+	if err != nil {
+		t.Fatalf("ParseSingBoxOptions(batch): %v", err)
+	}
+	if batchOpts.Log == nil || !batchOpts.Log.DisableColor {
+		t.Fatalf("expected batch opts.Log.DisableColor=true, got %+v", batchOpts.Log)
+	}
+
+	colored := "\x1b[31mERROR\x1b[0m[0905] [\x1b[38;5;49m42\x1b[0m 1.25s] dial tcp 149.154.167.220:443: i/o timeout"
+	want := "ERROR[0905] [42 1.25s] dial tcp 149.154.167.220:443: i/o timeout"
+	if got := stripANSI(colored); got != want {
+		t.Fatalf("stripANSI(%q) = %q, want %q", colored, got, want)
+	}
+	if got := stripANSI("\x1b[31mERROR\x1b[0m[0905]"); got != "ERROR[0905]" {
+		t.Fatalf("stripANSI level tag = %q, want %q", got, "ERROR[0905]")
+	}
+
+	var mu sync.Mutex
+	var lines []string
+	adapter := &singBoxLogAdapter{
+		sink: func(_, msg string) {
+			mu.Lock()
+			lines = append(lines, msg)
+			mu.Unlock()
+		},
+	}
+	adapter.WriteMessage(sblog.LevelError, colored)
+	adapter.WriteMessage(sblog.LevelError, "\x1b[31mERROR\x1b[0m[0906] [\x1b[38;5;120m43\x1b[0m 2.50s] dial tcp 149.154.167.220:443: i/o timeout")
+	if len(lines) != 1 {
+		t.Fatalf("expected duplicate colored error across seconds to throttle to 1 line, got %d: %v", len(lines), lines)
+	}
+	if lines[0] != want || strings.Contains(lines[0], "\x1b") || strings.Contains(lines[0], "[31m") || strings.Contains(lines[0], "[38;5;") {
+		t.Fatalf("log adapter leaked ANSI codes: %q", lines[0])
+	}
+
+	cfgBytes, err := BuildConfigJSON(vlessEP, 28912, "fatal")
+	if err != nil {
+		t.Fatalf("BuildConfigJSON: %v", err)
+	}
+	sbCtx, sbOpts, err := ParseSingBoxOptions(cfgBytes)
+	if err != nil {
+		t.Fatalf("ParseSingBoxOptions: %v", err)
+	}
+	inst, err := box.New(box.Options{Context: sbCtx, Options: sbOpts})
+	if err != nil {
+		t.Fatalf("box.New: %v", err)
+	}
+	defer inst.Close()
+
+	mgr := NewManager()
+	var sinkLines []string
+	mgr.SetLogSink(func(_, msg string) {
+		mu.Lock()
+		sinkLines = append(sinkLines, msg)
+		mu.Unlock()
+	})
+	mgr.attachLogSink(inst)
+	if err := inst.LogFactory().Start(); err != nil {
+		t.Fatalf("LogFactory.Start: %v", err)
+	}
+	idCtx := sblog.ContextWithID(context.Background(), sblog.ID{ID: 77, CreatedAt: time.Now()})
+	inst.LogFactory().NewLogger("outbound/direct").ErrorContext(idCtx, "dial tcp 149.154.167.220:443: i/o timeout")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sinkLines) != 1 {
+		t.Fatalf("expected 1 platform log line from sing-box, got %d: %v", len(sinkLines), sinkLines)
+	}
+	if strings.Contains(sinkLines[0], "\x1b") || strings.Contains(sinkLines[0], "[31m") || strings.Contains(sinkLines[0], "[0m") || strings.Contains(sinkLines[0], "[38;5;") {
+		t.Fatalf("sing-box platform log line still contained ANSI escape sequences: %q", sinkLines[0])
+	}
+	if !strings.Contains(sinkLines[0], "149.154.167.220:443") {
+		t.Fatalf("expected original error text in platform log line, got %q", sinkLines[0])
 	}
 }

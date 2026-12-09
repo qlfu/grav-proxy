@@ -2,6 +2,21 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.3.2` — Единый режим «Браузеры и система», авто-UAC для TUN и удаления, фиксы сна, Google Drive и Muse AI
+
+- **Единый выбор маршрутизации браузеров и системы (`frontend/`, `app.go`, `internal/tray`)**:
+  - Конфликтующие чекбоксы Browser PAC и VPN (TUN) объединены в один взаимоисключающий переключатель **«Браузеры и система»** (`Выкл` / `PAC (без UAC)` / `VPN (TUN · UAC)`); при включённом TUN VPN в любом режиме (`ru-blocked` или `global`) браузерный PAC автоматически отключается, а при отказе от UAC браузеры остаются без проксирования вместо тихого переключения на PAC.
+- **Автоматический запрос UAC для установки, включения и удаления TUN VPN (`main.go`, `app.go`, `internal/patcher/elevation.go`, `internal/patcher/browser_pac.go`)**:
+  - Добавлены elevated-помощники `--setup-vpn [--no-autostart]` и `--cleanup-elevated` (через `ShellExecuteExW` с ожиданием завершения `LaunchElevatedWait` и проверкой интерактивного пользователя `VerifySameInteractiveUser`), чтобы не запускать установщик вручную от администратора ни при настройке TUN VPN, ни при нажатии **«Удалить»** (полная очистка `%ProgramFiles%\GravProxy`, задачи `GravProxyTray` и защищённых ярлыков в `ProgramData`).
+  - Исправлена ошибка кода 4 при установке защищённой копии в `Program Files`: в `SetAdminOnlyFileDACL` добавлены права `READ_CONTROL | FILE_READ_ATTRIBUTES` и удержание `runtime.KeepAlive`, в `readRegularFileNoReparse` — `FILE_SHARE_DELETE`; `restoreBrowserPACFlagsWith` сначала проверяет ярлыки только на чтение и не прерывает удаление на неизменённых ярлыках `ProgramData`.
+- **Надёжность TUN VPN, маршрутизация и обход (`internal/engine`, `internal/pac`, `internal/tray`, `internal/patcher`)**:
+  - В TUN VPN (`ru-blocked` и `global`) заблокирован проксируемый QUIC (`udp:443`) для всех не-HTTP upstream-узлов, чтобы браузеры корректно переходили на TCP поверх туннеля.
+  - Исправлено восстановление TUN после выхода из сна и смены сети: служба трея ожидает появления физического интернета и переподключает текущий узел без его бана.
+  - В режиме `global` добавлены `VPNTelegramCIDRs` и `pac.YouTubeDomains` перед правилами `geoip-ru -> direct-out` (устраняет таймауты Telegram DC и российских GGC-кешей); отключены ANSI-коды цветов в логах `sing-box` (`DisableColor = true` + очистка в адаптере логов).
+  - Добавлены домены **Google Drive / GGC video** (`drive.google.com`, `c.drive.google.com`, `drive.usercontent.google.com`, `docs.googleusercontent.com`) для корректной работы видео Google Drive и `yt-dlp`, домены **Muse AI / Meta AI** (`muse.ai`, `meta.ai`, `api.meta.ai`, `meta.com`, `llama.com`, `api.llama.com`, `fbsbx.com`), а также поиск встроенного CLI **OpenCode Desktop** (`ai.opencode.desktop\resources\opencode-cli.exe`).
+
+---
+
 ## `v2.3.1` — Аудит безопасности, усиление автообновителя, TUN VPN, стабильности и UI
 
 - **Безопасность автообновителя, elevated-путей, control-API и автозапуска (`internal/updater`, `internal/pac`, `internal/patcher`, `app.go`, `SECURITY.md`, `.github/workflows/release.yml`)**:

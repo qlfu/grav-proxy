@@ -140,6 +140,18 @@ var VPNRussianDirectSuffixes = []string{
 	"habr.com",
 }
 
+var VPNTelegramCIDRs = []string{
+	"149.154.160.0/20",
+	"91.108.4.0/22",
+	"91.108.8.0/22",
+	"91.108.12.0/22",
+	"91.108.16.0/22",
+	"91.108.20.0/22",
+	"91.108.56.0/22",
+	"91.105.192.0/23",
+	"185.76.151.0/24",
+}
+
 func parseIPLiteral(host string) (netip.Addr, bool) {
 	h := strings.TrimSpace(host)
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
@@ -426,7 +438,7 @@ func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPN
 		}
 	}
 
-	// sing-box http outbound supports TCP only (ListenPacket returns os.ErrInvalid); reject proxied UDP for fast TCP fallback.
+	// sing-box http outbound is TCP-only (reject all proxied UDP); non-HTTP tunnels reject proxied UDP:443 so QUIC falls back cleanly to TCP while keeping non-443 UDP intact.
 	isHTTPUpstream := xraySocksPort == 0 && isHTTPUpstreamEndpoint(ep)
 	routeRules := []any{
 		map[string]any{"action": "sniff"},
@@ -443,7 +455,7 @@ func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPN
 			udpReject["network"] = "udp"
 			udpReject["action"] = "reject"
 			routeRules = append(routeRules, udpReject)
-		} else if xraySocksPort > 0 {
+		} else {
 			quicReject := make(map[string]any, len(match)+3)
 			for k, v := range match {
 				quicReject[k] = v
@@ -503,6 +515,9 @@ func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPN
 			})
 		}
 
+		// Telegram DC IPs and ISP-hosted Google GGC video nodes can appear in geoip-ru; proxy them on tun-in before RU direct rules.
+		appendProxiedRule(map[string]any{"inbound": []string{"tun-in"}, "ip_cidr": VPNTelegramCIDRs})
+		appendProxiedRule(map[string]any{"inbound": []string{"tun-in"}, "domain_suffix": pac.YouTubeDomains})
 		routeRules = append(routeRules, map[string]any{
 			"domain_suffix": VPNRussianDirectSuffixes,
 			"outbound":      "direct-out",
@@ -524,7 +539,7 @@ func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPN
 				"network": "udp",
 				"action":  "reject",
 			})
-		} else if xraySocksPort > 0 {
+		} else {
 			routeRules = append(routeRules, map[string]any{
 				"network": "udp",
 				"port":    443,
@@ -562,6 +577,8 @@ func buildSingBoxTUNConfigWithResolved(ep happ.Endpoint, listenPort int, vpn VPN
 		if len(blockedDomainRS) > 0 {
 			appendProxiedRule(map[string]any{"rule_set": blockedDomainRS})
 		}
+		// Keep Telegram DC IPs proxied on tun-in even offline without .srs rule-sets.
+		appendProxiedRule(map[string]any{"inbound": []string{"tun-in"}, "ip_cidr": VPNTelegramCIDRs})
 		if len(blockedIPRS) > 0 {
 			appendProxiedRule(map[string]any{"rule_set": blockedIPRS})
 		}

@@ -4,12 +4,15 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -393,6 +396,34 @@ func TestRemoveElevatedTrayAutostartErrorClassification(t *testing.T) {
 	}
 }
 
+func TestHasElevatedTrayAutostartFromOutput(t *testing.T) {
+	exitErr := errors.New("exit status 1")
+	cases := []struct {
+		name string
+		err  error
+		out  []byte
+		want bool
+	}{
+		{"success_with_output", nil, []byte("TaskName: \\GravProxyTray\r\n"), true},
+		{"success_empty_output", nil, nil, true},
+		{"english_access_denied", exitErr, []byte("ERROR: Access is denied.\r\n"), true},
+		{"russian_access_denied", exitErr, []byte("Ошибка: Отказано в доступе.\r\n"), true},
+		{"unknown_error_fails_safe", exitErr, []byte("ERROR: Unexpected failure.\r\n"), true},
+		{"english_file_not_found", exitErr, []byte("ERROR: The system cannot find the file specified.\r\n"), false},
+		{"english_task_not_exist", exitErr, []byte("ERROR: The specified task name \"GravProxyTray\" does not exist in the system.\r\n"), false},
+		{"russian_file_not_found", exitErr, []byte("Ошибка: Не удается найти указанный файл.\r\n"), false},
+		{"russian_file_not_found_yo", exitErr, []byte("Ошибка: Не удаётся найти указанный файл.\r\n"), false},
+		{"russian_task_not_exist", exitErr, []byte("Ошибка: Указанное имя задачи \"GravProxyTray\" не существует в системе.\r\n"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasElevatedTrayAutostartFromOutput(tc.err, tc.out); got != tc.want {
+				t.Fatalf("hasElevatedTrayAutostartFromOutput(%v, %q) = %v, want %v", tc.err, tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVolumeRootDACLAndSubstDetection(t *testing.T) {
 	if daclVolumeRootIsAdminSafe(nil) {
 		t.Fatal("nil volume root DACL must be rejected")
@@ -756,5 +787,356 @@ func TestFormatSchtasksErrorDecodesConsoleOutput(t *testing.T) {
 	gotEmpty := formatSchtasksError("schtasks create", baseErr, []byte("   \r\n"))
 	if !errors.Is(gotEmpty, baseErr) || strings.Contains(gotEmpty.Error(), "()") {
 		t.Fatalf("unexpected empty-output schtasks error: %v", gotEmpty)
+	}
+}
+
+func TestShellExecuteInfoWLayout(t *testing.T) {
+	var sei shellExecuteInfoW
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	switch ptrSize {
+	case 8:
+		if got := unsafe.Sizeof(sei); got != 112 {
+			t.Fatalf("sizeof(shellExecuteInfoW) = %d, want 112 on 64-bit", got)
+		}
+		if got := unsafe.Offsetof(sei.hInstApp); got != 56 {
+			t.Fatalf("offsetof(hInstApp) = %d, want 56 on 64-bit", got)
+		}
+		if got := unsafe.Offsetof(sei.hProcess); got != 104 {
+			t.Fatalf("offsetof(hProcess) = %d, want 104 on 64-bit", got)
+		}
+	case 4:
+		if got := unsafe.Sizeof(sei); got != 60 {
+			t.Fatalf("sizeof(shellExecuteInfoW) = %d, want 60 on 32-bit", got)
+		}
+		if got := unsafe.Offsetof(sei.hInstApp); got != 32 {
+			t.Fatalf("offsetof(hInstApp) = %d, want 32 on 32-bit", got)
+		}
+		if got := unsafe.Offsetof(sei.hProcess); got != 56 {
+			t.Fatalf("offsetof(hProcess) = %d, want 56 on 32-bit", got)
+		}
+	default:
+		t.Fatalf("unexpected pointer size: %d", ptrSize)
+	}
+}
+
+func TestShouldHideElevatedWindow(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"nil", nil, false},
+		{"empty", []string{}, false},
+		{"gui_arg", []string{"--gui"}, false},
+		{"partial_match_rejected", []string{"--setup-vpn-extra"}, false},
+		{"tray", []string{"--tray"}, true},
+		{"setup_vpn", []string{"--setup-vpn"}, true},
+		{"setup_vpn_case_insensitive", []string{"--Setup-VPN"}, true},
+		{"tray_with_other_args", []string{"--foo", "--tray"}, true},
+		{"setup_vpn_with_other_args", []string{"--foo", "--setup-vpn", "bar"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldHideElevatedWindow(tc.args); got != tc.want {
+				t.Fatalf("shouldHideElevatedWindow(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsUACCancelled(t *testing.T) {
+	if !IsUACCancelled(ErrUACCancelled) {
+		t.Fatal("expected IsUACCancelled(ErrUACCancelled) = true")
+	}
+	if !IsUACCancelled(fmt.Errorf("elevate: %w", ErrUACCancelled)) {
+		t.Fatal("expected IsUACCancelled(wrapped ErrUACCancelled) = true")
+	}
+	if !IsUACCancelled(windows.ERROR_CANCELLED) {
+		t.Fatal("expected IsUACCancelled(ERROR_CANCELLED) = true")
+	}
+	if !IsUACCancelled(fmt.Errorf("shell32: %w", windows.ERROR_CANCELLED)) {
+		t.Fatal("expected IsUACCancelled(wrapped ERROR_CANCELLED) = true")
+	}
+	if IsUACCancelled(nil) {
+		t.Fatal("expected IsUACCancelled(nil) = false")
+	}
+	if IsUACCancelled(errors.New("unrelated")) {
+		t.Fatal("expected IsUACCancelled(unrelated) = false")
+	}
+	if IsUACCancelled(windows.ERROR_ACCESS_DENIED) {
+		t.Fatal("expected IsUACCancelled(ERROR_ACCESS_DENIED) = false")
+	}
+}
+
+func TestLaunchElevatedWaitWith(t *testing.T) {
+	const exe = `C:\Program Files\GravProxy\GravProxy.exe`
+	const fakeHandle = windows.Handle(0x1234)
+	wantMask := uint32(seeMaskNoCloseProcess | seeMaskNoAsync | seeMaskFlagNoUI)
+
+	t.Run("success hidden setup-vpn default timeout", func(t *testing.T) {
+		var gotWaitMs uint32
+		var closed windows.Handle
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(sei *shellExecuteInfoW) (bool, error) {
+				if sei.cbSize != uint32(unsafe.Sizeof(shellExecuteInfoW{})) {
+					t.Fatalf("cbSize = %d, want %d", sei.cbSize, unsafe.Sizeof(shellExecuteInfoW{}))
+				}
+				if sei.fMask != wantMask {
+					t.Fatalf("fMask = 0x%x, want 0x%x", sei.fMask, wantMask)
+				}
+				if got := windows.UTF16PtrToString(sei.lpVerb); got != "runas" {
+					t.Fatalf("lpVerb = %q, want runas", got)
+				}
+				if got := windows.UTF16PtrToString(sei.lpFile); got != exe {
+					t.Fatalf("lpFile = %q, want %q", got, exe)
+				}
+				if got := windows.UTF16PtrToString(sei.lpParameters); got != "--setup-vpn" {
+					t.Fatalf("lpParameters = %q, want --setup-vpn", got)
+				}
+				if got := windows.UTF16PtrToString(sei.lpDirectory); got != `C:\Program Files\GravProxy` {
+					t.Fatalf("lpDirectory = %q", got)
+				}
+				if sei.nShow != swHide {
+					t.Fatalf("nShow = %d, want %d", sei.nShow, swHide)
+				}
+				sei.hProcess = fakeHandle
+				return true, nil
+			},
+			waitSingle: func(h windows.Handle, waitMs uint32) (uint32, error) {
+				if h != fakeHandle {
+					t.Fatalf("wait handle = %v, want %v", h, fakeHandle)
+				}
+				gotWaitMs = waitMs
+				return windows.WAIT_OBJECT_0, nil
+			},
+			getExitCode: func(h windows.Handle, code *uint32) error {
+				*code = 0
+				return nil
+			},
+			closeHandle: func(h windows.Handle) error {
+				closed = h
+				return nil
+			},
+		}
+		code, err := launchElevatedWaitWith(exe, 0, []string{"--setup-vpn"}, ops)
+		if err != nil || code != 0 {
+			t.Fatalf("got code=%d err=%v, want 0 nil", code, err)
+		}
+		if gotWaitMs != 30000 {
+			t.Fatalf("default waitMs = %d, want 30000", gotWaitMs)
+		}
+		if closed != fakeHandle {
+			t.Fatalf("closed handle = %v, want %v", closed, fakeHandle)
+		}
+	})
+
+	t.Run("success normal window non-zero exit code", func(t *testing.T) {
+		var gotShow int32
+		var gotWaitMs uint32
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(sei *shellExecuteInfoW) (bool, error) {
+				gotShow = sei.nShow
+				sei.hProcess = fakeHandle
+				return true, nil
+			},
+			waitSingle: func(_ windows.Handle, waitMs uint32) (uint32, error) {
+				gotWaitMs = waitMs
+				return windows.WAIT_OBJECT_0, nil
+			},
+			getExitCode: func(_ windows.Handle, code *uint32) error {
+				*code = 7
+				return nil
+			},
+			closeHandle: func(windows.Handle) error { return nil },
+		}
+		code, err := launchElevatedWaitWith(exe, 5*time.Second, []string{"--gui"}, ops)
+		if err != nil || code != 7 {
+			t.Fatalf("got code=%d err=%v, want 7 nil", code, err)
+		}
+		if gotShow != swNormal || gotWaitMs != 5000 {
+			t.Fatalf("got show=%d waitMs=%d, want %d 5000", gotShow, gotWaitMs, swNormal)
+		}
+	})
+
+	t.Run("uac cancelled wraps ErrUACCancelled", func(t *testing.T) {
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(*shellExecuteInfoW) (bool, error) {
+				return false, windows.ERROR_CANCELLED
+			},
+		}
+		_, err := launchElevatedWaitWith(exe, time.Second, []string{"--setup-vpn"}, ops)
+		if !IsUACCancelled(err) || !errors.Is(err, ErrUACCancelled) || !errors.Is(err, windows.ERROR_CANCELLED) {
+			t.Fatalf("expected UAC cancelled wrapped error, got %v", err)
+		}
+	})
+
+	t.Run("shell execute error not uac cancelled", func(t *testing.T) {
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(*shellExecuteInfoW) (bool, error) {
+				return false, windows.ERROR_FILE_NOT_FOUND
+			},
+		}
+		_, err := launchElevatedWaitWith(exe, time.Second, nil, ops)
+		if err == nil || IsUACCancelled(err) || !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("zero process handle fails", func(t *testing.T) {
+		waited := false
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(*shellExecuteInfoW) (bool, error) { return true, nil },
+			waitSingle: func(windows.Handle, uint32) (uint32, error) {
+				waited = true
+				return windows.WAIT_OBJECT_0, nil
+			},
+		}
+		_, err := launchElevatedWaitWith(exe, time.Second, nil, ops)
+		if err == nil || waited {
+			t.Fatalf("expected error without waiting on nil handle: err=%v waited=%v", err, waited)
+		}
+	})
+
+	t.Run("wait timeout closes handle", func(t *testing.T) {
+		closed := false
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(sei *shellExecuteInfoW) (bool, error) {
+				sei.hProcess = fakeHandle
+				return true, nil
+			},
+			waitSingle: func(windows.Handle, uint32) (uint32, error) {
+				return uint32(windows.WAIT_TIMEOUT), nil
+			},
+			closeHandle: func(windows.Handle) error {
+				closed = true
+				return nil
+			},
+		}
+		_, err := launchElevatedWaitWith(exe, 2*time.Second, nil, ops)
+		if err == nil || !strings.Contains(err.Error(), "timed out") || !closed {
+			t.Fatalf("expected timeout error and closed handle: err=%v closed=%v", err, closed)
+		}
+	})
+
+	t.Run("wait error and exit code error close handle", func(t *testing.T) {
+		closed := 0
+		opsWaitErr := elevatedWaitOps{
+			shellExecuteEx: func(sei *shellExecuteInfoW) (bool, error) {
+				sei.hProcess = fakeHandle
+				return true, nil
+			},
+			waitSingle: func(windows.Handle, uint32) (uint32, error) {
+				return windows.WAIT_FAILED, windows.ERROR_INVALID_HANDLE
+			},
+			closeHandle: func(windows.Handle) error {
+				closed++
+				return nil
+			},
+		}
+		if _, err := launchElevatedWaitWith(exe, time.Second, nil, opsWaitErr); !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+			t.Fatalf("expected wrapped wait error, got %v", err)
+		}
+
+		opsExitErr := elevatedWaitOps{
+			shellExecuteEx: func(sei *shellExecuteInfoW) (bool, error) {
+				sei.hProcess = fakeHandle
+				return true, nil
+			},
+			waitSingle: func(windows.Handle, uint32) (uint32, error) {
+				return windows.WAIT_OBJECT_0, nil
+			},
+			getExitCode: func(windows.Handle, *uint32) error {
+				return windows.ERROR_ACCESS_DENIED
+			},
+			closeHandle: func(windows.Handle) error {
+				closed++
+				return nil
+			},
+		}
+		if _, err := launchElevatedWaitWith(exe, time.Second, nil, opsExitErr); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("expected wrapped exit code error, got %v", err)
+		}
+		if closed != 2 {
+			t.Fatalf("expected handle closed twice, got %d", closed)
+		}
+	})
+
+	t.Run("empty exe path rejected", func(t *testing.T) {
+		called := false
+		ops := elevatedWaitOps{
+			shellExecuteEx: func(*shellExecuteInfoW) (bool, error) {
+				called = true
+				return true, nil
+			},
+		}
+		if _, err := launchElevatedWaitWith("   ", time.Second, nil, ops); err == nil || called {
+			t.Fatalf("expected empty exe rejection without calling ShellExecuteExW: err=%v called=%v", err, called)
+		}
+	})
+}
+
+func TestVerifySameInteractiveUserWrapper(t *testing.T) {
+	if !IsProcessElevated() {
+		if err := VerifySameInteractiveUser(); err != nil {
+			t.Fatalf("VerifySameInteractiveUser when non-elevated = %v, want nil", err)
+		}
+	}
+}
+
+func TestSetAdminOnlyFileDACLRealHandleAccess(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "sample.exe")
+	if err := os.WriteFile(filePath, []byte("MZtest"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	userSD, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + tu.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	defer runtime.KeepAlive(userSD)
+	userDACL, _, err := userSD.DACL()
+	if err != nil || userDACL == nil {
+		t.Fatalf("DACL: %v", err)
+	}
+
+	baseOps := defaultAdminDACLOps()
+	var gotAccess uint32
+	ops := baseOps
+	ops.openHandle = func(path string, access uint32) (windows.Handle, error) {
+		gotAccess = access
+		return baseOps.openHandle(path, access)
+	}
+	// Substitute only the owner/DACL payload with the current user's SID so real Win32 SetSecurityInfo runs without admin rights.
+	ops.setSecurityInfo = func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, _ *windows.SID, _ *windows.ACL) error {
+		return baseOps.setSecurityInfo(h, secInfo, tu.User.Sid, userDACL)
+	}
+
+	const wantRequired = windows.WRITE_DAC | windows.WRITE_OWNER | windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
+	for _, target := range []string{dir, filePath} {
+		gotAccess = 0
+		if err := setAdminOnlyFileDACLWith(target, true, ops); err != nil {
+			t.Fatalf("setAdminOnlyFileDACLWith(real %q) failed: %v", target, err)
+		}
+		if gotAccess&wantRequired != wantRequired {
+			t.Fatalf("openHandle(%q) access=0x%x, missing required mask 0x%x", target, gotAccess, wantRequired)
+		}
+	}
+}
+
+func TestReadRegularFileNoReparseOnRunningExe(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	raw, err := readRegularFileNoReparse(exe)
+	if err != nil {
+		t.Fatalf("readRegularFileNoReparse(self exe %q) failed: %v", exe, err)
+	}
+	if len(raw) < 2 || raw[0] != 'M' || raw[1] != 'Z' {
+		t.Fatalf("expected PE/MZ bytes from running exe, got len=%d", len(raw))
 	}
 }

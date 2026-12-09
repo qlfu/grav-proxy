@@ -23,7 +23,7 @@ var (
 )
 
 const (
-	AppVersion     = "2.3.1"
+	AppVersion     = "2.3.2"
 	GitHubRepo     = "qlfu/grav-proxy"
 	DefaultProxyPt = 28080
 	DefaultPACPt   = 28081

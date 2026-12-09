@@ -56,6 +56,17 @@ type App struct {
 	ensureElevatedCopyFn   func(srcExe string) (string, error)
 	checkUpdateElevationFn func(curExe string, elevated bool) error
 	scheduleSelfCleanupFn  func(cleanupTempExe, selfExe, dataDir string, pendingSelfDelete bool)
+	runElevatedVPNSetupFn  func(selfExe string, registerAutostart bool, proxyPort, pacPort int) (bool, uint32, error)
+	elevatedBinMatchesFn   func(selfExe string) bool
+	stopRunningTrayFn      func(dataDir string, proxyPort, pacPort int)
+	startPlainTrayFn       func(installedExe, dataDir string, proxyPort int) bool
+	startElevatedTrayFn    func(elevExe, dataDir string, proxyPort, pacPort int) bool
+	setTrayAutostartFn              func(exe string) error
+	setElevatedAutostartFn          func(exe string) error
+	disableTrayAutostartFn          func()
+	needsElevatedUninstallCleanupFn func(dataDir string) bool
+	runElevatedUninstallCleanupFn   func(selfExe string) (uint32, error)
+	uninstallOps                    *uninstallSystemOps
 }
 
 const (
@@ -147,6 +158,154 @@ func (a *App) ensureElevatedBinaryCopy(srcExe string) (string, error) {
 		return a.ensureElevatedCopyFn(srcExe)
 	}
 	return patcher.EnsureElevatedBinaryCopy(srcExe)
+}
+
+func isBrowserPACCoveredByVPN(cfg config.Config) bool {
+	return cfg.Components.VPNTun && cfg.Mode != "smartdns"
+}
+
+func isTrayStatusAdmin(st map[string]any) bool {
+	if st == nil {
+		return false
+	}
+	if adm, ok := st["isAdmin"].(bool); ok {
+		return adm
+	}
+	adm, _ := st["trayAdmin"].(bool)
+	return adm
+}
+
+func (a *App) runElevatedVPNSetup(selfExe string, registerAutostart bool, proxyPort, pacPort int) (bool, uint32, error) {
+	if a.runElevatedVPNSetupFn != nil {
+		return a.runElevatedVPNSetupFn(selfExe, registerAutostart, proxyPort, pacPort)
+	}
+	return runElevatedVPNSetup(selfExe, registerAutostart, proxyPort, pacPort)
+}
+
+func (a *App) needsElevatedUninstallCleanup(dataDir string) bool {
+	if a.needsElevatedUninstallCleanupFn != nil {
+		return a.needsElevatedUninstallCleanupFn(dataDir)
+	}
+	return needsElevatedUninstallCleanup(dataDir)
+}
+
+func needsElevatedUninstallCleanup(dataDir string) bool {
+	return needsElevatedUninstallCleanupWith(
+		dataDir,
+		patcher.ElevatedInstallDir,
+		func(p string) bool {
+			_, err := os.Stat(p)
+			return err == nil
+		},
+		patcher.HasElevatedTrayAutostart,
+		patcher.HasNonWritablePatchedBrowserShortcuts,
+	)
+}
+
+func needsElevatedUninstallCleanupWith(
+	dataDir string,
+	elevatedInstallDirFn func() string,
+	pathExistsFn func(string) bool,
+	hasElevatedAutostartFn func() bool,
+	hasNonWritableShortcutsFn func(string) bool,
+) bool {
+	if elevatedInstallDirFn != nil && pathExistsFn != nil {
+		if elevDir := strings.TrimSpace(elevatedInstallDirFn()); elevDir != "" && pathExistsFn(elevDir) {
+			return true
+		}
+	}
+	if hasElevatedAutostartFn != nil && hasElevatedAutostartFn() {
+		return true
+	}
+	if hasNonWritableShortcutsFn != nil && hasNonWritableShortcutsFn(dataDir) {
+		return true
+	}
+	return false
+}
+
+func (a *App) runElevatedUninstallCleanup(selfExe string) (uint32, error) {
+	if a.runElevatedUninstallCleanupFn != nil {
+		return a.runElevatedUninstallCleanupFn(selfExe)
+	}
+	return runElevatedUninstallCleanup(selfExe)
+}
+
+func (a *App) hasMatchingElevatedBinary(selfExe string) bool {
+	if a.elevatedBinMatchesFn != nil {
+		return a.elevatedBinMatchesFn(selfExe)
+	}
+	elevBin := strings.TrimSpace(patcher.ElevatedBinaryPath())
+	if elevBin == "" {
+		return false
+	}
+	st, err := os.Stat(elevBin)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	return patcher.IsAdminProtectedPath(elevBin) && filesMatchSHA256(selfExe, elevBin)
+}
+
+func (a *App) stopRunningTray(dataDir string, proxyPort, pacPort int) {
+	if a.stopRunningTrayFn != nil {
+		a.stopRunningTrayFn(dataDir, proxyPort, pacPort)
+		return
+	}
+	if isLoopbackOpen(pacPort, 150*time.Millisecond) {
+		_ = a.sendTrayControl(dataDir, pacPort, "/_ctl/stop")
+		time.Sleep(350 * time.Millisecond)
+	}
+	_ = patcher.StopGravProxyTrayProcesses(dataDir)
+	_ = waitPortsClosed(proxyPort, pacPort, 1500*time.Millisecond)
+}
+
+func (a *App) startPlainTrayProxy(installedExe, dataDir string, proxyPort int) bool {
+	if a.startPlainTrayFn != nil {
+		return a.startPlainTrayFn(installedExe, dataDir, proxyPort)
+	}
+	return ensureTrayProxyUpWaitWithReplace(installedExe, dataDir, proxyPort, 0, 6*time.Second, true)
+}
+
+func (a *App) startElevatedTrayProxy(elevExe, dataDir string, proxyPort, pacPort int) bool {
+	if a.startElevatedTrayFn != nil {
+		return a.startElevatedTrayFn(elevExe, dataDir, proxyPort, pacPort)
+	}
+	return ensureTrayProxyUpWaitWithReplace(elevExe, dataDir, proxyPort, pacPort, 25*time.Second, true)
+}
+
+func (a *App) setTrayAutostart(exe string) error {
+	if a.setTrayAutostartFn != nil {
+		return a.setTrayAutostartFn(exe)
+	}
+	return patcher.SetTrayAutostart(exe)
+}
+
+func (a *App) setElevatedTrayAutostart(exe string) error {
+	if a.setElevatedAutostartFn != nil {
+		return a.setElevatedAutostartFn(exe)
+	}
+	return patcher.SetElevatedTrayAutostart(exe)
+}
+
+func (a *App) waitForTUNActive(dataDir string, pacPort int, maxWait time.Duration) bool {
+	if maxWait <= 0 {
+		maxWait = 4 * time.Second
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		if st := a.queryTrayStatus(dataDir, pacPort); st != nil {
+			if ta, _ := st["tunActive"].(bool); ta {
+				return true
+			}
+			// Non-elevated tray cannot bring up TUN; fail fast.
+			if !isTrayStatusAdmin(st) {
+				return false
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func (a *App) callScheduleSelfCleanup(cleanupTempExe, selfExe, dataDir string, pendingSelfDelete bool) {
@@ -807,7 +966,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		cfg.PACMode = "browser"
 	}
 	cfg.VPNMode = engine.NormalizeVPNMode(req.VPNMode)
-	if cfg.Components.VPNTun && cfg.Mode != "smartdns" && cfg.VPNMode == engine.VPNModeGlobal {
+	if isBrowserPACCoveredByVPN(cfg) {
 		cfg.Components.BrowserPAC = false
 		cfg.Components.YouTubePAC = false
 		req.BrowserPAC = false
@@ -976,7 +1135,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		}
 	}
 
-	wantVPNTun := cfg.Components.VPNTun && cfg.Mode != "smartdns"
+	wantVPNTun := isBrowserPACCoveredByVPN(cfg)
 	if cfg.Components.VPNTun && cfg.Mode == "smartdns" {
 		a.log("  [INFO] Режим VPN (TUN) пропущен в SmartDNS (доступен только в VLESS / прокси)")
 	}
@@ -987,7 +1146,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 			proxyForRS = fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
 		}
 		rsCtx, rsCancel := context.WithTimeout(context.Background(), 35*time.Second)
-		rsSum := engine.EnsureRuleSets(rsCtx, dataDir, proxyForRS, false)
+		rsSum := a.ensureRuleSets(rsCtx, dataDir, proxyForRS, false)
 		rsCancel()
 		if rsSum.Ready > 0 {
 			a.log(fmt.Sprintf("  [OK] Списки маршрутизации VPN (.srs): готовы %d/%d (обновлено: %d)", rsSum.Ready, rsSum.Total, rsSum.Updated))
@@ -997,20 +1156,24 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	}
 
 	a.setProgress(42, "Остановка предыдущего прокси...")
-	if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
-		_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
-		time.Sleep(350 * time.Millisecond)
+	if a.stopRunningTrayFn != nil {
+		a.stopRunningTrayFn(dataDir, cfg.ProxyPort, cfg.PACPort)
+	} else {
+		if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+			_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
+			time.Sleep(350 * time.Millisecond)
+		}
+		if n := patcher.StopGravProxyTrayProcesses(dataDir); n > 0 {
+			a.log(fmt.Sprintf("  [OK] Остановлен предыдущий процесс трея (%d)", n))
+		}
+		if n := patcher.StopLegacyAgProxyProcesses(); n > 0 {
+			a.log(fmt.Sprintf("  [OK] Остановлены процессы v1.x (%d)", n))
+		}
+		if !waitPortsClosed(cfg.ProxyPort, cfg.PACPort, 1500*time.Millisecond) {
+			a.log(fmt.Sprintf("  [WARN] Предыдущий трей не освободил порты :%d / :%d за отведённое время — запускаю новый с флагом --replace", cfg.ProxyPort, cfg.PACPort))
+		}
+		patcher.CleanupLegacyStartupEntries()
 	}
-	if n := patcher.StopGravProxyTrayProcesses(dataDir); n > 0 {
-		a.log(fmt.Sprintf("  [OK] Остановлен предыдущий процесс трея (%d)", n))
-	}
-	if n := patcher.StopLegacyAgProxyProcesses(); n > 0 {
-		a.log(fmt.Sprintf("  [OK] Остановлены процессы v1.x (%d)", n))
-	}
-	if !waitPortsClosed(cfg.ProxyPort, cfg.PACPort, 1500*time.Millisecond) {
-		a.log(fmt.Sprintf("  [WARN] Предыдущий трей не освободил порты :%d / :%d за отведённое время — запускаю новый с флагом --replace", cfg.ProxyPort, cfg.PACPort))
-	}
-	patcher.CleanupLegacyStartupEntries()
 
 	a.setProgress(45, "Сохранение конфигурации...")
 	if err := config.SaveToDir(dataDir, cfg); err != nil {
@@ -1027,10 +1190,11 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	} else {
 		a.log("  [OK] Установлен " + installedExe)
 	}
+	elevated := a.isElevated()
 	elevatedExe := ""
 	var elevCopyErr error
-	if patcher.IsProcessElevated() && (wantVPNTun || req.Tray) {
-		elevatedExe, elevCopyErr = patcher.EnsureElevatedBinaryCopy(selfExe)
+	if elevated && (wantVPNTun || req.Tray) {
+		elevatedExe, elevCopyErr = a.ensureElevatedBinaryCopy(selfExe)
 		if elevCopyErr != nil {
 			a.log("  [WARN] Не удалось установить защищённую копию в Program Files: " + elevCopyErr.Error())
 		} else {
@@ -1044,25 +1208,19 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		a.setProgress(55, "Запуск встроенного прокси и трея...")
 		a.setStep("tray", "active", "...")
 		if wantVPNTun {
-			if patcher.IsProcessElevated() {
+			if elevated {
 				if elevatedExe == "" {
 					a.log("  [WARN] Автозапуск с правами UAC пропущен: защищённая копия в Program Files недоступна")
-					_ = patcher.SetTrayAutostart(installedExe)
-				} else if err := patcher.SetElevatedTrayAutostart(elevatedExe); err != nil {
+					_ = a.setTrayAutostart(installedExe)
+				} else if err := a.setElevatedTrayAutostart(elevatedExe); err != nil {
 					a.log("  [WARN] Автозапуск с правами UAC (Планировщик): " + err.Error())
-					_ = patcher.SetTrayAutostart(installedExe)
+					_ = a.setTrayAutostart(installedExe)
 				} else {
 					a.log("  [OK] Настроен автозапуск GravProxy (TUN VPN, защищённая задача Планировщика без окна UAC)")
 				}
-			} else {
-				if err := patcher.SetTrayAutostart(installedExe); err != nil {
-					a.log("  [WARN] Автозапуск: " + err.Error())
-				} else {
-					a.log("  [INFO] Автозапуск без UAC; для автостарта TUN при входе в Windows нажмите «Обновить» один раз от администратора")
-				}
 			}
 		} else {
-			if err := patcher.SetTrayAutostart(installedExe); err != nil {
+			if err := a.setTrayAutostart(installedExe); err != nil {
 				a.log("  [WARN] Автозапуск: " + err.Error())
 			} else {
 				a.log("  [OK] Настроен автозапуск GravProxy (--tray)")
@@ -1071,33 +1229,60 @@ func (a *App) Install(req InstallRequest) ActionResult {
 
 		trayUp := false
 		trayErrLogged := false
-		if patcher.IsProcessElevated() && elevCopyErr != nil {
+		vpnElevFailed := false
+		if elevated && elevCopyErr != nil {
 			a.log("  [FAIL] Трей не запущен: не удалось обновить защищённую копию в Program Files (" + elevCopyErr.Error() + ")")
 			a.setStep("tray", "fail", "ошибка")
 			issues++
 			trayErrLogged = true
-		} else if wantVPNTun && !patcher.IsProcessElevated() {
-			a.log("  [INFO] Запрашиваю права администратора (UAC) для создания виртуального TUN-адаптера...")
-			trayUp = ensureElevatedTrayProxyUpWithReplace(selfExe, dataDir, cfg.ProxyPort, cfg.PACPort, true)
-			if !trayUp {
-				a.log("  [WARN] Защищённый TUN-бинарник в Program Files не установлен или UAC отменён — запустите установку один раз от администратора; запускаю обычный прокси без TUN")
-				trayUp = ensureTrayProxyUpWaitWithReplace(installedExe, dataDir, cfg.ProxyPort, 0, 6*time.Second, true)
+		} else if wantVPNTun && !elevated {
+			a.log("  [INFO] Запрашиваю права администратора (UAC) для установки защищённой копии и запуска TUN VPN...")
+			up, exitCode, elevErr := a.runElevatedVPNSetup(selfExe, req.Tray, cfg.ProxyPort, cfg.PACPort)
+			if up && elevErr == nil {
+				trayUp = true
+				if exitCode == setupVPNExitAutostartWarn {
+					a.log("  [WARN] TUN VPN запущен, но не удалось создать задачу автозапуска в Планировщике")
+					_ = a.setTrayAutostart(installedExe)
+				} else {
+					a.log("  [OK] Установлена защищённая копия в Program Files и настроен автозапуск TUN VPN без окна UAC")
+				}
+			} else {
+				vpnElevFailed = true
+				if patcher.IsUACCancelled(elevErr) {
+					a.log("  [WARN] Запрос прав администратора (UAC) отменён — TUN VPN не запущен, браузеры работают напрямую без проксирования")
+				} else {
+					errDetail := "прокси не ответил на локальном порту"
+					if elevErr != nil {
+						errDetail = elevErr.Error()
+					}
+					a.log("  [WARN] Не удалось настроить TUN VPN с правами администратора (" + errDetail + ") — браузеры работают напрямую без проксирования")
+				}
+				issues++
+				if err := a.setTrayAutostart(installedExe); err != nil {
+					a.log("  [WARN] Автозапуск: " + err.Error())
+				}
+				trayUp = a.startPlainTrayProxy(installedExe, dataDir, cfg.ProxyPort)
 			}
-		} else if patcher.IsProcessElevated() && wantVPNTun {
-			trayUp = ensureTrayProxyUpWaitWithReplace(elevatedExe, dataDir, cfg.ProxyPort, cfg.PACPort, 25*time.Second, true)
-		} else if patcher.IsProcessElevated() && elevatedExe != "" {
+		} else if elevated && wantVPNTun {
+			trayUp = a.startElevatedTrayProxy(elevatedExe, dataDir, cfg.ProxyPort, cfg.PACPort)
+		} else if elevated && elevatedExe != "" {
 			trayUp = ensureTrayProxyUpWaitWithReplace(elevatedExe, dataDir, cfg.ProxyPort, 0, 6*time.Second, true)
 		} else {
-			trayUp = ensureTrayProxyUpWaitWithReplace(installedExe, dataDir, cfg.ProxyPort, 0, 6*time.Second, true)
+			trayUp = a.startPlainTrayProxy(installedExe, dataDir, cfg.ProxyPort)
 		}
 
 		if trayUp {
-			if wantVPNTun {
+			if wantVPNTun && vpnElevFailed {
+				a.log(fmt.Sprintf("  [INFO] Локальный прокси 127.0.0.1:%d запущен без TUN (для AI-приложений)", cfg.ProxyPort))
+				a.setStep("tray", "ok", "без TUN")
+			} else if wantVPNTun {
 				var st map[string]any
 				for i := 0; i < 12; i++ {
 					st = a.queryTrayStatus(dataDir, cfg.PACPort)
 					if st != nil {
-						break
+						if ta, _ := st["tunActive"].(bool); ta || !isTrayStatusAdmin(st) {
+							break
+						}
 					}
 					time.Sleep(250 * time.Millisecond)
 				}
@@ -1110,10 +1295,11 @@ func (a *App) Install(req InstallRequest) ActionResult {
 				} else {
 					a.log(fmt.Sprintf("  [WARN] Локальный прокси 127.0.0.1:%d запущен, но TUN-адаптер не активен (проверьте права администратора в журнале)", cfg.ProxyPort))
 				}
+				a.setStep("tray", "ok", "готово")
 			} else {
 				a.log(fmt.Sprintf("  [OK] Локальный прокси запущен: 127.0.0.1:%d", cfg.ProxyPort))
+				a.setStep("tray", "ok", "готово")
 			}
-			a.setStep("tray", "ok", "готово")
 		} else if !trayErrLogged {
 			a.log(fmt.Sprintf("  [FAIL] Не удалось запустить локальный прокси на :%d", cfg.ProxyPort))
 			a.setStep("tray", "fail", "ошибка")
@@ -1124,7 +1310,11 @@ func (a *App) Install(req InstallRequest) ActionResult {
 		a.setStep("tray", "skip", "пропущено")
 	}
 
-	issues += len(a.applyTargetPatches(dataDir, installedExe, &cfg, req, true))
+	if a.applyTargetPatchesFn != nil {
+		issues += len(a.applyTargetPatchesFn(dataDir, installedExe, &cfg, req, true))
+	} else {
+		issues += len(a.applyTargetPatches(dataDir, installedExe, &cfg, req, true))
+	}
 
 	a.setProgress(94, "Проверка подключения...")
 	a.setStep("tests", "active", "...")
@@ -1162,10 +1352,14 @@ func (a *App) Install(req InstallRequest) ActionResult {
 }
 
 func (a *App) disableTrayAutostart() {
+	if a.disableTrayAutostartFn != nil {
+		a.disableTrayAutostartFn()
+		return
+	}
 	a.disableTrayAutostartWith(
 		patcher.RemoveTrayAutostartRunKeyOnly,
 		patcher.RemoveElevatedTrayAutostart,
-		patcher.IsProcessElevated,
+		a.isElevated,
 	)
 }
 
@@ -1322,6 +1516,7 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 
 	pacStepOk := false
 	pacStepFailed := false
+	pacCoveredByVPN := false
 	if req.BrowserPAC {
 		if emitSteps {
 			a.setProgress(88, "Настройка Browser PAC...")
@@ -1340,20 +1535,25 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 	} else {
 		_ = pac.RestoreSystemPAC(dataDir, cfg.PACPort)
 		_, _ = patcher.RestoreBrowserPACFlags(dataDir)
-		if cfg.Components.VPNTun && cfg.Mode != "smartdns" && cfg.VPNMode == engine.VPNModeGlobal {
-			a.log("  [INFO] Browser PAC и YouTube PAC отключены — в режиме TUN VPN «Весь мир» браузеры уже идут через VPN")
+		if isBrowserPACCoveredByVPN(*cfg) {
+			pacCoveredByVPN = true
+			a.log("  [OK] Browser PAC отключён — браузеры и YouTube уже маршрутизируются через TUN VPN")
 		}
 	}
 	if req.Antigravity || req.OpenCode {
 		cnt := patcher.PatchShortcuts(dataDir, installedExe, req.Antigravity, req.OpenCode)
 		if cnt > 0 {
 			a.log(fmt.Sprintf("  [OK] Обновлено ярлыков: %d", cnt))
-			if !pacStepFailed {
+			if !pacStepFailed && !pacCoveredByVPN {
 				pacStepOk = true
 			}
 		}
 	}
-	a.emitPACStep(emitSteps, pacStepOk, pacStepFailed)
+	if emitSteps && !pacStepFailed && pacCoveredByVPN {
+		a.setStep("pac", "skip", "через TUN")
+	} else {
+		a.emitPACStep(emitSteps, pacStepOk, pacStepFailed)
+	}
 	return issues
 }
 
@@ -1398,7 +1598,7 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 	if vm := strings.TrimSpace(req.VPNMode); vm != "" {
 		cfg.VPNMode = engine.NormalizeVPNMode(vm)
 	}
-	if cfg.Components.VPNTun && cfg.Mode != "smartdns" && engine.NormalizeVPNMode(cfg.VPNMode) == engine.VPNModeGlobal {
+	if isBrowserPACCoveredByVPN(cfg) {
 		cfg.Components.BrowserPAC = false
 		cfg.Components.YouTubePAC = false
 		req.BrowserPAC = false
@@ -1437,32 +1637,30 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 	}
 
 	rulesetsUpdated := false
-	wantVPNTun := cfg.Components.VPNTun && cfg.Mode != "smartdns"
+	skipTrayReload := false
+	wantVPNTun := isBrowserPACCoveredByVPN(cfg)
 	if cfg.Components.VPNTun && cfg.Mode == "smartdns" {
 		a.log("  [INFO] Режим VPN (TUN) пропущен в SmartDNS (доступен только в VLESS / прокси)")
 	}
 	if wantVPNTun {
-		if !a.isElevated() {
-			msg := "Для работы режима VPN (TUN) требуются права администратора — нажмите «Запустить от администратора»"
-			a.log("  [WARN] " + msg)
-			issues = append(issues, msg)
+		a.setProgress(82, "Проверка списков обхода блокировок РФ (.srs)...")
+		proxyForRS := ""
+		if isLoopbackOpen(cfg.ProxyPort, 150*time.Millisecond) {
+			proxyForRS = fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
+		}
+		rsCtx, rsCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		rsSum := a.ensureRuleSets(rsCtx, dataDir, proxyForRS, false)
+		rsCancel()
+		if rsSum.Updated > 0 {
+			rulesetsUpdated = true
+		}
+		if rsSum.Ready > 0 {
+			a.log(fmt.Sprintf("  [OK] Списки маршрутизации VPN (.srs): готовы %d/%d (обновлено: %d)", rsSum.Ready, rsSum.Total, rsSum.Updated))
 		} else {
-			a.setProgress(82, "Проверка списков обхода блокировок РФ (.srs)...")
-			proxyForRS := ""
-			if isLoopbackOpen(cfg.ProxyPort, 150*time.Millisecond) {
-				proxyForRS = fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort)
-			}
-			rsCtx, rsCancel := context.WithTimeout(context.Background(), 35*time.Second)
-			rsSum := a.ensureRuleSets(rsCtx, dataDir, proxyForRS, false)
-			rsCancel()
-			if rsSum.Updated > 0 {
-				rulesetsUpdated = true
-			}
-			if rsSum.Ready > 0 {
-				a.log(fmt.Sprintf("  [OK] Списки маршрутизации VPN (.srs): готовы %d/%d (обновлено: %d)", rsSum.Ready, rsSum.Total, rsSum.Updated))
-			} else {
-				a.log("  [WARN] Списки .srs ещё не скачаны — будут использованы встроенные домены и докачка в фоне после запуска")
-			}
+			a.log("  [WARN] Списки .srs ещё не скачаны — будут использованы встроенные домены и докачка в фоне после запуска")
+		}
+
+		if a.isElevated() {
 			if elevExe, elevErr := a.ensureElevatedBinaryCopy(selfExe); elevErr != nil {
 				msg := "Не удалось обновить защищённую копию в Program Files: " + elevErr.Error()
 				a.log("  [WARN] " + msg)
@@ -1470,15 +1668,54 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 			} else {
 				a.log("  [OK] Обновлён защищённый бинарник " + elevExe)
 			}
+		} else {
+			alreadyElevated := false
+			if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+				if st := a.queryTrayStatus(dataDir, cfg.PACPort); isTrayStatusAdmin(st) && a.hasMatchingElevatedBinary(selfExe) {
+					alreadyElevated = true
+				}
+			}
+			if !alreadyElevated {
+				a.stopRunningTray(dataDir, cfg.ProxyPort, cfg.PACPort)
+				a.log("  [INFO] Запрашиваю права администратора (UAC) для включения режима VPN (TUN)...")
+				up, exitCode, elevErr := a.runElevatedVPNSetup(selfExe, cfg.Components.Tray, cfg.ProxyPort, cfg.PACPort)
+				if up && elevErr == nil {
+					if exitCode == setupVPNExitAutostartWarn {
+						a.log("  [WARN] TUN VPN запущен, но не удалось создать задачу автозапуска в Планировщике")
+						if cfg.Components.Tray {
+							_ = a.setTrayAutostart(installedExe)
+						}
+					}
+					a.log("  [OK] Режим VPN (TUN) активирован с правами администратора")
+					skipTrayReload = true
+				} else {
+					var msg string
+					if patcher.IsUACCancelled(elevErr) {
+						msg = "Запрос прав администратора (UAC) отменён — TUN VPN не запущен, браузеры работают напрямую без проксирования"
+					} else {
+						errDetail := "прокси не ответил на локальном порту"
+						if elevErr != nil {
+							errDetail = elevErr.Error()
+						}
+						msg = "Не удалось включить режим VPN (TUN) с правами администратора (" + errDetail + ") — браузеры работают напрямую без проксирования"
+					}
+					a.log("  [WARN] " + msg)
+					issues = append(issues, msg)
+					skipTrayReload = true
+					if cfg.Components.Tray {
+						_ = a.startPlainTrayProxy(installedExe, dataDir, cfg.ProxyPort)
+					}
+				}
+			}
 		}
 	}
 
-	trayReloadNeeded := rulesetsUpdated ||
+	trayReloadNeeded := !skipTrayReload && (rulesetsUpdated ||
 		cfg.PACMode != oldCfg.PACMode ||
 		cfg.Components.BrowserPAC != oldCfg.Components.BrowserPAC ||
 		cfg.Components.YouTubePAC != oldCfg.Components.YouTubePAC ||
 		cfg.Components.VPNTun != oldCfg.Components.VPNTun ||
-		cfg.VPNMode != oldCfg.VPNMode
+		cfg.VPNMode != oldCfg.VPNMode)
 	if cfgExists && trayReloadNeeded && isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
 		if err := a.sendTrayControlTimeout(dataDir, cfg.PACPort, "/_ctl/reload", 45*time.Second); err != nil {
 			msg := "Перезагрузка трея: " + err.Error()
@@ -1521,7 +1758,7 @@ func (a *App) runConnectivityTestUnlocked() []engine.ConnectivityCheckItem {
 		}
 		a.log(fmt.Sprintf("  [%s] %-24s %s (%d ms)", tag, it.Name, it.Detail, it.LatencyMs))
 	}
-	if cfg.Components.BrowserPAC {
+	if cfg.Components.BrowserPAC && !isBrowserPACCoveredByVPN(cfg) {
 		pacURL := pac.DefaultPACURL(cfg.PACPort)
 		if cfg.PACMode == "browser" {
 			if st := pac.QuerySystemPACState(cfg.PACPort); st.OurPACActive {
@@ -1553,12 +1790,60 @@ func (a *App) runConnectivityTestUnlocked() []engine.ConnectivityCheckItem {
 	return items
 }
 
+type uninstallSystemOps struct {
+	stopTrayProcesses     func(dataDir string) int
+	stopLegacyProcesses   func() int
+	removeRunKeyAutostart func()
+	removeElevatedAutost  func() error
+	cleanupLegacyStartup  func()
+	restoreSystemPAC      func(dataDir string, pacPort int) error
+	cleanupProgramDataPAC func() (int, error)
+	restoreBrowserPAC     func(dataDir string) (patcher.BrowserPACSummary, error)
+	stopTargetApps        func(doAG, doOC, doClaude bool) []string
+	restoreAGBinaries     func(dataDir string) (int, []string)
+	restoreShortcuts      func(dataDir string) int
+	removeOpenCode        func(dataDir string)
+	removeClaudeProxy     func(localAppData string) (int, error)
+	cleanupEnvVars        func() bool
+	restoreHappSettings   func(dataDir string) (bool, error)
+	elevatedInstallDir    func() string
+}
+
+func defaultUninstallSystemOps() uninstallSystemOps {
+	return uninstallSystemOps{
+		stopTrayProcesses:     patcher.StopGravProxyTrayProcesses,
+		stopLegacyProcesses:   patcher.StopLegacyAgProxyProcesses,
+		removeRunKeyAutostart: patcher.RemoveTrayAutostartRunKeyOnly,
+		removeElevatedAutost:  patcher.RemoveElevatedTrayAutostart,
+		cleanupLegacyStartup:  patcher.CleanupLegacyStartupEntries,
+		restoreSystemPAC:      pac.RestoreSystemPAC,
+		cleanupProgramDataPAC: patcher.CleanupProgramDataBrowserPACFlags,
+		restoreBrowserPAC:     patcher.RestoreBrowserPACFlags,
+		stopTargetApps:        patcher.StopTargetApps,
+		restoreAGBinaries:     patcher.RestoreAntigravityBinaries,
+		restoreShortcuts:      patcher.RestoreShortcuts,
+		removeOpenCode:        patcher.RemoveOpenCode,
+		removeClaudeProxy:     patcher.RemoveClaudeDesktopProxy,
+		cleanupEnvVars:        patcher.CleanupEnvVars,
+		restoreHappSettings:   patcher.RestoreHappSettings,
+		elevatedInstallDir:    patcher.ElevatedInstallDir,
+	}
+}
+
+func (a *App) getUninstallSystemOps() uninstallSystemOps {
+	if a.uninstallOps != nil {
+		return *a.uninstallOps
+	}
+	return defaultUninstallSystemOps()
+}
+
 func (a *App) Uninstall() ActionResult {
 	if !a.acquireOp() {
 		return ActionResult{OK: false, Message: errOpAlreadyRunning, Issues: 1}
 	}
 	defer a.releaseOp()
 
+	ops := a.getUninstallSystemOps()
 	cfg, dataDir, _ := config.Load()
 	issues := 0
 	a.log("== Удаление GravProxy")
@@ -1566,8 +1851,8 @@ func (a *App) Uninstall() ActionResult {
 		_ = a.sendTrayControl(dataDir, cfg.PACPort, "/_ctl/stop")
 		time.Sleep(350 * time.Millisecond)
 	}
-	_ = patcher.StopGravProxyTrayProcesses(dataDir)
-	if n := patcher.StopLegacyAgProxyProcesses(); n > 0 {
+	_ = ops.stopTrayProcesses(dataDir)
+	if n := ops.stopLegacyProcesses(); n > 0 {
 		a.log(fmt.Sprintf("  [OK] Остановлены процессы v1.x (%d)", n))
 	}
 	if waitPortsClosed(cfg.ProxyPort, cfg.PACPort, 2*time.Second) {
@@ -1576,21 +1861,53 @@ func (a *App) Uninstall() ActionResult {
 		a.log("  [WARN] Порты локального прокси не освободились полностью")
 	}
 
+	elevated := a.isElevated()
+	elevCleanupFailed := false
+	if !elevated && a.needsElevatedUninstallCleanup(dataDir) {
+		a.stateMu.Lock()
+		curSelfExe := a.selfExe
+		a.stateMu.Unlock()
+		a.log("  [INFO] Запрашиваю права администратора (UAC) для удаления защищённой копии в Program Files, задачи Планировщика и системных ярлыков...")
+		exitCode, elevErr := a.runElevatedUninstallCleanup(curSelfExe)
+		if elevErr == nil && exitCode == cleanupElevExitOK {
+			a.log("  [OK] Защищённая копия в Program Files, задача Планировщика и системные ярлыки очищены")
+		} else {
+			elevCleanupFailed = true
+			if patcher.IsUACCancelled(elevErr) {
+				a.log("  [WARN] Запрос прав администратора (UAC) отменён — защищённая копия в Program Files и задача Планировщика не удалены")
+			} else {
+				if elevErr == nil {
+					elevErr = formatCleanupElevatedExitError(exitCode)
+				}
+				a.log("  [WARN] Не удалось выполнить очистку с правами администратора: " + elevErr.Error())
+			}
+		}
+	}
+
 	restoreFailed := false
-	patcher.RemoveTrayAutostartRunKeyOnly()
-	if err := patcher.RemoveElevatedTrayAutostart(); err != nil {
+	ops.removeRunKeyAutostart()
+	if err := ops.removeElevatedAutost(); err != nil {
 		a.log("  [WARN] Удаление задачи автозапуска: " + err.Error())
 		issues++
 	}
-	patcher.CleanupLegacyStartupEntries()
-	if err := pac.RestoreSystemPAC(dataDir, cfg.PACPort); err != nil {
+	ops.cleanupLegacyStartup()
+	if err := ops.restoreSystemPAC(dataDir, cfg.PACPort); err != nil {
 		a.log("  [WARN] Снятие системного Browser PAC: " + err.Error())
 		issues++
 		restoreFailed = true
 	} else {
 		a.log("  [OK] Системный Browser PAC снят")
 	}
-	if bSum, err := patcher.RestoreBrowserPACFlags(dataDir); err != nil {
+	if elevated {
+		if cleaned, err := ops.cleanupProgramDataPAC(); err != nil {
+			a.log("  [WARN] Очистка системных ярлыков Browser PAC: " + err.Error())
+			issues++
+			restoreFailed = true
+		} else if cleaned > 0 {
+			a.log(fmt.Sprintf("  [OK] Очищены системные ярлыки Browser PAC: %d", cleaned))
+		}
+	}
+	if bSum, err := ops.restoreBrowserPAC(dataDir); err != nil {
 		a.log("  [WARN] Снятие флагов Browser PAC: " + err.Error())
 		issues++
 		restoreFailed = true
@@ -1598,11 +1915,11 @@ func (a *App) Uninstall() ActionResult {
 		a.log(fmt.Sprintf("  [OK] Флаги Browser PAC сняты (ярлыков=%d, URL=%d, автозапуск=%d)", bSum.Shortcuts, bSum.Handlers, bSum.RunEntries))
 	}
 
-	if closed := patcher.StopTargetApps(true, true, true); len(closed) > 0 {
+	if closed := ops.stopTargetApps(true, true, true); len(closed) > 0 {
 		a.log("  [OK] Закрыты приложения перед откатом: " + strings.Join(closed, ", "))
 	}
 
-	resCnt, errs := patcher.RestoreAntigravityBinaries(dataDir)
+	resCnt, errs := ops.restoreAGBinaries(dataDir)
 	for _, e := range errs {
 		a.log("  [WARN] Откат Antigravity: " + e)
 	}
@@ -1612,7 +1929,7 @@ func (a *App) Uninstall() ActionResult {
 	}
 	a.log(fmt.Sprintf("  [OK] Восстановлено бинарников Antigravity: %d", resCnt))
 
-	scCnt := patcher.RestoreShortcuts(dataDir)
+	scCnt := ops.restoreShortcuts(dataDir)
 	if shortcutsBackupHasPending(dataDir) {
 		a.log("  [WARN] Не все ярлыки удалось восстановить; резервные копии сохранены")
 		issues++
@@ -1620,18 +1937,18 @@ func (a *App) Uninstall() ActionResult {
 	}
 	a.log(fmt.Sprintf("  [OK] Восстановлено ярлыков: %d", scCnt))
 
-	patcher.RemoveOpenCode(dataDir)
-	if _, err := patcher.RemoveClaudeDesktopProxy(""); err != nil {
+	ops.removeOpenCode(dataDir)
+	if _, err := ops.removeClaudeProxy(""); err != nil {
 		a.log("  [WARN] Очистка Claude Desktop: " + err.Error())
 		issues++
 		restoreFailed = true
 	} else {
 		a.log("  [OK] Настройки OpenCode и Claude Desktop очищены")
 	}
-	if patcher.CleanupEnvVars() {
+	if ops.cleanupEnvVars() {
 		a.log("  [OK] Очищены переменные среды AG_LS_PROXY / AG_PROXY_*")
 	}
-	if restored, err := patcher.RestoreHappSettings(dataDir); err != nil {
+	if restored, err := ops.restoreHappSettings(dataDir); err != nil {
 		a.log("  [WARN] Восстановление настроек Happ: " + err.Error())
 		issues++
 		restoreFailed = true
@@ -1704,7 +2021,11 @@ func (a *App) Uninstall() ActionResult {
 		}
 	}
 
-	issues += a.cleanupElevatedInstallDir(patcher.ElevatedInstallDir(), patcher.IsProcessElevated())
+	issues += a.cleanupElevatedInstallDir(ops.elevatedInstallDir(), elevated)
+	// Avoid double-counting when downstream checks already report the remaining elevated artifacts.
+	if elevCleanupFailed && issues == 0 {
+		issues++
+	}
 
 	a.setProgress(100, "Удалено")
 	if issues > 0 {
@@ -2449,6 +2770,7 @@ func (a *App) getLiveStatusWithConfigCtx(ctx context.Context, cfg *config.Config
 	a.stateMu.Unlock()
 
 	rsStat := engine.RuleSetsStatus(dataDir)
+	pacCoveredByVPN := isBrowserPACCoveredByVPN(c)
 	ls := LiveStatus{
 		Installed:     isInstalledInDir(dataDir, pOpen, pendingDel),
 		ProxyRunning:  pOpen,
@@ -2457,8 +2779,8 @@ func (a *App) getLiveStatusWithConfigCtx(ctx context.Context, cfg *config.Config
 		CanRepick:     c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
 		Mode:          c.Mode,
 		PACState:      "off",
-		YouTubePAC:    c.Components.YouTubePAC && c.Mode != "smartdns",
-		VPNTun:        c.Components.VPNTun && c.Mode != "smartdns",
+		YouTubePAC:    c.Components.YouTubePAC && c.Mode != "smartdns" && !pacCoveredByVPN,
+		VPNTun:        pacCoveredByVPN,
 		VPNMode:       engine.NormalizeVPNMode(c.VPNMode),
 		RuleSetsReady: rsStat.Ready,
 		RuleSetsTotal: rsStat.Total,
@@ -2517,7 +2839,10 @@ func (a *App) getLiveStatusWithConfigCtx(ctx context.Context, cfg *config.Config
 		}
 	}
 
-	if c.Components.BrowserPAC {
+	if pacCoveredByVPN {
+		ls.YouTubePAC = false
+		ls.PACState = "off"
+	} else if c.Components.BrowserPAC {
 		if c.PACMode == "browser" {
 			if pacOpen && patcher.QueryBrowserPACState(dataDir).Active {
 				ls.PACState = "browser"
@@ -2681,6 +3006,90 @@ func (a *App) requestElevationWith(
 		runtime.Quit(ctx)
 	}
 	return ActionResult{OK: true, Message: "Перезапуск с правами администратора"}
+}
+
+func (a *App) EnableElevatedTUN() ActionResult {
+	if !a.acquireOp() {
+		return ActionResult{OK: false, Message: errOpAlreadyRunning, Issues: 1}
+	}
+	defer a.releaseOp()
+
+	cfg, dataDir, err := config.Load()
+	if err != nil {
+		return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+	}
+	if !isBrowserPACCoveredByVPN(cfg) {
+		return ActionResult{OK: false, Message: "Режим VPN (TUN) не включён в конфигурации", Issues: 1}
+	}
+
+	a.stateMu.Lock()
+	selfExe := a.selfExe
+	a.stateMu.Unlock()
+
+	installedExe := filepath.Join(dataDir, "GravProxy.exe")
+	if _, statErr := os.Stat(installedExe); statErr != nil {
+		installedExe = selfExe
+	}
+
+	if a.isElevated() {
+		a.log("== Активация VPN (TUN) с правами администратора")
+		elevExe, copyErr := a.ensureElevatedBinaryCopy(selfExe)
+		if copyErr != nil {
+			msg := "Не удалось установить защищённую копию в Program Files: " + copyErr.Error()
+			a.log("  [FAIL] " + msg)
+			return ActionResult{OK: false, Message: msg, Issues: 1}
+		}
+		if cfg.Components.Tray {
+			if err := a.setElevatedTrayAutostart(elevExe); err != nil {
+				a.log("  [WARN] Автозапуск с правами UAC (Планировщик): " + err.Error())
+			}
+		}
+		a.stopRunningTray(dataDir, cfg.ProxyPort, cfg.PACPort)
+		if !a.startElevatedTrayProxy(elevExe, dataDir, cfg.ProxyPort, cfg.PACPort) {
+			msg := fmt.Sprintf("Не удалось запустить службу трея на :%d", cfg.ProxyPort)
+			a.log("  [FAIL] " + msg)
+			return ActionResult{OK: false, Message: msg, Issues: 1}
+		}
+		if !a.waitForTUNActive(dataDir, cfg.PACPort, 4*time.Second) {
+			msg := "Служба запущена с правами администратора, но TUN-адаптер не активен (проверьте журнал)"
+			a.log("  [WARN] " + msg)
+			return ActionResult{OK: false, Message: msg, Issues: 1}
+		}
+		a.log("  [OK] VPN (TUN) активирован")
+		return ActionResult{OK: true, Message: "VPN (TUN) активирован"}
+	}
+
+	a.log("== Запрос прав администратора (UAC) для запуска VPN (TUN)...")
+	a.stopRunningTray(dataDir, cfg.ProxyPort, cfg.PACPort)
+	up, exitCode, elevErr := a.runElevatedVPNSetup(selfExe, cfg.Components.Tray, cfg.ProxyPort, cfg.PACPort)
+	if !up || elevErr != nil {
+		var msg string
+		if patcher.IsUACCancelled(elevErr) {
+			msg = "Запрос прав администратора (UAC) отменён"
+		} else if elevErr != nil {
+			msg = elevErr.Error()
+		} else {
+			msg = fmt.Sprintf("Локальный прокси на :%d не запустился после настройки UAC", cfg.ProxyPort)
+		}
+		a.log("  [WARN] " + msg + " — браузеры работают напрямую без проксирования")
+		if cfg.Components.Tray {
+			_ = a.startPlainTrayProxy(installedExe, dataDir, cfg.ProxyPort)
+		}
+		return ActionResult{OK: false, Message: msg, Issues: 1}
+	}
+	if exitCode == setupVPNExitAutostartWarn {
+		a.log("  [WARN] TUN VPN запущен, но не удалось создать задачу автозапуска в Планировщике")
+		if cfg.Components.Tray {
+			_ = a.setTrayAutostart(installedExe)
+		}
+	}
+	if !a.waitForTUNActive(dataDir, cfg.PACPort, 4*time.Second) {
+		msg := "Служба трея запущена, но TUN-адаптер не активен (проверьте журнал)"
+		a.log("  [WARN] " + msg)
+		return ActionResult{OK: false, Message: msg, Issues: 1}
+	}
+	a.log("  [OK] VPN (TUN) активирован")
+	return ActionResult{OK: true, Message: "VPN (TUN) активирован"}
 }
 
 func (a *App) resolveNodesForInput(ctx context.Context, cfg config.Config, sourceInput string) ([]happ.Endpoint, string, error) {

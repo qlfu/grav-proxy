@@ -217,13 +217,17 @@ type Service struct {
 	isElevatedFn          func() bool
 	deElevatedStartFn     func(bool, string, ...string) error
 	directStartFn         func(bool, string, ...string) error
-	startEngineFn         func(happ.Endpoint, int, engine.VPNOptions) error
-	activePhysIfaceFn     func() string
-	defaultPhysIfaceFn    func() string
-	fetchSubFn            func(context.Context, string) happ.SubscriptionResult
-	balloonFn             func(string, string)
-	notifyIconFn          func(uint32, *notifyIconDataW)
-	retryDelay            time.Duration
+	startEngineFn            func(happ.Endpoint, int, engine.VPNOptions) error
+	activePhysIfaceFn        func() string
+	defaultPhysIfaceFn       func() string
+	tunActiveFn              func() bool
+	fetchSubFn               func(context.Context, string) happ.SubscriptionResult
+	balloonFn                func(string, string)
+	notifyIconFn             func(uint32, *notifyIconDataW)
+	retryDelay               time.Duration
+	postRestartDelay         time.Duration
+	wakeInternetWaitInterval time.Duration
+	wakeInternetWaitAttempts int
 }
 
 var activeService atomic.Pointer[Service]
@@ -363,9 +367,10 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 			ep, pt, running, lastErr := svc.mgr.Active()
 			svc.mu.Lock()
 			pacMode := svc.cfg.PACMode
-			pacEnabled := svc.cfg.Components.BrowserPAC
-			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns"
-			vpnTun := svc.cfg.Components.VPNTun && svc.cfg.Mode != "smartdns"
+			pacCoveredByTUN := isBrowserPACCoveredByTUN(svc.cfg)
+			pacEnabled := svc.cfg.Components.BrowserPAC && !pacCoveredByTUN
+			youtubePAC := svc.cfg.Components.YouTubePAC && svc.cfg.Mode != "smartdns" && !pacCoveredByTUN
+			vpnTun := pacCoveredByTUN
 			vpnMode := engine.NormalizeVPNMode(svc.cfg.VPNMode)
 			pinnedNode := svc.cfg.PinnedNode
 			checkAt := svc.lastCheckAt
@@ -734,6 +739,55 @@ func (s *Service) defaultPhysicalIface() string {
 	return engine.DefaultPhysicalInterfaceName()
 }
 
+func (s *Service) isTUNActive() bool {
+	if s.tunActiveFn != nil {
+		return s.tunActiveFn()
+	}
+	return s.mgr != nil && s.mgr.TUNActive()
+}
+
+func (s *Service) postRestartWait() time.Duration {
+	if s.postRestartDelay > 0 {
+		return s.postRestartDelay
+	}
+	return 1500 * time.Millisecond
+}
+
+func (s *Service) recordProxyCheck(ok bool) {
+	s.mu.Lock()
+	s.lastCheckAt = time.Now().Format("15:04:05")
+	s.lastCheckOk = ok
+	s.mu.Unlock()
+}
+
+func (s *Service) waitForPhysicalInternet(ctx context.Context) bool {
+	attempts := s.wakeInternetWaitAttempts
+	if attempts <= 0 {
+		attempts = 8
+	}
+	interval := s.wakeInternetWaitInterval
+	if interval <= 0 {
+		interval = 1500 * time.Millisecond
+	}
+	for i := 0; i < attempts; i++ {
+		if s.isStopping() || s.paused.Load() || ctx.Err() != nil {
+			return false
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		up := s.checkInternet(probeCtx)
+		probeCancel()
+		if up {
+			return true
+		}
+		if i+1 < attempts {
+			if s.waitOrStopped(interval) || s.paused.Load() || ctx.Err() != nil {
+				return false
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) restoreSystemPACOnExit() {
 	if s == nil {
 		return
@@ -825,8 +879,7 @@ func (s *Service) reloadConfigCtx(ctx context.Context) error {
 	s.mu.Unlock()
 
 	shouldRestoreSystemPAC := prevPACMode == "system" &&
-		(c.PACMode != "system" || !c.Components.BrowserPAC ||
-			(c.Components.VPNTun && c.Mode != "smartdns" && engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal))
+		(c.PACMode != "system" || !c.Components.BrowserPAC || isBrowserPACCoveredByTUN(c))
 	if shouldRestoreSystemPAC && s.dataDir != "" {
 		pacPort := s.activePACPort()
 		s.pacMu.Lock()
@@ -859,8 +912,12 @@ func (s *Service) reloadConfigCtx(ctx context.Context) error {
 	return nil
 }
 
+func isBrowserPACCoveredByTUN(c config.Config) bool {
+	return c.Components.VPNTun && c.Mode != "smartdns"
+}
+
 func pacCustomDomainsForConfig(c config.Config) []string {
-	if c.Mode == "smartdns" {
+	if !c.Components.YouTubePAC || c.Mode == "smartdns" || isBrowserPACCoveredByTUN(c) {
 		return nil
 	}
 	return pac.CustomDomainsForConfig(c.Components.YouTubePAC)
@@ -1055,7 +1112,7 @@ func (s *Service) startEngineWithPolicyCtx(ctx context.Context, ep happ.Endpoint
 }
 
 func (s *Service) tunSuffix(c config.Config) string {
-	if s.mgr == nil || !s.mgr.TUNActive() {
+	if !s.isTUNActive() {
 		return ""
 	}
 	if engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal {
@@ -1393,9 +1450,8 @@ func (s *Service) switchNodeCtx(ctx context.Context, endpointURL string, pinned 
 	s.lastRecoverFail = time.Time{}
 	s.mu.Unlock()
 
-	if prevMode == "smartdns" && updatedCfg.Mode != "smartdns" &&
-		updatedCfg.PACMode == "system" && updatedCfg.Components.VPNTun &&
-		engine.NormalizeVPNMode(updatedCfg.VPNMode) == engine.VPNModeGlobal &&
+	if prevMode == "smartdns" && updatedCfg.PACMode == "system" &&
+		isBrowserPACCoveredByTUN(updatedCfg) &&
 		s.dataDir != "" {
 		pacPort := s.activePACPort()
 		s.pacMu.Lock()
@@ -1947,7 +2003,8 @@ func (s *Service) ensureBrowserPAC() bool {
 	c := s.cfg
 	dataDir := s.dataDir
 	s.mu.Unlock()
-	if !c.Components.BrowserPAC || (c.Components.VPNTun && c.Mode != "smartdns" && engine.NormalizeVPNMode(c.VPNMode) == engine.VPNModeGlobal && s.mgr.TUNActive()) {
+	// Do not fall back to System PAC when TUN is configured, even if TUN failed without UAC.
+	if !c.Components.BrowserPAC || isBrowserPACCoveredByTUN(c) {
 		s.setPACStateOnce("off", "", "")
 		return false
 	}
@@ -2054,7 +2111,7 @@ func (s *Service) recoverProxy(reason string) {
 			info := curEp.Summary() + s.tunSuffix(c)
 			s.setActiveInfo(info)
 			s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
-			if !s.mgr.TUNActive() {
+			if !s.isTUNActive() {
 				s.ensureBrowserPAC()
 			}
 			s.resetRecoverBackoff()
@@ -2111,6 +2168,47 @@ func (s *Service) recoverProxy(reason string) {
 		return
 	}
 
+	if s.isTUNActive() && curEp.Kind != "" && curEp.Kind != happ.KindDirect && (reason == "Выход из сна" || reason == "Смена сети") {
+		if !s.waitForPhysicalInternet(ctx) {
+			if s.isStopping() || s.paused.Load() {
+				return
+			}
+			s.logf("WARN", "%s: сеть ещё не восстановилась — повторю позже", reason)
+			return
+		}
+		if s.isStopping() || s.paused.Load() || !s.mgr.Running() {
+			return
+		}
+		s.logf("NET", "%s: проверка подключения через 127.0.0.1:%d...", reason, c.ProxyPort)
+		ok, lat, detail := s.checkProxyCtx(ctx, c.ProxyPort)
+		s.recordProxyCheck(ok)
+		if ok {
+			s.resetRecoverBackoff()
+			s.logf("OK", "%s: маршрут работает (%s, %d ms)", reason, detail, lat)
+			return
+		}
+		if s.isStopping() || s.paused.Load() {
+			return
+		}
+		// Wintun/sing-box can stay bound to a stale interface after sleep even on the same adapter; rebind curEp before banning it.
+		s.logf("NET", "%s: сбой TUN после восстановления сети (%s) — переподключаю текущий узел %s...", reason, detail, curEp.Summary())
+		ok2, lat2, detail2, aborted, startErr := s.restartCurrentEndpointCtx(ctx, curEp, c)
+		if aborted {
+			return
+		}
+		if startErr != nil {
+			s.logf("WARN", "%s: не удалось перезапустить TUN на %s: %v", reason, curEp.Summary(), startErr)
+		} else if ok2 {
+			s.resetRecoverBackoff()
+			s.logf("OK", "%s: TUN переподключён после восстановления сети (%s, %d ms)", reason, detail2, lat2)
+			return
+		} else if detail2 != "" {
+			detail = detail2
+		}
+		s.failoverAfterCheckFailure(ctx, reason, curEp, c, detail)
+		return
+	}
+
 	s.logf("NET", "%s: проверка подключения через 127.0.0.1:%d...", reason, c.ProxyPort)
 	ok, lat, detail := s.checkProxyCtx(ctx, c.ProxyPort)
 	if !ok {
@@ -2129,10 +2227,7 @@ func (s *Service) recoverProxy(reason string) {
 		}
 		ok, lat, detail = s.checkProxyCtx(ctx, c.ProxyPort)
 	}
-	s.mu.Lock()
-	s.lastCheckAt = time.Now().Format("15:04:05")
-	s.lastCheckOk = ok
-	s.mu.Unlock()
+	s.recordProxyCheck(ok)
 	if ok {
 		s.resetRecoverBackoff()
 		s.logf("OK", "%s: маршрут работает (%s, %d ms)", reason, detail, lat)
@@ -2154,31 +2249,59 @@ func (s *Service) recoverProxy(reason string) {
 	}
 
 	ep, _, _, _ := s.mgr.Active()
-	if c.PinnedNode && ep.Kind != "" && ep.Kind != happ.KindDirect {
-		s.logf("WARN", "%s: сбой на закреплённом узле %s (%s) — пересоздаю подключение...", reason, ep.Summary(), detail)
-		if err := s.startEngineWithPolicyCtx(ctx, ep, c); err == nil {
-			info := ep.Summary() + s.tunSuffix(c)
-			s.setActiveInfo(info)
-			s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
-			if !s.mgr.TUNActive() {
-				s.ensureBrowserPAC()
-			}
-			if s.waitOrStopped(1500 * time.Millisecond) {
-				return
-			}
-			if s.isStopping() || s.paused.Load() {
-				return
-			}
-			if ok2, lat2, detail2 := s.checkProxyCtx(ctx, c.ProxyPort); ok2 {
-				s.resetRecoverBackoff()
-				s.logf("OK", "%s: закреплённый узел %s восстановлен (%s, %d ms)", reason, ep.Summary(), detail2, lat2)
-				return
-			}
+	if (c.PinnedNode || s.isTUNActive()) && ep.Kind != "" && ep.Kind != happ.KindDirect {
+		if c.PinnedNode {
+			s.logf("WARN", "%s: сбой на закреплённом узле %s (%s) — пересоздаю подключение...", reason, ep.Summary(), detail)
 		} else {
-			s.syncStoppedState("Ошибка подключения")
+			s.logf("WARN", "%s: сбой TUN на узле %s (%s) — переподключаю текущий узел...", reason, ep.Summary(), detail)
+		}
+		ok2, lat2, detail2, aborted, _ := s.restartCurrentEndpointCtx(ctx, ep, c)
+		if aborted {
+			return
+		}
+		if ok2 {
+			s.resetRecoverBackoff()
+			if c.PinnedNode {
+				s.logf("OK", "%s: закреплённый узел %s восстановлен (%s, %d ms)", reason, ep.Summary(), detail2, lat2)
+			} else {
+				s.logf("OK", "%s: TUN переподключён на узле %s (%s, %d ms)", reason, ep.Summary(), detail2, lat2)
+			}
+			return
+		}
+		if detail2 != "" {
+			detail = detail2
 		}
 	}
 
+	s.failoverAfterCheckFailure(ctx, reason, ep, c, detail)
+}
+
+func (s *Service) restartCurrentEndpointCtx(ctx context.Context, ep happ.Endpoint, c config.Config) (ok bool, lat int, detail string, aborted bool, startErr error) {
+	if err := s.startEngineWithPolicyCtx(ctx, ep, c); err != nil {
+		if s.isStopping() || s.paused.Load() || ctx.Err() != nil {
+			return false, 0, "", true, err
+		}
+		s.syncStoppedState("Ошибка подключения")
+		return false, 0, "", false, err
+	}
+	info := ep.Summary() + s.tunSuffix(c)
+	s.setActiveInfo(info)
+	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + info)
+	if !s.isTUNActive() {
+		s.ensureBrowserPAC()
+	}
+	if s.waitOrStopped(s.postRestartWait()) || s.isStopping() || s.paused.Load() || ctx.Err() != nil {
+		return false, 0, "", true, nil
+	}
+	ok, lat, detail = s.checkProxyCtx(ctx, c.ProxyPort)
+	s.recordProxyCheck(ok)
+	if s.isStopping() || s.paused.Load() || ctx.Err() != nil {
+		return ok, lat, detail, true, nil
+	}
+	return ok, lat, detail, false, nil
+}
+
+func (s *Service) failoverAfterCheckFailure(ctx context.Context, reason string, ep happ.Endpoint, c config.Config, detail string) {
 	excludeRaw := ep.Raw
 	if ep.Raw != "" {
 		if ep.Kind != happ.KindDirect {
@@ -2212,7 +2335,7 @@ func (s *Service) recoverProxy(reason string) {
 			}
 		}
 	}
-	if s.mgr.TUNActive() {
+	if s.isTUNActive() {
 		s.logf("NET", "Временно отключаю нерабочий TUN для чистого подбора узлов...")
 		s.mgr.Stop()
 		s.syncStoppedState("Переподключение...")
@@ -2656,21 +2779,20 @@ func (s *Service) handleMenuCommand(id int) {
 		}
 		go func() {
 			defer s.elevateInFlight.Store(false)
-			elevBin := ""
-			if cand := patcher.ElevatedBinaryPath(); cand != "" && patcher.IsAdminProtectedPath(cand) {
-				elevBin = cand
-			} else if patcher.IsAdminProtectedPath(s.selfExe) {
-				elevBin = s.selfExe
-			}
-			if elevBin == "" {
-				s.logf("WARN", "Защищённый TUN-бинарник в Program Files не установлен — запустите установку один раз от администратора")
-				s.showBalloon("Требуется установка от администратора", "Откройте GravProxy от администратора и нажмите «Обновить», чтобы установить защищённую копию в Program Files")
+			s.mu.Lock()
+			wantAutostart := s.cfg.Components.Tray
+			s.mu.Unlock()
+			targetExe, targetArgs := elevateVPNTarget(s.selfExe, wantAutostart, patcher.ElevatedBinaryPath, patcher.IsAdminProtectedPath)
+			if targetExe == "" {
+				s.logf("WARN", "Не удалось определить путь к GravProxy.exe для запуска с правами администратора")
+				s.showBalloon("Запрос UAC не выполнен", "Не удалось определить путь к GravProxy.exe")
 				return
 			}
-			if err := patcher.LaunchElevated(elevBin, "--tray", "--replace"); err == nil {
+			if err := patcher.LaunchElevated(targetExe, targetArgs...); err == nil {
 				s.shutdown()
 			} else {
 				s.logf("WARN", "Запрос прав администратора отменён: %v", err)
+				s.showBalloon("Запрос прав администратора отменён", "Для запуска VPN (TUN) подтвердите запрос UAC")
 			}
 		}()
 	case idRefreshRS:
@@ -2682,6 +2804,26 @@ func (s *Service) handleMenuCommand(id int) {
 	case idExit:
 		s.shutdown()
 	}
+}
+
+func elevateVPNTarget(selfExe string, wantAutostart bool, elevBinPath func() string, isProtected func(string) bool) (string, []string) {
+	if elevBinPath != nil && isProtected != nil {
+		if cand := strings.TrimSpace(elevBinPath()); cand != "" && isProtected(cand) {
+			return cand, []string{"--tray", "--replace"}
+		}
+	}
+	self := strings.TrimSpace(selfExe)
+	if self == "" {
+		return "", nil
+	}
+	if isProtected != nil && isProtected(self) {
+		return self, []string{"--tray", "--replace"}
+	}
+	args := []string{"--setup-vpn"}
+	if !wantAutostart {
+		args = append(args, "--no-autostart")
+	}
+	return self, args
 }
 
 func resolveSystemExe(exe string) string {

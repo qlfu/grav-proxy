@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-ole/go-ole"
@@ -580,4 +582,213 @@ func TestApplyBrowserPACPropagatesScanAndRegistryErrors(t *testing.T) {
 			t.Fatalf("expected 0 patched handlers/runs on write error, got %+v", sum)
 		}
 	})
+}
+
+func createTestLnk(t *testing.T, path, target, args string) {
+	t.Helper()
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", path)
+		if err != nil {
+			return err
+		}
+		sc := scVar.ToIDispatch()
+		_, _ = oleutil.PutProperty(sc, "TargetPath", target)
+		_, _ = oleutil.PutProperty(sc, "Arguments", args)
+		_, err = oleutil.CallMethod(sc, "Save")
+		sc.Release()
+		return err
+	}); err != nil {
+		t.Fatalf("create shortcut %q: %v", path, err)
+	}
+}
+
+func readTestLnkArgs(t *testing.T, path string) string {
+	t.Helper()
+	var out string
+	if err := withWScriptShell(func(wshell *ole.IDispatch) error {
+		scVar, err := oleutil.CallMethod(wshell, "CreateShortcut", path)
+		if err != nil {
+			return err
+		}
+		sc := scVar.ToIDispatch()
+		out = oleStrProp(sc, "Arguments")
+		sc.Release()
+		return nil
+	}); err != nil {
+		t.Fatalf("read shortcut %q: %v", path, err)
+	}
+	return out
+}
+
+func TestRestoreBrowserPACNonWritableShortcuts(t *testing.T) {
+	const pacURL = "http://127.0.0.1:28081/proxy.pac?v=2"
+
+	t.Run("non-writable shortcut without GravProxy PAC flag marked restored", func(t *testing.T) {
+		dataDir := t.TempDir()
+		lnkDir := t.TempDir()
+		thirdPartyLnk := filepath.Join(lnkDir, "Chrome.lnk")
+		sameArgsLnk := filepath.Join(lnkDir, "Edge.lnk")
+
+		createTestLnk(t, thirdPartyLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, `--profile-directory="Default" --proxy-pac-url=http://127.0.0.1:1080/proxy.pac`)
+		createTestLnk(t, sameArgsLnk, `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `--profile-directory="Work"`)
+
+		for _, p := range []string{thirdPartyLnk, sameArgsLnk} {
+			if err := os.Chmod(p, 0444); err != nil {
+				t.Fatalf("chmod read-only %q: %v", p, err)
+			}
+			p := p
+			t.Cleanup(func() { _ = os.Chmod(p, 0644) })
+			if isFileWritable(p) {
+				t.Fatalf("expected %q to be non-writable", p)
+			}
+		}
+
+		if err := saveBrowserPACBackup(dataDir, browserPACBackup{
+			PACURL: pacURL,
+			Shortcuts: []BrowserPACShortcutBackup{
+				{ShortcutPath: thirdPartyLnk, Arguments: `--profile-directory="Default"`},
+				{ShortcutPath: sameArgsLnk, Arguments: `--profile-directory="Work"`},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if HasNonWritablePatchedBrowserShortcuts(dataDir) {
+			t.Fatal("expected HasNonWritablePatchedBrowserShortcuts=false when GravProxy PAC flag is already absent")
+		}
+
+		sum, err := restoreBrowserPACFlagsWith(dataDir, withWScriptShell, newMemRegStore())
+		if err != nil {
+			t.Fatalf("expected nil error for already-clean non-writable shortcuts, got %v", err)
+		}
+		if sum.Shortcuts != 0 {
+			t.Fatalf("expected 0 modified shortcuts, got %+v", sum)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataDir, browserPACBackupFile)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected backup file removed after all shortcuts verified clean, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("non-writable shortcut still carrying GravProxy PAC flag fails", func(t *testing.T) {
+		dataDir := t.TempDir()
+		lnkDir := t.TempDir()
+		patchedLnk := filepath.Join(lnkDir, "Chrome.lnk")
+
+		createTestLnk(t, patchedLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, `--profile-directory="Default" --proxy-pac-url=`+pacURL)
+		if err := os.Chmod(patchedLnk, 0444); err != nil {
+			t.Fatalf("chmod read-only: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(patchedLnk, 0644) })
+		if isFileWritable(patchedLnk) {
+			t.Fatalf("expected %q to be non-writable", patchedLnk)
+		}
+
+		if err := saveBrowserPACBackup(dataDir, browserPACBackup{
+			PACURL: pacURL,
+			Shortcuts: []BrowserPACShortcutBackup{
+				{ShortcutPath: patchedLnk, Arguments: `--profile-directory="Default"`},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if !HasNonWritablePatchedBrowserShortcuts(dataDir) {
+			t.Fatal("expected HasNonWritablePatchedBrowserShortcuts=true when non-writable shortcut still has GravProxy PAC flag")
+		}
+
+		_, err := restoreBrowserPACFlagsWith(dataDir, withWScriptShell, newMemRegStore())
+		if err == nil || !strings.Contains(err.Error(), "shortcut not writable") {
+			t.Fatalf("expected shortcut not writable error, got %v", err)
+		}
+		bak, loadErr := loadBrowserPACBackup(dataDir)
+		if loadErr != nil || len(bak.Shortcuts) != 1 {
+			t.Fatalf("expected shortcut retained in backup after failure, got bak=%+v err=%v", bak, loadErr)
+		}
+	})
+
+	t.Run("inspection failure fails safe in HasNonWritablePatchedBrowserShortcuts", func(t *testing.T) {
+		dataDir := t.TempDir()
+		lnkDir := t.TempDir()
+		cleanLnk := filepath.Join(lnkDir, "Chrome.lnk")
+		createTestLnk(t, cleanLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, `--profile-directory="Default"`)
+		if err := os.Chmod(cleanLnk, 0444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cleanLnk, 0644) })
+
+		if err := saveBrowserPACBackup(dataDir, browserPACBackup{
+			PACURL: pacURL,
+			Shortcuts: []BrowserPACShortcutBackup{
+				{ShortcutPath: cleanLnk, Arguments: `--profile-directory="Default"`},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		got := hasNonWritablePatchedBrowserShortcutsWith(dataDir, func(func(*ole.IDispatch) error) error {
+			return errors.New("simulated COM init failure")
+		})
+		if !got {
+			t.Fatal("expected hasNonWritablePatchedBrowserShortcutsWith=true when WScript inspection fails")
+		}
+	})
+}
+
+func TestCleanupShortcutDirsPACFlagsWith(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, "Sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	chromeLnk := filepath.Join(root, "Google Chrome.lnk")
+	edgeMixedLnk := filepath.Join(subDir, "Microsoft Edge.lnk")
+	thirdPartyLnk := filepath.Join(root, "ThirdParty.lnk")
+	notepadLnk := filepath.Join(root, "Notepad.lnk")
+
+	createTestLnk(t, chromeLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, `--profile-directory="Default" --proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2`)
+	createTestLnk(t, edgeMixedLnk, `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `--proxy-pac-url=http://127.0.0.1:29000/proxy.pac?gravproxy=1 --proxy-pac-url=http://127.0.0.1:1080/proxy.pac`)
+	createTestLnk(t, thirdPartyLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, `--proxy-pac-url=http://127.0.0.1:1080/proxy.pac`)
+	createTestLnk(t, notepadLnk, `C:\Windows\System32\notepad.exe`, `notes.txt`)
+
+	outsideDir := t.TempDir()
+	outsideLnk := filepath.Join(outsideDir, "OutsideChrome.lnk")
+	outsideArgs := `--proxy-pac-url=http://127.0.0.1:28081/proxy.pac?v=2`
+	createTestLnk(t, outsideLnk, `C:\Program Files\Google\Chrome\Application\chrome.exe`, outsideArgs)
+	junctionDir := filepath.Join(root, "Linked")
+	junctionCreated := false
+	if _, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junctionDir, outsideDir).CombinedOutput(); err == nil {
+		junctionCreated = true
+	}
+
+	cleaned, err := cleanupShortcutDirsPACFlagsWith([]string{root}, withWScriptShell)
+	if err != nil {
+		t.Fatalf("cleanupShortcutDirsPACFlagsWith failed: %v", err)
+	}
+	if cleaned != 2 {
+		t.Fatalf("cleaned = %d, want 2", cleaned)
+	}
+
+	if got := readTestLnkArgs(t, chromeLnk); got != `--profile-directory="Default"` {
+		t.Fatalf("chromeLnk args = %q, want %q", got, `--profile-directory="Default"`)
+	}
+	if got := readTestLnkArgs(t, edgeMixedLnk); got != `--proxy-pac-url=http://127.0.0.1:1080/proxy.pac` {
+		t.Fatalf("edgeMixedLnk args = %q, want third-party PAC preserved", got)
+	}
+	if got := readTestLnkArgs(t, thirdPartyLnk); got != `--proxy-pac-url=http://127.0.0.1:1080/proxy.pac` {
+		t.Fatalf("thirdPartyLnk args = %q, must stay untouched", got)
+	}
+	if got := readTestLnkArgs(t, notepadLnk); got != `notes.txt` {
+		t.Fatalf("notepadLnk args = %q, must stay untouched", got)
+	}
+	if junctionCreated {
+		if got := readTestLnkArgs(t, outsideLnk); got != outsideArgs {
+			t.Fatalf("shortcut behind junction was modified: got %q, want %q", got, outsideArgs)
+		}
+	}
+
+	cleanedAgain, err := cleanupShortcutDirsPACFlagsWith([]string{root}, withWScriptShell)
+	if err != nil || cleanedAgain != 0 {
+		t.Fatalf("second cleanup pass = (%d, %v), want (0, nil)", cleanedAgain, err)
+	}
 }

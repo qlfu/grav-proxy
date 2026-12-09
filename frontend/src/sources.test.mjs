@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyConnectivityResult,
+  deriveNetMode,
   describeSourceItem,
   hasRemoteSource,
   isDirectEndpointInput,
   isMultiNodeSource,
+  resolveNetModeRequest,
   splitSources
 } from './sources.js';
 
@@ -158,5 +160,189 @@ test('classifyConnectivityResult maps check items to header status', () => {
   assert.equal(
     classifyConnectivityResult([{ name: 'Google', ok: true, optional: false }]),
     'Готово'
+  );
+});
+
+test('deriveNetMode maps persisted config components to unified net mode', () => {
+  assert.equal(deriveNetMode(null), 'off');
+  assert.equal(deriveNetMode({}), 'off');
+  assert.equal(deriveNetMode({ mode: 'vless', components: { browserPac: false, vpnTun: false } }), 'off');
+  assert.equal(deriveNetMode({ mode: 'vless', components: { browserPac: true, vpnTun: false } }), 'pac');
+  assert.equal(deriveNetMode({ mode: 'vless', components: { browserPac: false, vpnTun: true } }), 'vpn');
+  assert.equal(deriveNetMode({ mode: 'vless', components: { browserPac: true, vpnTun: true } }), 'vpn');
+  assert.equal(deriveNetMode({ mode: 'smartdns', components: { browserPac: true, vpnTun: true } }), 'pac');
+  assert.equal(deriveNetMode({ mode: 'smartdns', components: { browserPac: false, vpnTun: true } }), 'off');
+  assert.equal(deriveNetMode({ mode: 'smartdns', components: { browserPac: true, vpnTun: false } }), 'pac');
+});
+
+test('resolveNetModeRequest resolves off, pac, pac+yt, vpn modes, and SmartDNS fallbacks', () => {
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'off',
+      mode: 'vless',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'off',
+      browserPac: false,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'pac',
+      mode: 'vless',
+      pacMode: 'system',
+      youtubePac: false,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'pac',
+      browserPac: true,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'system'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'pac',
+      mode: 'vless',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'pac',
+      browserPac: true,
+      youtubePac: true,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'vpn',
+      mode: 'vless',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'vpn',
+      browserPac: false,
+      youtubePac: false,
+      vpnTun: true,
+      vpnMode: 'ru-blocked',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'vpn',
+      mode: 'vless',
+      pacMode: 'system',
+      youtubePac: true,
+      vpnMode: 'global',
+      savedNonVpnMode: 'off'
+    }),
+    {
+      effectiveNetMode: 'vpn',
+      browserPac: false,
+      youtubePac: false,
+      vpnTun: true,
+      vpnMode: 'global',
+      pacMode: 'system'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'vpn',
+      mode: 'smartdns',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'pac',
+      browserPac: true,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'vpn',
+      mode: 'smartdns',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'global',
+      savedNonVpnMode: 'off'
+    }),
+    {
+      effectiveNetMode: 'off',
+      browserPac: false,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'global',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'vpn',
+      mode: 'smartdns',
+      pacMode: 'browser',
+      youtubePac: true,
+      vpnMode: 'ru-blocked'
+    }),
+    {
+      effectiveNetMode: 'pac',
+      browserPac: true,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'browser'
+    }
+  );
+
+  assert.deepEqual(
+    resolveNetModeRequest({
+      netMode: 'pac',
+      mode: 'smartdns',
+      pacMode: 'system',
+      youtubePac: true,
+      vpnMode: 'ru-blocked',
+      savedNonVpnMode: 'pac'
+    }),
+    {
+      effectiveNetMode: 'pac',
+      browserPac: true,
+      youtubePac: false,
+      vpnTun: false,
+      vpnMode: 'ru-blocked',
+      pacMode: 'system'
+    }
   );
 });

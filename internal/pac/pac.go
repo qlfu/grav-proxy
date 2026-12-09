@@ -60,6 +60,13 @@ var DefaultDomains = []string{
 	"openrouter.ai",
 	"opencode.ai",
 	"models.dev",
+	"muse.ai",
+	"meta.ai",
+	"api.meta.ai",
+	"meta.com",
+	"llama.com",
+	"api.llama.com",
+	"fbsbx.com",
 	"api.openai.com",
 	"api.anthropic.com",
 	"anthropic.com",
@@ -157,6 +164,10 @@ var YouTubeDomains = []string{
 	"ytimg.l.google.com",
 	"youtube-ui.l.google.com",
 	"wide-youtube.l.google.com",
+	"drive.google.com",
+	"c.drive.google.com",
+	"drive.usercontent.google.com",
+	"docs.googleusercontent.com",
 }
 
 func CustomDomainsForConfig(includeYouTube bool) []string {

@@ -48,11 +48,19 @@ const (
 	wtsCurrentSession      = ^uint32(0)
 	wtsUserNameInfoClass   = 5
 	wtsDomainNameInfoClass = 7
+	swHide                 = 0
+	swNormal               = 1
+	seeMaskNoCloseProcess  = 0x00000040
+	seeMaskNoAsync         = 0x00000100
+	seeMaskFlagNoUI        = 0x00000400
 )
 
 var (
+	ErrUACCancelled = errors.New("UAC elevation cancelled by user")
+
 	modShell32Elev                  = windows.NewLazySystemDLL("shell32.dll")
 	procShellExecuteW               = modShell32Elev.NewProc("ShellExecuteW")
+	procShellExecuteExW             = modShell32Elev.NewProc("ShellExecuteExW")
 	modKernel32Elev                 = windows.NewLazySystemDLL("kernel32.dll")
 	procMultiByteToWideChar         = modKernel32Elev.NewProc("MultiByteToWideChar")
 	modAdvapi32Elev                 = windows.NewLazySystemDLL("advapi32.dll")
@@ -337,12 +345,13 @@ func setAdminOnlyFileDACLWith(path string, allowUsersReadExec bool, ops adminDAC
 	}
 
 	canSetOwner := true
-	h, openErr := ops.openHandle(clean, windows.WRITE_DAC|windows.WRITE_OWNER)
+	// READ_CONTROL + FILE_READ_ATTRIBUTES are required on the handle for PROTECTED_DACL SetSecurityInfo and GetFileInformationByHandle.
+	h, openErr := ops.openHandle(clean, windows.WRITE_DAC|windows.WRITE_OWNER|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if openErr != nil {
 		if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
 			return openErr
 		}
-		h2, err2 := ops.openHandle(clean, windows.WRITE_DAC|windows.READ_CONTROL)
+		h2, err2 := ops.openHandle(clean, windows.WRITE_DAC|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 		if err2 != nil {
 			return openErr
 		}
@@ -365,6 +374,7 @@ func setAdminOnlyFileDACLWith(path string, allowUsersReadExec bool, ops adminDAC
 	if err != nil {
 		return fmt.Errorf("parse SDDL: %w", err)
 	}
+	defer runtime.KeepAlive(sd)
 	dacl, _, err := sd.DACL()
 	if err != nil {
 		return fmt.Errorf("extract DACL: %w", err)
@@ -452,7 +462,7 @@ func readRegularFileNoReparse(path string) ([]byte, error) {
 	h, err := windows.CreateFile(
 		p16,
 		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_SEQUENTIAL_SCAN|windows.FILE_FLAG_BACKUP_SEMANTICS,
@@ -569,6 +579,101 @@ func composeElevatedParams(args []string) string {
 	return windows.ComposeCommandLine(args)
 }
 
+func IsUACCancelled(err error) bool {
+	return errors.Is(err, ErrUACCancelled) || errors.Is(err, windows.ERROR_CANCELLED)
+}
+
+func shouldHideElevatedWindow(args []string) bool {
+	for _, a := range args {
+		if strings.EqualFold(a, "--tray") || strings.EqualFold(a, "--setup-vpn") {
+			return true
+		}
+	}
+	return false
+}
+
+func initCOMSTA() bool {
+	if comErr := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); comErr == nil {
+		return true
+	} else {
+		var oleErr *ole.OleError
+		// S_FALSE (1) means COM was already STA-initialized on this thread and still requires a matching CoUninitialize.
+		if errors.As(comErr, &oleErr) && uint32(oleErr.Code()) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// Win32 SHELLEXECUTEINFOW (112 bytes on 64-bit, 60 bytes on 32-bit).
+type shellExecuteInfoW struct {
+	cbSize       uint32
+	fMask        uint32
+	hwnd         uintptr
+	lpVerb       *uint16
+	lpFile       *uint16
+	lpParameters *uint16
+	lpDirectory  *uint16
+	nShow        int32
+	hInstApp     uintptr
+	lpIDList     uintptr
+	lpClass      *uint16
+	hkeyClass    uintptr
+	dwHotKey     uint32
+	hIconOrMon   uintptr
+	hProcess     windows.Handle
+}
+
+type elevatedWaitOps struct {
+	shellExecuteEx func(sei *shellExecuteInfoW) (bool, error)
+	waitSingle     func(h windows.Handle, waitMs uint32) (uint32, error)
+	getExitCode    func(h windows.Handle, code *uint32) error
+	closeHandle    func(h windows.Handle) error
+}
+
+func defaultElevatedWaitOps() elevatedWaitOps {
+	return elevatedWaitOps{
+		shellExecuteEx: shellExecuteExSTA,
+		waitSingle:     windows.WaitForSingleObject,
+		getExitCode:    windows.GetExitCodeProcess,
+		closeHandle:    windows.CloseHandle,
+	}
+}
+
+func shellExecuteExSTA(sei *shellExecuteInfoW) (bool, error) {
+	type execResult struct {
+		ok  bool
+		err error
+	}
+	resCh := make(chan execResult, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		if initCOMSTA() {
+			defer ole.CoUninitialize()
+		}
+
+		r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(sei)))
+		runtime.KeepAlive(sei)
+		resCh <- execResult{ok: r != 0, err: callErr}
+	}()
+	res := <-resCh
+	return res.ok, res.err
+}
+
+func timeoutToWaitMs(timeout time.Duration) uint32 {
+	const maxWaitMs = int64(^uint32(0) - 1)
+	ms := timeout.Milliseconds()
+	if ms <= 0 {
+		return 1
+	}
+	if ms > maxWaitMs {
+		return uint32(maxWaitMs)
+	}
+	return uint32(ms)
+}
+
 func LaunchElevated(exePath string, args ...string) error {
 	verbPtr, err := windows.UTF16PtrFromString("runas")
 	if err != nil {
@@ -587,14 +692,9 @@ func LaunchElevated(exePath string, args ...string) error {
 		}
 	}
 	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
-	const swHide = 0
-	const swNormal = 1
 	showCmd := uintptr(swNormal)
-	for _, a := range args {
-		if strings.EqualFold(a, "--tray") {
-			showCmd = uintptr(swHide)
-			break
-		}
+	if shouldHideElevatedWindow(args) {
+		showCmd = uintptr(swHide)
 	}
 
 	errCh := make(chan error, 1)
@@ -602,16 +702,7 @@ func LaunchElevated(exePath string, args ...string) error {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
-		needUninit := false
-		if comErr := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); comErr == nil {
-			needUninit = true
-		} else {
-			var oleErr *ole.OleError
-			if errors.As(comErr, &oleErr) && uint32(oleErr.Code()) == 1 {
-				needUninit = true
-			}
-		}
-		if needUninit {
+		if initCOMSTA() {
 			defer ole.CoUninitialize()
 		}
 
@@ -623,7 +714,15 @@ func LaunchElevated(exePath string, args ...string) error {
 			uintptr(unsafe.Pointer(dirPtr)),
 			showCmd,
 		)
+		runtime.KeepAlive(verbPtr)
+		runtime.KeepAlive(filePtr)
+		runtime.KeepAlive(paramsPtr)
+		runtime.KeepAlive(dirPtr)
 		if r <= 32 {
+			if errors.Is(callErr, windows.ERROR_CANCELLED) {
+				errCh <- fmt.Errorf("%w: %w", ErrUACCancelled, callErr)
+				return
+			}
 			if callErr != nil && callErr != syscall.Errno(0) {
 				errCh <- fmt.Errorf("UAC elevation failed (code %d): %w", r, callErr)
 				return
@@ -634,6 +733,89 @@ func LaunchElevated(exePath string, args ...string) error {
 		errCh <- nil
 	}()
 	return <-errCh
+}
+
+func LaunchElevatedWait(exePath string, timeout time.Duration, args ...string) (uint32, error) {
+	return launchElevatedWaitWith(exePath, timeout, args, defaultElevatedWaitOps())
+}
+
+func launchElevatedWaitWith(exePath string, timeout time.Duration, args []string, ops elevatedWaitOps) (uint32, error) {
+	if strings.TrimSpace(exePath) == "" {
+		return 0, errors.New("empty executable path")
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	verbPtr, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return 0, err
+	}
+	filePtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return 0, err
+	}
+	params := composeElevatedParams(args)
+	var paramsPtr *uint16
+	if params != "" {
+		paramsPtr, err = windows.UTF16PtrFromString(params)
+		if err != nil {
+			return 0, err
+		}
+	}
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+	showCmd := int32(swNormal)
+	if shouldHideElevatedWindow(args) {
+		showCmd = int32(swHide)
+	}
+
+	sei := shellExecuteInfoW{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		fMask:        seeMaskNoCloseProcess | seeMaskNoAsync | seeMaskFlagNoUI,
+		lpVerb:       verbPtr,
+		lpFile:       filePtr,
+		lpParameters: paramsPtr,
+		lpDirectory:  dirPtr,
+		nShow:        showCmd,
+	}
+
+	ok, callErr := ops.shellExecuteEx(&sei)
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(filePtr)
+	runtime.KeepAlive(paramsPtr)
+	runtime.KeepAlive(dirPtr)
+
+	if !ok {
+		if errors.Is(callErr, windows.ERROR_CANCELLED) {
+			return 0, fmt.Errorf("%w: %w", ErrUACCancelled, callErr)
+		}
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return 0, fmt.Errorf("ShellExecuteExW failed: %w", callErr)
+		}
+		return 0, fmt.Errorf("ShellExecuteExW failed (hInstApp=%d)", sei.hInstApp)
+	}
+	if sei.hProcess == 0 {
+		return 0, fmt.Errorf("ShellExecuteExW succeeded without process handle")
+	}
+	defer ops.closeHandle(sei.hProcess)
+
+	ev, waitErr := ops.waitSingle(sei.hProcess, timeoutToWaitMs(timeout))
+	if ev == uint32(windows.WAIT_TIMEOUT) {
+		return 0, fmt.Errorf("elevated helper timed out after %v", timeout)
+	}
+	if ev != windows.WAIT_OBJECT_0 {
+		if waitErr != nil {
+			return 0, fmt.Errorf("wait elevated helper: %w", waitErr)
+		}
+		return 0, fmt.Errorf("wait elevated helper: unexpected wait status 0x%x", ev)
+	}
+
+	var exitCode uint32
+	if err := ops.getExitCode(sei.hProcess, &exitCode); err != nil {
+		return 0, fmt.Errorf("get elevated helper exit code: %w", err)
+	}
+	return exitCode, nil
 }
 
 func SetElevatedTrayAutostart(selfExe string) error {
@@ -707,6 +889,22 @@ func registerElevatedTrayTask(exePath, userSID string) error {
 		return formatSchtasksError("schtasks create", err, out)
 	}
 	return nil
+}
+
+func HasElevatedTrayAutostart() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, system32Exe("schtasks.exe"), "/Query", "/TN", elevatedTrayTaskName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	out, err := cmd.CombinedOutput()
+	return hasElevatedTrayAutostartFromOutput(err, out)
+}
+
+func hasElevatedTrayAutostartFromOutput(err error, out []byte) bool {
+	if err == nil {
+		return true
+	}
+	return !isSchtasksNotFoundError(out)
 }
 
 func RemoveElevatedTrayAutostart() error {
@@ -1171,6 +1369,10 @@ func verifySameInteractiveUserWith(curSID string, desktopSIDFn func() (string, e
 		return fmt.Errorf("OTS UAC mismatch: elevated token SID (%s) differs from interactive desktop user SID (%s); refusing to bind logon task or modify another user's autostart", curSID, deskSID)
 	}
 	return nil
+}
+
+func VerifySameInteractiveUser() error {
+	return verifySameInteractiveUserIfElevated()
 }
 
 func verifySameInteractiveUserIfElevated() error {

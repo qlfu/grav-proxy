@@ -415,14 +415,83 @@ html, body {
 .divider { height: 1px; background: var(--border-subtle); margin: 1px 0; }
 
 .claude-inputs { margin: 2px 6px 4px 26px; }
-.pac-mode-row {
+.net-routing-block {
+  padding: 7px 2px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.net-routing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.net-seg-track {
+  display: grid;
+  grid-template-columns: minmax(62px, 0.58fr) 1fr 1fr;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+.net-seg-btn {
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.net-seg-btn:hover:not(:disabled):not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-control-hover);
+}
+.net-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.net-seg-btn.active {
+  background: var(--bg-control);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.net-seg-btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+.net-sub-panel {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  margin: 0 6px 5px 26px;
+  gap: 4px 5px;
+  margin-top: 1px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
 }
-.seg-tab-sm { padding: 2px 8px; font-size: 10.5px; }
+.net-sub-panel .seg-tab.active {
+  border-color: var(--border-strong);
+}
+.net-sub-panel .chk-box-sm {
+  background: var(--bg-canvas);
+}
+.net-uac-hint {
+  flex: 1 0 100%;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.32;
+}
+.seg-tab-sm { min-height: 24px; padding: 3px 8px; font-size: 10.5px; }
 .pac-sub-check {
   position: relative;
   display: inline-flex;
@@ -464,10 +533,6 @@ html, body {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.comp-item.disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
 .vpn-action-link {
   margin-left: 4px;
   font-size: 10.5px;
@@ -475,6 +540,9 @@ html, body {
 .vpn-rs-badge {
   font-size: 10px;
   margin-left: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .net-seg-btn { transition: none; }
 }
 .claude-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px; }
 .claude-meta { display: flex; justify-content: flex-end; align-items: center; margin-top: 4px; }

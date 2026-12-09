@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -362,22 +363,15 @@ func TestTUNConfig_ReverseMappingLocalDNSAndScopedXHTTPQUICReject(t *testing.T) 
 
 	ep := sampleVlessEndpoint()
 	isUDP443Reject := func(d option.DefaultRule) bool {
-		if d.Action != C.RuleActionTypeReject {
-			return false
-		}
-		hasUDP := false
-		for _, n := range d.Network {
-			if n == "udp" {
-				hasUDP = true
-			}
-		}
-		has443 := false
-		for _, p := range d.Port {
-			if p == 443 {
-				has443 = true
-			}
-		}
-		return hasUDP && has443
+		return d.Action == C.RuleActionTypeReject &&
+			len(d.Network) == 1 && d.Network[0] == "udp" &&
+			len(d.Port) == 1 && d.Port[0] == 443
+	}
+	sameProxiedMatch := func(a, b option.DefaultRule) bool {
+		return slices.Equal(a.Inbound, b.Inbound) &&
+			slices.Equal(a.DomainSuffix, b.DomainSuffix) &&
+			slices.Equal(a.RuleSet, b.RuleSet) &&
+			slices.Equal(a.IPCIDR, b.IPCIDR)
 	}
 
 	t.Run("ru-blocked-xhttp-scoped-quic-reject-and-dns", func(t *testing.T) {
@@ -422,7 +416,7 @@ func TestTUNConfig_ReverseMappingLocalDNSAndScopedXHTTPQUICReject(t *testing.T) 
 		vpsRules := 0
 		for i, r := range opts.Route.Rules {
 			d := r.DefaultOptions
-			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 {
+			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 && len(d.IPCIDR) == 0 {
 				t.Fatalf("ru-blocked mode must not contain blanket udp/443 reject (index %d)", i)
 			}
 			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" {
@@ -463,13 +457,119 @@ func TestTUNConfig_ReverseMappingLocalDNSAndScopedXHTTPQUICReject(t *testing.T) 
 			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && (len(d.RuleSet) > 0 || len(d.DomainSuffix) > 5) {
 				lastDirectRUIdx = i
 			}
-			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 {
+			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 && len(d.IPCIDR) == 0 {
 				blanketRejectIdx = i
 			}
 		}
 		if lastDirectRUIdx < 0 || blanketRejectIdx <= lastDirectRUIdx {
 			t.Fatalf("global catch-all udp/443 reject (idx=%d) must come after RU direct rules (idx=%d)", blanketRejectIdx, lastDirectRUIdx)
 		}
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New: %v", err)
+		}
+		_ = inst.Close()
+	})
+
+	t.Run("ru-blocked-vless-scoped-quic-reject-preserves-other-udp", func(t *testing.T) {
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeRUBlocked,
+			DataDir: tmp,
+		}, 0, "warn")
+		if err != nil {
+			t.Fatalf("BuildSingBoxTUNConfig: %v", err)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions: %v", err)
+		}
+		if len(opts.Route.Rules) < 2 || opts.Route.Rules[1].DefaultOptions.Action != C.RuleActionTypeHijackDNS {
+			t.Fatalf("expected hijack-dns at route.rules[1], got %+v", opts.Route.Rules)
+		}
+
+		vpsRules := 0
+		for i, r := range opts.Route.Rules {
+			d := r.DefaultOptions
+			if d.Action == C.RuleActionTypeReject {
+				if !isUDP443Reject(d) {
+					t.Fatalf("regular VLESS ru-blocked reject rule[%d] must reject udp:443 only (never all UDP), got %+v", i, d)
+				}
+				if len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 && len(d.IPCIDR) == 0 {
+					t.Fatalf("ru-blocked mode must not contain blanket udp/443 reject (index %d)", i)
+				}
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" {
+				vpsRules++
+				if len(d.Network) != 0 || len(d.Port) != 0 {
+					t.Fatalf("vps-out rule[%d] must keep non-443 UDP routed to vps-out, got network=%v port=%v", i, d.Network, d.Port)
+				}
+				if i == 0 || !isUDP443Reject(opts.Route.Rules[i-1].DefaultOptions) || !sameProxiedMatch(opts.Route.Rules[i-1].DefaultOptions, d) {
+					t.Fatalf("vps-out rule[%d] must be preceded by matching scoped udp/443 reject, prev=%+v cur=%+v", i, opts.Route.Rules[i-1].DefaultOptions, d)
+				}
+			}
+		}
+		if vpsRules < 4 {
+			t.Fatalf("expected at least 4 proxied vps-out rules (ag-in, inlineBlocked, blockedDomainRS, blockedIPRS), got %d", vpsRules)
+		}
+
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New: %v", err)
+		}
+		_ = inst.Close()
+	})
+
+	t.Run("global-vless-quic-reject-after-ru-direct", func(t *testing.T) {
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeGlobal,
+			DataDir: tmp,
+		}, 0, "warn")
+		if err != nil {
+			t.Fatalf("BuildSingBoxTUNConfig: %v", err)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions: %v", err)
+		}
+		if len(opts.Route.Rules) < 2 || opts.Route.Rules[1].DefaultOptions.Action != C.RuleActionTypeHijackDNS {
+			t.Fatalf("expected hijack-dns at route.rules[1], got %+v", opts.Route.Rules)
+		}
+
+		lastDirectRUIdx := -1
+		blanketRejectIdx := -1
+		foundAgInQUICReject := false
+		for i, r := range opts.Route.Rules {
+			d := r.DefaultOptions
+			if d.Action == C.RuleActionTypeReject && !isUDP443Reject(d) {
+				t.Fatalf("regular VLESS global reject rule[%d] must reject udp:443 only (never all UDP), got %+v", i, d)
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && (len(d.RuleSet) > 0 || len(d.DomainSuffix) > 5) {
+				lastDirectRUIdx = i
+			}
+			if isUDP443Reject(d) && len(d.Inbound) == 1 && d.Inbound[0] == "ag-in" {
+				if i+1 < len(opts.Route.Rules) {
+					next := opts.Route.Rules[i+1].DefaultOptions
+					if next.Action == C.RuleActionTypeRoute && next.RouteOptions.Outbound == "vps-out" && sameProxiedMatch(d, next) {
+						foundAgInQUICReject = true
+					}
+				}
+			}
+			if isUDP443Reject(d) && len(d.Inbound) == 0 && len(d.DomainSuffix) == 0 && len(d.RuleSet) == 0 && len(d.IPCIDR) == 0 {
+				blanketRejectIdx = i
+			}
+		}
+		if !foundAgInQUICReject {
+			t.Fatalf("expected ag-in udp/443 reject immediately before ag-in -> vps-out")
+		}
+		if lastDirectRUIdx < 0 || blanketRejectIdx <= lastDirectRUIdx {
+			t.Fatalf("global catch-all udp/443 reject (idx=%d) must come after RU direct rules (idx=%d)", blanketRejectIdx, lastDirectRUIdx)
+		}
+		if blanketRejectIdx != len(opts.Route.Rules)-1 {
+			t.Fatalf("expected global catch-all udp/443 reject at last rule index %d, got %d", len(opts.Route.Rules)-1, blanketRejectIdx)
+		}
+
 		inst, err := box.New(box.Options{Context: ctx, Options: opts})
 		if err != nil {
 			t.Fatalf("box.New: %v", err)
@@ -755,6 +855,142 @@ func TestTUNConfigIPv6BracketStripping(t *testing.T) {
 			if strings.Contains(d, "2001:db8::1") {
 				t.Fatalf("bracketed IPv6 literal must not be added to route domain rule: %+v", r.DefaultOptions)
 			}
+		}
+	}
+}
+
+func TestBuildSingBoxTUNConfig_DisableColorAndTelegramCIDRs(t *testing.T) {
+	tgIP := netip.MustParseAddr("149.154.167.220")
+	covered := false
+	for _, c := range VPNTelegramCIDRs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			t.Fatalf("invalid CIDR in VPNTelegramCIDRs %q: %v", c, err)
+		}
+		if p.Contains(tgIP) {
+			covered = true
+		}
+	}
+	if !covered {
+		t.Fatalf("expected VPNTelegramCIDRs to cover %s", tgIP)
+	}
+
+	tmp := t.TempDir()
+	rsDir := RuleSetsDir(tmp)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "refilter-domains.srs"), []string{"instagram.com"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "refilter-ips.srs"), nil, []string{"157.240.0.0/16"})
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "itdog-ru-inside.srs"), []string{"youtube.com"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "geosite-ru.srs"), []string{"sberbank.ru"}, nil)
+	writeMinimalTestSRS(t, filepath.Join(rsDir, "geoip-ru.srs"), nil, []string{"77.88.0.0/18", "149.154.160.0/20"})
+
+	ep := sampleVlessEndpoint()
+
+	t.Run("global-telegram-before-geoip-ru", func(t *testing.T) {
+		cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+			Enabled: true,
+			Mode:    VPNModeGlobal,
+			DataDir: tmp,
+		}, 0, "warn")
+		if err != nil {
+			t.Fatalf("BuildSingBoxTUNConfig(global): %v", err)
+		}
+		ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+		if err != nil {
+			t.Fatalf("ParseSingBoxOptions(global): %v", err)
+		}
+		if opts.Log == nil || !opts.Log.DisableColor {
+			t.Fatalf("expected TUN global opts.Log.DisableColor=true, got %+v", opts.Log)
+		}
+
+		privateIdx := -1
+		serverDirectIdx := -1
+		tgRouteIdx := -1
+		geoipRUIdx := -1
+		for i, r := range opts.Route.Rules {
+			d := r.DefaultOptions
+			if d.IPIsPrivate && d.RouteOptions.Outbound == "direct-out" {
+				privateIdx = i
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && slices.Contains(d.IPCIDR, "89.124.93.100/32") {
+				serverDirectIdx = i
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" && slices.Equal(d.IPCIDR, VPNTelegramCIDRs) {
+				tgRouteIdx = i
+			}
+			if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "direct-out" && slices.Contains(d.RuleSet, RuleSetGeoIPRU) {
+				geoipRUIdx = i
+			}
+		}
+		if privateIdx < 0 || serverDirectIdx < 0 || tgRouteIdx < 0 || geoipRUIdx < 0 {
+			t.Fatalf("missing expected rules: private=%d serverDirect=%d telegram=%d geoipRU=%d", privateIdx, serverDirectIdx, tgRouteIdx, geoipRUIdx)
+		}
+		if tgRouteIdx <= privateIdx || tgRouteIdx <= serverDirectIdx {
+			t.Fatalf("telegram rule (idx=%d) must appear after ip_is_private (%d) and serverDirectCIDRs (%d)", tgRouteIdx, privateIdx, serverDirectIdx)
+		}
+		if tgRouteIdx >= geoipRUIdx {
+			t.Fatalf("telegram rule (idx=%d) must appear before geoip-ru direct-out rule (idx=%d)", tgRouteIdx, geoipRUIdx)
+		}
+
+		inst, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New(global): %v", err)
+		}
+		_ = inst.Close()
+	})
+
+	for _, tc := range []struct {
+		name    string
+		dataDir string
+	}{
+		{name: "ru-blocked-with-srs", dataDir: tmp},
+		{name: "ru-blocked-offline-no-srs", dataDir: t.TempDir()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgBytes, err := BuildSingBoxTUNConfig(ep, 28080, VPNOptions{
+				Enabled: true,
+				Mode:    VPNModeRUBlocked,
+				DataDir: tc.dataDir,
+			}, 0, "warn")
+			if err != nil {
+				t.Fatalf("BuildSingBoxTUNConfig(%s): %v", tc.name, err)
+			}
+			ctx, opts, err := ParseSingBoxOptions(cfgBytes)
+			if err != nil {
+				t.Fatalf("ParseSingBoxOptions(%s): %v", tc.name, err)
+			}
+			if opts.Log == nil || !opts.Log.DisableColor {
+				t.Fatalf("expected TUN ru-blocked opts.Log.DisableColor=true, got %+v", opts.Log)
+			}
+
+			foundTG := false
+			for _, r := range opts.Route.Rules {
+				d := r.DefaultOptions
+				if d.Action == C.RuleActionTypeRoute && d.RouteOptions.Outbound == "vps-out" && slices.Equal(d.IPCIDR, VPNTelegramCIDRs) {
+					foundTG = true
+					break
+				}
+			}
+			if !foundTG {
+				t.Fatalf("expected VPNTelegramCIDRs -> vps-out rule in %s", tc.name)
+			}
+
+			inst, err := box.New(box.Options{Context: ctx, Options: opts})
+			if err != nil {
+				t.Fatalf("box.New(%s): %v", tc.name, err)
+			}
+			_ = inst.Close()
+		})
+	}
+}
+
+func TestMergedInlineBlockedDomainsIncludesMuseAI(t *testing.T) {
+	merged := mergedInlineBlockedDomains()
+	for _, want := range []string{
+		"opencode.ai", "muse.ai", "meta.ai", "api.meta.ai", "meta.com", "llama.com", "api.llama.com",
+		"drive.google.com", "c.drive.google.com", "drive.usercontent.google.com", "docs.googleusercontent.com",
+	} {
+		if !slices.Contains(merged, want) {
+			t.Fatalf("mergedInlineBlockedDomains missing %q", want)
 		}
 	}
 }

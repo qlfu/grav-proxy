@@ -333,3 +333,59 @@ export function classifyConnectivityResult(items) {
   if (items.some((it) => !it || (!it.optional && !it.ok))) return 'С замечаниями';
   return 'Готово';
 }
+
+export function deriveNetMode(cfg) {
+  if (cfg && cfg.mode !== 'smartdns' && cfg.components && cfg.components.vpnTun) {
+    return 'vpn';
+  }
+  if (cfg && cfg.components && cfg.components.browserPac) {
+    return 'pac';
+  }
+  return 'off';
+}
+
+export function resolveNetModeRequest({
+  netMode,
+  mode,
+  pacMode,
+  youtubePac,
+  vpnMode,
+  savedNonVpnMode
+} = {}) {
+  const normalized = netMode === 'vpn' || netMode === 'pac' || netMode === 'off' ? netMode : 'off';
+  const isSmartDns = mode === 'smartdns';
+  const effectiveNetMode = (isSmartDns && normalized === 'vpn')
+    ? (savedNonVpnMode === 'off' ? 'off' : 'pac')
+    : normalized;
+  const resolvedPacMode = pacMode === 'system' ? 'system' : 'browser';
+  const resolvedVpnMode = vpnMode === 'global' ? 'global' : 'ru-blocked';
+
+  if (effectiveNetMode === 'vpn') {
+    return {
+      effectiveNetMode,
+      browserPac: false,
+      youtubePac: false,
+      vpnTun: true,
+      vpnMode: resolvedVpnMode,
+      pacMode: resolvedPacMode
+    };
+  }
+  if (effectiveNetMode === 'pac') {
+    return {
+      effectiveNetMode,
+      browserPac: true,
+      youtubePac: !isSmartDns && !!youtubePac,
+      vpnTun: false,
+      vpnMode: resolvedVpnMode,
+      pacMode: resolvedPacMode
+    };
+  }
+  return {
+    effectiveNetMode: 'off',
+    browserPac: false,
+    youtubePac: false,
+    vpnTun: false,
+    vpnMode: resolvedVpnMode,
+    pacMode: resolvedPacMode
+  };
+}
