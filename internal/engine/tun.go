@@ -23,6 +23,7 @@ const (
 
 type VPNOptions struct {
 	Enabled       bool
+	BindPhysical  bool
 	Mode          string // "ru-blocked" | "global"
 	DataDir       string
 	InterfaceName string

@@ -2,6 +2,18 @@
 
 [Русский](./CHANGELOG.md) · **English**
 
+## `v2.4.0` — One-Click OpenCode Limit Reset, Isolated Proxy Rotation & Auto-Restart
+
+- **Isolated OpenCode proxy contour (`internal/config`, `internal/engine`, `internal/tray`, `internal/patcher`, `main.go`)**:
+  - Moved OpenCode onto its own non-TUN loopback listener (`127.0.0.1:28082`, `openCodeProxyPort`) backed by a dedicated `engine.Manager` (`ocMgr`) and physical-NIC binding (`BindPhysical`) when TUN VPN is active, so rotating OpenCode's exit node never disconnects Antigravity, browser PAC, Claude Desktop, or TUN traffic on `:28080`.
+  - Updated `main.go --launch opencode` and `patcher.ConfigureOpenCode` to wire `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `--proxy-server`, and `opencode-cli.exe service set env` to the OpenCode proxy port.
+- **One-click OpenCode reset & restart (`internal/opencode`, `internal/pac`, `internal/tray`, `app.go`, `frontend/`)**:
+  - Added **Сбросить лимит OpenCode** to the tray menu and **Сбросить лимит** / **Сброс** controls in the GUI (`POST /_ctl/opencode-reset`).
+  - Records the burned endpoint and `/32` IPv4 / `/64` IPv6 egress block until `00:00 UTC` in `opencode-egress.json` and rotates through unburned subscription/manual pool nodes (`cloudflare.com/cdn-cgi/trace`, `api64.ipify.org`, `https://opencode.ai/`).
+  - Gracefully stops OpenCode (`opencode-cli.exe service stop` + process stop), strips local lockout rows (`drafts.sqlite` and `provider.free-limit` / failed session state in `opencode.db`) using pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`), and relaunches OpenCode on the rotated proxy.
+
+---
+
 ## `v2.3.3` — Configurable Antigravity Launch Path & Auto-Confirm `1` for External Launchers
 
 - **Custom Antigravity launch path (`internal/config`, `internal/patcher/ag_launch.go`, `main.go`, `app.go`, `frontend/`)**:

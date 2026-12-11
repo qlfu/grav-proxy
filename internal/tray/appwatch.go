@@ -562,9 +562,9 @@ func (w *appWatcher) checkOpenCode(cfg config.Config, immediate bool, ocShortcut
 	patchedSC := 0
 	hadErr := false
 	if w.selfExe != "" {
-		port := cfg.ProxyPort
+		port := cfg.OpenCodeProxyPort
 		if port <= 0 {
-			port = config.DefaultProxyPt
+			port = config.DefaultOpenCodeProxyPt
 		}
 		if w.configureOCFn != nil {
 			if _, err := w.configureOCFn(w.dataDir, w.selfExe, fmt.Sprintf("http://127.0.0.1:%d", port)); err != nil {

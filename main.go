@@ -511,16 +511,38 @@ func runLauncher(selfExe, target string, forward []string) int {
 		return 0
 
 	case "opencode":
-		_ = os.Setenv("HTTP_PROXY", proxyURL)
-		_ = os.Setenv("HTTPS_PROXY", proxyURL)
-		_ = os.Setenv("http_proxy", proxyURL)
-		_ = os.Setenv("https_proxy", proxyURL)
+		ocProxyURL := proxyURL
+		if cfg.Components.OpenCode {
+			ocPort := cfg.OpenCodeProxyPort
+			if ocPort <= 0 {
+				ocPort = config.DefaultOpenCodeProxyPt
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for !isLoopbackOpen(ocPort, 150*time.Millisecond) && time.Now().Before(deadline) {
+				time.Sleep(150 * time.Millisecond)
+			}
+			if isLoopbackOpen(ocPort, 150*time.Millisecond) {
+				ocProxyURL = fmt.Sprintf("http://127.0.0.1:%d", ocPort)
+			}
+		}
+		_ = os.Setenv("HTTP_PROXY", ocProxyURL)
+		_ = os.Setenv("HTTPS_PROXY", ocProxyURL)
+		_ = os.Setenv("http_proxy", ocProxyURL)
+		_ = os.Setenv("https_proxy", ocProxyURL)
+		_ = os.Setenv("ALL_PROXY", ocProxyURL)
+		_ = os.Setenv("all_proxy", ocProxyURL)
 		applyNoProxyEnv()
 		if len(forward) == 0 {
 			if gui := patcher.FindOpenCodeGUI(); gui != "" {
-				cmd := exec.Command(gui)
+				cmd := exec.Command(gui,
+					"--proxy-server="+ocProxyURL,
+					"--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+				)
 				cmd.Dir = filepath.Dir(gui)
 				if err := cmd.Start(); err == nil {
+					if cmd.Process != nil {
+						_ = cmd.Process.Release()
+					}
 					return 0
 				} else {
 					_, _ = fmt.Fprintf(os.Stderr, "[WARN] Не удалось запустить OpenCode GUI (%s): %v\n", gui, err)

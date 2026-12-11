@@ -14,7 +14,7 @@
           <path d="M 7,2 L 12.5,12 L 1.5,12 Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
         </svg>
         <span class="brand-title">GravProxy</span>
-        <span id="version-label" class="brand-sub">Установщик · v2.3.3</span>
+        <span id="version-label" class="brand-sub">Установщик · v2.4.0</span>
         <button id="btn-update" class="title-tab title-update hidden" type="button" title="Нажмите, чтобы скачать и запустить обновление GravProxy"></button>
       </div>
       <div class="title-right">
@@ -163,9 +163,13 @@
               <span class="chk-box"></span>
               <span class="comp-copy">
                 <span class="comp-title">OpenCode Desktop и CLI</span>
-                <span class="comp-desc">Оригинальный ярлык, проверка сервиса и команды opencode / oc в PATH</span>
+                <span class="comp-desc">Выделенный прокси с ротацией IP, проверка сервиса и команды opencode / oc в PATH</span>
               </span>
             </label>
+            <div id="panel-oc-actions" class="oc-actions">
+              <span id="txt-oc-summary" class="ag-launch-hint">Порт 127.0.0.1:28082</span>
+              <button id="btn-oc-reset" class="sec-btn sec-btn-compact sec-btn-sm" type="button" title="Сменить выходной узел OpenCode, очистить локальные блокировки и перезапустить OpenCode">Сбросить лимит</button>
+            </div>
             <div class="divider"></div>
 
             <label class="comp-item">
@@ -207,6 +211,13 @@
             <span class="info-dir-wrap">
               <span id="txt-active-node" class="info-dir" title="">—</span>
               <button id="btn-repick" class="link-btn hidden" type="button">Сменить</button>
+            </span>
+          </div>
+          <div id="row-oc-node" class="info-row hidden">
+            <span class="info-label">OpenCode</span>
+            <span class="info-dir-wrap">
+              <span id="txt-oc-node" class="info-dir" title="">—</span>
+              <button id="btn-oc-reset-side" class="link-btn" type="button" title="Сменить узел OpenCode, очистить блокировку и перезапустить OpenCode">Сброс</button>
             </span>
           </div>
           <div class="info-row">

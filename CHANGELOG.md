@@ -2,6 +2,18 @@
 
 **Русский** · [English](./CHANGELOG.en.md)
 
+## `v2.4.0` — Сброс лимита и автоперезапуск OpenCode на выделенном прокси-контуре
+
+- **Изолированный прокси для OpenCode (`internal/config`, `internal/engine`, `internal/tray`, `internal/patcher`, `main.go`)**:
+  - OpenCode переведён на отдельный локальный порт `127.0.0.1:28082` (`openCodeProxyPort`) с собственным `engine.Manager` (`ocMgr`) и привязкой к физическому интерфейсу (`BindPhysical`) при активном TUN VPN — смена узла для OpenCode больше не разрывает Antigravity, браузерный PAC, Claude Desktop и TUN на `:28080`.
+  - В `main.go --launch opencode` и `patcher.ConfigureOpenCode` настроена передача `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `--proxy-server` и `opencode-cli.exe service set env` на выделенный порт `:28082`.
+- **Сброс лимита и перезапуск OpenCode одной кнопкой (`internal/opencode`, `internal/pac`, `internal/tray`, `app.go`, `frontend/`)**:
+  - В контекстном меню трея (**«Сбросить лимит OpenCode»**) и в главном окне (**«Сбросить лимит»** / **«Сброс»**) добавлена кнопка сброса (`POST /_ctl/opencode-reset`).
+  - Текущий узел и его выходной IP (`/32` IPv4 / `/64` IPv6) отмечаются в `opencode-egress.json` до `00:00 UTC`, после чего в пуле подбирается незабаненный узел с проверкой через `cloudflare.com/cdn-cgi/trace`, `api64.ipify.org` и `https://opencode.ai/`.
+  - Перед перезапуском OpenCode выполняется остановка (`opencode-cli.exe service stop` и завершение `OpenCode.exe`), очистка маркеров лимита и сообщений `provider.free-limit` в `drafts.sqlite` и `opencode.db` на чистом Go (`modernc.org/sqlite`, `CGO_ENABLED=0`) и повторный запуск приложения.
+
+---
+
 ## `v2.3.3` — Настраиваемый путь запуска Antigravity и автовыбор `1` для внешних лаунчеров
 
 - **Свой путь запуска Antigravity (`internal/config`, `internal/patcher/ag_launch.go`, `main.go`, `app.go`, `frontend/`)**:

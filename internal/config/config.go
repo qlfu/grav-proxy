@@ -23,13 +23,14 @@ var (
 )
 
 const (
-	AppVersion     = "2.3.3"
-	GitHubRepo     = "qlfu/grav-proxy"
-	DefaultProxyPt = 28080
-	DefaultPACPt   = 28081
-	DirName        = "GravProxy"
-	ConfigFileName = "config.json"
-	TokenFileName  = "control.token"
+	AppVersion             = "2.4.0"
+	GitHubRepo             = "qlfu/grav-proxy"
+	DefaultProxyPt         = 28080
+	DefaultPACPt           = 28081
+	DefaultOpenCodeProxyPt = 28082
+	DirName                = "GravProxy"
+	ConfigFileName         = "config.json"
+	TokenFileName          = "control.token"
 )
 
 type Components struct {
@@ -48,8 +49,11 @@ type Config struct {
 	PinnedNode       bool       `json:"pinnedNode,omitempty"`
 	SubscriptionURL  string     `json:"subscriptionUrl"`
 	SmartDNSURL      string     `json:"smartDnsUrl"`
-	ProxyPort        int        `json:"proxyPort"`
-	PACPort          int        `json:"pacPort"`
+	ProxyPort              int        `json:"proxyPort"`
+	PACPort                int        `json:"pacPort"`
+	OpenCodeProxyPort      int        `json:"openCodeProxyPort,omitempty"`
+	OpenCodeEndpointURL    string     `json:"openCodeEndpointUrl,omitempty"`
+	OpenCodePinnedNode     bool       `json:"openCodePinnedNode,omitempty"`
 	PACMode          string     `json:"pacMode,omitempty"` // "browser" | "system"
 	VPNMode          string     `json:"vpnMode,omitempty"` // "ru-blocked" | "global"
 	Theme                 string     `json:"theme"`             // "auto" | "dark" | "light"
@@ -64,9 +68,10 @@ func Default() Config {
 	return Config{
 		Mode:        "vless",
 		SmartDNSURL: "smartdns://auto",
-		ProxyPort:   DefaultProxyPt,
-		PACPort:     DefaultPACPt,
-		PACMode:     "browser",
+		ProxyPort:         DefaultProxyPt,
+		PACPort:           DefaultPACPt,
+		OpenCodeProxyPort: DefaultOpenCodeProxyPt,
+		PACMode:           "browser",
 		VPNMode:     "ru-blocked",
 		Theme:       "auto",
 		Components: Components{
@@ -144,6 +149,10 @@ func LoadFromDir(dir string) (Config, error) {
 	return cfg, nil
 }
 
+func (c *Config) Normalize() {
+	c.normalize()
+}
+
 func (c *Config) normalize() {
 	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
 	case "smartdns", "upstream", "vless":
@@ -167,6 +176,28 @@ func (c *Config) normalize() {
 			c.PACPort = c.ProxyPort - 1
 		}
 	}
+	if c.OpenCodeProxyPort <= 0 || c.OpenCodeProxyPort > 65535 {
+		c.OpenCodeProxyPort = DefaultOpenCodeProxyPt
+	}
+	if c.OpenCodeProxyPort == c.ProxyPort || c.OpenCodeProxyPort == c.PACPort {
+		picked := false
+		for cand := c.OpenCodeProxyPort + 1; cand <= 65535; cand++ {
+			if cand != c.ProxyPort && cand != c.PACPort {
+				c.OpenCodeProxyPort = cand
+				picked = true
+				break
+			}
+		}
+		if !picked {
+			for cand := c.OpenCodeProxyPort - 1; cand >= 1; cand-- {
+				if cand != c.ProxyPort && cand != c.PACPort {
+					c.OpenCodeProxyPort = cand
+					break
+				}
+			}
+		}
+	}
+	c.OpenCodeEndpointURL = strings.TrimSpace(c.OpenCodeEndpointURL)
 	if strings.EqualFold(strings.TrimSpace(c.PACMode), "system") {
 		c.PACMode = "system"
 	} else {

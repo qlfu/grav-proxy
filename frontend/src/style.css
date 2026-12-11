@@ -451,6 +451,13 @@ html, body {
 }
 .ag-launch-hint.ok { color: var(--status-ok); }
 .ag-launch-hint.warn { color: var(--status-warn); }
+.oc-actions {
+  margin: 0 6px 6px 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .net-routing-block {
   padding: 7px 2px 6px;
   display: flex;

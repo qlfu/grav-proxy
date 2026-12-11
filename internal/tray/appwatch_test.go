@@ -390,13 +390,13 @@ func TestAppWatcherOpenCodeValidatesPortAndHonorsPending(t *testing.T) {
 	w.patchSCFn = func(string, string, bool, bool) int { return 0 }
 
 	cfg := config.Default()
-	cfg.ProxyPort = 0
+	cfg.OpenCodeProxyPort = 0
 	cfg.Components.Antigravity = false
 	cfg.Components.OpenCode = true
 	cfg.Components.BrowserPAC = false
 
 	w.Tick(cfg, nil, nil)
-	wantDefault := fmt.Sprintf("http://127.0.0.1:%d", config.DefaultProxyPt)
+	wantDefault := fmt.Sprintf("http://127.0.0.1:%d", config.DefaultOpenCodeProxyPt)
 	if len(gotProxyURLs) != 1 || gotProxyURLs[0] != wantDefault {
 		t.Fatalf("expected fallback default proxy URL %q, got %v", wantDefault, gotProxyURLs)
 	}

@@ -33,6 +33,7 @@ const state = {
   availUpdate: null,
   installed: false,
   pacRunning: false,
+  paused: false,
   savedSubUrl: '',
   savedEndpointUrl: '',
   selectedNodeRaw: '',
@@ -102,7 +103,7 @@ function formatUptime(sec) {
 
 function setBusy(v) {
   state.busy = v;
-  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-detect-all', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause', 'btn-update-rulesets', 'btn-elevate-vpn', 'btn-update', 'txt-ag-launch-path', 'btn-ag-browse-dir', 'btn-ag-browse-file', 'btn-ag-clear', 'chk-ag-auto-confirm'].forEach((id) => {
+  ['btn-install', 'btn-test', 'btn-repatch', 'btn-detect-happ', 'btn-detect-blook', 'btn-detect-all', 'btn-scan-nodes', 'btn-test-stability', 'sel-node', 'btn-test-sd', 'btn-repick', 'btn-pause', 'btn-update-rulesets', 'btn-elevate-vpn', 'btn-update', 'btn-oc-reset-side', 'txt-ag-launch-path', 'btn-ag-browse-dir', 'btn-ag-browse-file', 'btn-ag-clear', 'chk-ag-auto-confirm'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = v;
   });
@@ -111,6 +112,8 @@ function setBusy(v) {
   });
   const uninstallBtn = $('btn-uninstall');
   if (uninstallBtn) uninstallBtn.disabled = v || !state.installed;
+  const ocResetBtn = $('btn-oc-reset');
+  if (ocResetBtn) ocResetBtn.disabled = v || !state.installed || state.paused;
   updateNetRoutingUI();
 }
 
@@ -597,8 +600,11 @@ function applyLiveStatus(st) {
   if (!st) return;
   state.installed = !!st.installed;
   state.pacRunning = !!st.pacRunning;
+  state.paused = !!st.paused;
   const uninstallBtn = $('btn-uninstall');
   if (uninstallBtn) uninstallBtn.disabled = state.busy || !state.installed;
+  const ocResetBtn = $('btn-oc-reset');
+  if (ocResetBtn) ocResetBtn.disabled = state.busy || !state.installed || state.paused;
 
   const dot = $('dot-install-state');
   const txt = $('txt-install-state');
@@ -640,6 +646,40 @@ function applyLiveStatus(st) {
   if (repickBtn) {
     const allowRepick = st.canRepick !== false;
     repickBtn.classList.toggle('hidden', !(st.proxyRunning && !st.paused && st.pacRunning && allowRepick));
+  }
+
+  const ocPort = Number(st.openCodePort) > 0 ? Number(st.openCodePort) : 28082;
+  const ocEnabled = st.openCodeEnabled !== undefined ? !!st.openCodeEnabled : !!$('chk-oc')?.checked;
+  const ocPanel = $('panel-oc-actions');
+  const ocChk = $('chk-oc');
+  if (ocPanel) ocPanel.classList.toggle('hidden', ocChk ? !ocChk.checked : !ocEnabled);
+  const ocResetSideBtn = $('btn-oc-reset-side');
+  if (ocResetSideBtn) ocResetSideBtn.classList.toggle('hidden', !st.installed || !ocEnabled || !!st.paused);
+  const ocSum = $('txt-oc-summary');
+  if (ocSum) {
+    if (st.openCodeRunning && st.openCodeEndpoint) {
+      const ipSuffix = st.openCodeExitIp ? ` · ${st.openCodeExitIp}` : '';
+      ocSum.textContent = `127.0.0.1:${ocPort} · ${st.openCodeEndpoint}${ipSuffix}`;
+      ocSum.className = 'ag-launch-hint ok';
+      ocSum.title = ocSum.textContent;
+    } else {
+      ocSum.textContent = `Порт 127.0.0.1:${ocPort}`;
+      ocSum.className = 'ag-launch-hint';
+      ocSum.title = '';
+    }
+  }
+  const ocRow = $('row-oc-node');
+  const ocNodeEl = $('txt-oc-node');
+  if (ocRow && ocNodeEl) {
+    const showOCRow = ocEnabled && !!st.installed;
+    ocRow.classList.toggle('hidden', !showOCRow);
+    if (showOCRow) {
+      const label = st.openCodeRunning
+        ? `${st.openCodeEndpoint || 'активен'}${st.openCodeExitIp ? ' · ' + st.openCodeExitIp : ''} (:${ocPort})`
+        : (st.paused ? 'На паузе' : `Порт :${ocPort}`);
+      ocNodeEl.textContent = label;
+      ocNodeEl.title = label;
+    }
   }
 
   const tunKnown = typeof st.tunActive === 'boolean' && typeof st.trayAdmin === 'boolean';
@@ -737,12 +777,18 @@ function refreshSidebarState(st) {
   if (portEl) {
     portEl.textContent = `127.0.0.1:${(Number.isFinite(proxyPort) && proxyPort > 0) ? proxyPort : 28080}`;
   }
+  const ocPort = Number(st.config?.openCodeProxyPort);
+  const resolvedOcPort = (Number.isFinite(ocPort) && ocPort > 0) ? ocPort : 28082;
   const pacOkState = st.config?.pacMode === 'browser' ? 'browser' : 'ok';
   applyLiveStatus({
     installed: st.installed,
     proxyRunning: st.proxyRunning,
     pacRunning: st.pacRunning,
     activeNode: st.activeEndpoint || '',
+    openCodeEnabled: !!st.config?.components?.openCode,
+    openCodePort: resolvedOcPort,
+    openCodeRunning: !!st.openCodeRunning,
+    openCodeEndpoint: st.openCodeEndpoint || '',
     mode: st.config?.mode || '',
     canRepick: st.config?.mode === 'smartdns' || !!st.config?.subscriptionUrl,
     pacState: st.config?.components?.browserPac ? (st.pacRunning ? pacOkState : 'missing') : 'off',
@@ -933,6 +979,30 @@ async function init() {
     $('btn-clear-log').addEventListener('click', () => {
       clearLog();
     });
+    const runOpenCodeReset = async () => {
+      if (state.busy || !app()) return;
+      setBusy(true);
+      selectExecTab('log');
+      $('txt-progress-header').textContent = 'Сброс OpenCode...';
+      try {
+        const res = await app().ResetOpenCodeLimit();
+        $('txt-progress-header').textContent = res && res.ok ? 'OpenCode перезапущен' : 'Ошибка сброса';
+        const live = await app().GetLiveStatus();
+        if (live) applyLiveStatus(live);
+      } catch (e) {
+        appendLog('Ошибка: ' + e);
+        $('txt-progress-header').textContent = 'Ошибка';
+      } finally {
+        setBusy(false);
+      }
+    };
+    $('btn-oc-reset')?.addEventListener('click', runOpenCodeReset);
+    $('btn-oc-reset-side')?.addEventListener('click', runOpenCodeReset);
+    $('chk-oc')?.addEventListener('change', () => {
+      const enabled = !!$('chk-oc')?.checked;
+      $('panel-oc-actions')?.classList.toggle('hidden', !enabled);
+    });
+
     $('btn-repick').addEventListener('click', async () => {
       if (state.busy || !app()) return;
       setBusy(true);
@@ -1360,6 +1430,7 @@ async function init() {
       state.pacMode = loadedPacMode;
       state.vpnMode = loadedVpnMode;
       $('chk-oc').checked = !!comps.openCode;
+      $('panel-oc-actions')?.classList.toggle('hidden', !comps.openCode);
       $('chk-claude').checked = !!comps.claudeDesktop;
       $('txt-claude-base').value = cfg.claudeBaseUrl || '';
       state.claudeScheme = cfg.claudeAuthScheme || 'bearer';

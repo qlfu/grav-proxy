@@ -22,6 +22,7 @@ import (
 	"github.com/qlfu/grav-proxy/internal/config"
 	"github.com/qlfu/grav-proxy/internal/engine"
 	"github.com/qlfu/grav-proxy/internal/happ"
+	"github.com/qlfu/grav-proxy/internal/opencode"
 	"github.com/qlfu/grav-proxy/internal/pac"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 	"github.com/qlfu/grav-proxy/internal/updater"
@@ -71,6 +72,7 @@ const (
 	idExit       = 112
 	idElevateVPN = 113
 	idRefreshRS  = 114
+	idResetOC    = 115
 
 	failedNodeTTL           = 5 * time.Minute
 	happScanCooldown        = 2 * time.Minute
@@ -162,6 +164,7 @@ type Service struct {
 	token                 string
 	cfg                   config.Config
 	mgr                   *engine.Manager
+	ocMgr                 *engine.Manager
 	pacSrv                *pac.Server
 	logs                  *LogBuffer
 	watcher               *appWatcher
@@ -174,6 +177,7 @@ type Service struct {
 	paused                atomic.Bool
 	toggleInFlight        atomic.Bool
 	repickInFlight        atomic.Bool
+	ocResetInFlight       atomic.Bool
 	elevateInFlight       atomic.Bool
 	watchInFlight         atomic.Bool
 	stabilityInFlight     atomic.Bool
@@ -186,6 +190,8 @@ type Service struct {
 	pacMu                 sync.Mutex
 	trayIconMu            sync.Mutex
 	activeInfo            string
+	ocLastExitIP          string
+	ocBindPhys            bool
 	lastPACState          string
 	lastCheckAt           string
 	lastCheckOk           bool
@@ -218,6 +224,12 @@ type Service struct {
 	deElevatedStartFn     func(bool, string, ...string) error
 	directStartFn         func(bool, string, ...string) error
 	startEngineFn            func(happ.Endpoint, int, engine.VPNOptions) error
+	startOCEngineFn          func(happ.Endpoint, int, engine.VPNOptions) error
+	probeOCExitFn            func(context.Context, int) opencode.ExitProbe
+	cleanOCStateFn           func() opencode.CleanupResult
+	stopOCFn                 func() []string
+	configureOCFn            func(string, string, string) (string, error)
+	launchOCFn               func()
 	activePhysIfaceFn        func() string
 	defaultPhysIfaceFn       func() string
 	tunActiveFn              func() bool
@@ -346,6 +358,7 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 		token:       tok,
 		cfg:         cfg,
 		mgr:         engine.NewManager(),
+		ocMgr:       engine.NewManager(),
 		logs:        NewLogBuffer(filepath.Join(dataDir, "gravproxy.log"), 250),
 		watcher:     newAppWatcher(dataDir, selfExe),
 		startedAt:   time.Now(),
@@ -356,6 +369,9 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 	}
 	svc.mgr.SetLogSink(func(level, msg string) {
 		svc.logf(level, "[sing-box] %s", msg)
+	})
+	svc.ocMgr.SetLogSink(func(level, msg string) {
+		svc.logf(level, "[sing-box-oc] %s", msg)
 	})
 	activeService.Store(svc)
 	defer activeService.Store(nil)
@@ -394,7 +410,7 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 					curStab = string(rec.State)
 				}
 			}
-			return map[string]any{
+			statusMap := map[string]any{
 				"active":        running && !svc.paused.Load(),
 				"running":       running,
 				"paused":        svc.paused.Load(),
@@ -421,6 +437,10 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 				"lastCheckAt":   checkAt,
 				"lastCheckOk":   checkOk,
 			}
+			for k, v := range svc.openCodeStatusFields() {
+				statusMap[k] = v
+			}
+			return statusMap
 		},
 		Logs: func(since uint64) map[string]any {
 			entries, seq := svc.logs.Since(since)
@@ -446,6 +466,11 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 			defer cancel()
 			return svc.switchNodeCtx(ctx, endpointURL, pinned)
 		},
+		ResetOpenCodeCtx: func(ctx context.Context) (map[string]any, error) {
+			ctx, cancel := svc.withStopContext(ctx)
+			defer cancel()
+			return svc.resetOpenCodeLimitCtx(ctx)
+		},
 		Stop: func() {
 			svc.logf("INFO", "Остановка службы трея GravProxy")
 			svc.shutdown()
@@ -458,8 +483,13 @@ func RunWithOptions(selfExe string, opts RunOptions) error {
 		svc.pacSrvStarted.Store(true)
 		svc.logf("INFO", "Служба трея GravProxy v%s запущена (прокси :%d, PAC :%d)", config.AppVersion, cfg.ProxyPort, svc.activePACPort())
 	}
-	// LIFO order: markStopping -> pacSrv.Stop -> mgr.Stop -> restoreSystemPACOnExit -> CloseHandle(hMut).
+	// LIFO order: markStopping -> pacSrv.Stop -> ocMgr.Stop/mgr.Stop -> restoreSystemPACOnExit -> CloseHandle(hMut).
 	defer svc.restoreSystemPACOnExit()
+	defer func() {
+		if svc.ocMgr != nil {
+			svc.ocMgr.Stop()
+		}
+	}()
 	defer svc.mgr.Stop()
 	defer svc.pacSrv.Stop()
 	defer svc.markStopping()
@@ -891,6 +921,7 @@ func (s *Service) reloadConfigCtx(ctx context.Context) error {
 			s.pacSrv.SetProxyPort(c.ProxyPort)
 			s.pacSrv.SetCustomDomains(pacCustomDomainsForConfig(c))
 		}
+		s.stopOpenCodeEngine()
 		s.logf("INFO", "Конфигурация обновлена (прокси остаётся на паузе)")
 		return nil
 	}
@@ -898,6 +929,7 @@ func (s *Service) reloadConfigCtx(ctx context.Context) error {
 		s.logf("ERR", "Ошибка перезагрузки: %v", err)
 		return err
 	}
+	s.ensureOpenCodeEngineCtx(ctx, c)
 	if s.pacSrv != nil {
 		port := c.ProxyPort
 		if s.mgr != nil {
@@ -1218,6 +1250,7 @@ func (s *Service) startProxyFromConfigLockedCtx(ctx context.Context) error {
 				s.setActiveInfo(ep.Summary())
 				s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · " + ep.Summary())
 				s.logf("NET", "Обнаружен системный VPN (%s, %s) — включён прямой режим без двойного туннеля (127.0.0.1:%d)", ep.Name, detail, c.ProxyPort)
+				s.ensureOpenCodeEngineCtx(ctx, c)
 				return nil
 			}
 		}
@@ -1252,6 +1285,7 @@ func (s *Service) startProxyFromConfigLockedCtx(ctx context.Context) error {
 	} else {
 		s.logf("OK", "Прокси запущен: %s (127.0.0.1:%d)", ep.Summary(), c.ProxyPort)
 	}
+	s.ensureOpenCodeEngineCtx(ctx, c)
 	return nil
 }
 
@@ -1976,6 +2010,7 @@ func (s *Service) togglePauseCtx(ctx context.Context) (bool, error) {
 	if s.mgr != nil {
 		s.mgr.Stop()
 	}
+	s.stopOpenCodeEngine()
 	s.setActiveInfo("Приостановлено")
 	s.updateTrayTooltip("GravProxy v" + config.AppVersion + " · Приостановлено")
 	s.logf("INFO", "Прокси приостановлен пользователем")
@@ -2115,6 +2150,7 @@ func (s *Service) recoverProxy(reason string) {
 				s.ensureBrowserPAC()
 			}
 			s.resetRecoverBackoff()
+			s.ensureOpenCodeEngineCtx(ctx, c)
 			s.logf("OK", "TUN перепривязан к адаптеру %s (%s)", curIface, info)
 			return
 		}
@@ -2765,6 +2801,18 @@ func (s *Service) handleMenuCommand(id int) {
 		go s.launchUserApp(false, s.selfExe, "--launch", "antigravity")
 	case idLaunchOC:
 		go s.launchUserApp(false, s.selfExe, "--launch", "opencode")
+	case idResetOC:
+		if !s.ocResetInFlight.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer s.ocResetInFlight.Store(false)
+			ctx, cancel := s.stopContextWithTimeout(65 * time.Second)
+			defer cancel()
+			if _, err := s.resetOpenCodeLimitCtx(ctx); err != nil && !s.isStopping() {
+				s.showBalloon("Не удалось сбросить OpenCode", err.Error())
+			}
+		}()
 	case idLaunchCl:
 		go s.launchUserApp(true, resolveSystemExe("cmd.exe"), "/c", "start", "", "Claude:")
 	case idOpenGem:
@@ -2881,6 +2929,7 @@ func (s *Service) showContextMenu() {
 	info := s.activeInfo
 	upd := s.availUpd
 	wantVPN := s.cfg.Components.VPNTun && s.cfg.Mode != "smartdns"
+	wantOC := s.cfg.Components.OpenCode
 	s.mu.Unlock()
 	if info == "" {
 		info = "Активен"
@@ -2904,6 +2953,9 @@ func (s *Service) showContextMenu() {
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, idLaunchAG, "Открыть Antigravity 2.0")
 	appendMenuItem(hMenu, mfString, idLaunchOC, "Открыть OpenCode")
+	if wantOC {
+		appendMenuItem(hMenu, mfString, idResetOC, "Сбросить лимит OpenCode")
+	}
 	appendMenuItem(hMenu, mfString, idLaunchCl, "Открыть Claude Desktop")
 	appendMenuItem(hMenu, mfString, idOpenGem, "Открыть Gemini")
 	appendMenuItem(hMenu, mfString, idOpenNB, "Открыть NotebookLM")

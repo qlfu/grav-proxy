@@ -1087,10 +1087,14 @@ func xraySessionPolicy() *policy.Config {
 }
 
 func BuildXrayConfig(ep happ.Endpoint, listenPort int, logLevel string) (*xraycore.Config, error) {
+	return buildXrayConfigWithOpts(ep, listenPort, "", "", logLevel)
+}
+
+func buildXrayConfigWithOpts(ep happ.Endpoint, listenPort int, bindIface, resolvedIP, logLevel string) (*xraycore.Config, error) {
 	if listenPort <= 0 || listenPort > 65535 {
 		listenPort = 28080
 	}
-	vlessOut, err := buildXrayOutboundWithOpts(ep, "vps-out", "", "")
+	vlessOut, err := buildXrayOutboundWithOpts(ep, "vps-out", bindIface, resolvedIP)
 	if err != nil {
 		return nil, err
 	}

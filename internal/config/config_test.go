@@ -398,3 +398,38 @@ func TestAntigravityLaunchConfigDefaultsNormalizeAndPersist(t *testing.T) {
 		t.Fatal("expected explicit antigravityAutoConfirm=false to persist")
 	}
 }
+
+func TestOpenCodeConfigDefaultsNormalizeAndPersist(t *testing.T) {
+	def := Default()
+	if def.OpenCodeProxyPort != DefaultOpenCodeProxyPt {
+		t.Fatalf("expected Default().OpenCodeProxyPort=%d, got %d", DefaultOpenCodeProxyPt, def.OpenCodeProxyPort)
+	}
+
+	dir := t.TempDir()
+	legacyJSON := `{"mode":"vless","proxyPort":28082,"pacPort":28083}`
+	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte(legacyJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedLegacy.OpenCodeProxyPort == loadedLegacy.ProxyPort || loadedLegacy.OpenCodeProxyPort == loadedLegacy.PACPort || loadedLegacy.OpenCodeProxyPort <= 0 {
+		t.Fatalf("expected OpenCodeProxyPort collision to resolve away from %d/%d, got %d", loadedLegacy.ProxyPort, loadedLegacy.PACPort, loadedLegacy.OpenCodeProxyPort)
+	}
+
+	cfg := Default()
+	cfg.OpenCodeProxyPort = 29090
+	cfg.OpenCodeEndpointURL = "  vless://test-node  "
+	cfg.OpenCodePinnedNode = true
+	if err := SaveToDir(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.OpenCodeProxyPort != 29090 || reloaded.OpenCodeEndpointURL != "vless://test-node" || !reloaded.OpenCodePinnedNode {
+		t.Fatalf("unexpected persisted OpenCode config: %+v", reloaded)
+	}
+}

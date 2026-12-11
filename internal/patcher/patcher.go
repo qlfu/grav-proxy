@@ -1203,7 +1203,7 @@ func shouldUnsetOpenCodeEnvVar(key, currentVal, trackedProxyURL string, matchedP
 	if lowKey == "no_proxy" {
 		return matchedProxy && strings.EqualFold(cur, "localhost,127.0.0.1,::1")
 	}
-	if lowKey != "http_proxy" && lowKey != "https_proxy" {
+	if lowKey != "http_proxy" && lowKey != "https_proxy" && lowKey != "all_proxy" {
 		return false
 	}
 	if !isLocalProxyURL(cur) {
@@ -1212,7 +1212,9 @@ func shouldUnsetOpenCodeEnvVar(key, currentVal, trackedProxyURL string, matchedP
 	if tracked := normalizeProxyURL(trackedProxyURL); tracked != "" {
 		return normalizeProxyURL(cur) == tracked
 	}
-	return isDefaultGravProxyURL(cur)
+	return isDefaultGravProxyURL(cur) ||
+		normalizeProxyURL(cur) == "http://127.0.0.1:28082" ||
+		normalizeProxyURL(cur) == "127.0.0.1:28082"
 }
 
 func ConfigureOpenCode(dataDir, selfExe, proxyURL string) (string, error) {
@@ -1225,9 +1227,10 @@ func ConfigureOpenCode(dataDir, selfExe, proxyURL string) (string, error) {
 		if raw, err := json.MarshalIndent(openCodeBackup{ProxyURL: proxyURL}, "", "  "); err == nil {
 			_ = WriteFileAtomicWithRenameFallback(filepath.Join(dataDir, openCodeBackupFile), append(raw, '\n'))
 		}
-		_ = runHidden(cli, "service", "set", "env", "HTTP_PROXY", proxyURL)
-		_ = runHidden(cli, "service", "set", "env", "HTTPS_PROXY", proxyURL)
-		_ = runHidden(cli, "service", "set", "env", "NO_PROXY", "localhost,127.0.0.1,::1")
+		_ = runHiddenTimeout(4*time.Second, cli, "service", "set", "env", "HTTP_PROXY", proxyURL)
+		_ = runHiddenTimeout(4*time.Second, cli, "service", "set", "env", "HTTPS_PROXY", proxyURL)
+		_ = runHiddenTimeout(4*time.Second, cli, "service", "set", "env", "ALL_PROXY", proxyURL)
+		_ = runHiddenTimeout(4*time.Second, cli, "service", "set", "env", "NO_PROXY", "localhost,127.0.0.1,::1")
 		return "OpenCode CLI + wrappers configured (" + cli + ")", nil
 	}
 	return "OpenCode CLI wrappers configured in " + dataDir, nil
@@ -1250,7 +1253,7 @@ func RemoveOpenCode(dataDir string) {
 
 	if cli := FindOpenCodeCLI(); cli != "" {
 		matchedProxy := false
-		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 			out, err := runHiddenOutput(cli, "service", "get", "env", k)
 			if err != nil {
 				continue
@@ -1273,6 +1276,7 @@ func RemoveOpenCode(dataDir string) {
 		}
 	}
 	_ = os.Remove(bakPath)
+	_ = os.Remove(filepath.Join(dataDir, "opencode-egress.json"))
 }
 
 type ShortcutBackup struct {
@@ -2172,8 +2176,30 @@ func stopClaudeProcesses() {
 	_ = StopTargetApps(false, false, true)
 }
 
-func runHidden(name string, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func StopOpenCodeProcesses() []string {
+	if cli := FindOpenCodeCLI(); cli != "" {
+		_ = runHiddenTimeout(3*time.Second, cli, "service", "stop")
+	}
+	return StopTargetApps(false, true, false)
+}
+
+func IsOpenCodeRunning() bool {
+	found := false
+	enumProcesses(func(_, _ uint32, exeLower string) bool {
+		if matchTargetApp(exeLower, false, true, false) != "" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func runHiddenTimeout(timeout time.Duration, name string, args ...string) error {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -2181,6 +2207,10 @@ func runHidden(name string, args ...string) error {
 		CreationFlags: windows.CREATE_NO_WINDOW,
 	}
 	return cmd.Run()
+}
+
+func runHidden(name string, args ...string) error {
+	return runHiddenTimeout(10*time.Second, name, args...)
 }
 
 func runHiddenOutput(name string, args ...string) ([]byte, error) {

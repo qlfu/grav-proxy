@@ -1439,3 +1439,38 @@ func TestCtlStopInvokesHookAtMostOnce(t *testing.T) {
 		t.Fatalf("expected hooks.Stop() to be called exactly once, got %d", got)
 	}
 }
+
+func TestCtlOpenCodeResetHook(t *testing.T) {
+	const tok = "tok-oc-reset"
+	var calls atomic.Int32
+	s := NewServer(0, "127.0.0.1", 28080, tok, func() bool { return true }, ControlHooks{
+		ResetOpenCodeCtx: func(_ context.Context) (map[string]any, error) {
+			calls.Add(1)
+			return map[string]any{
+				"endpoint":  "10.0.0.3:443 (reality/tcp)",
+				"exitIp":    "203.0.113.99",
+				"restarted": true,
+			}, nil
+		},
+	})
+	h := s.Handler()
+
+	reqGet := httptest.NewRequest(http.MethodGet, "/_ctl/opencode-reset", nil)
+	reqGet.Header.Set("X-GravProxy-Token", tok)
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /_ctl/opencode-reset = %d, want 405", wGet.Code)
+	}
+
+	reqPost := httptest.NewRequest(http.MethodPost, "/_ctl/opencode-reset", nil)
+	reqPost.Header.Set("X-GravProxy-Token", tok)
+	wPost := httptest.NewRecorder()
+	h.ServeHTTP(wPost, reqPost)
+	if wPost.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("POST /_ctl/opencode-reset = %d calls=%d body=%s", wPost.Code, calls.Load(), wPost.Body.String())
+	}
+	if !strings.Contains(wPost.Body.String(), `"restarted":true`) || !strings.Contains(wPost.Body.String(), `"ok":true`) {
+		t.Fatalf("unexpected /_ctl/opencode-reset response body: %s", wPost.Body.String())
+	}
+}

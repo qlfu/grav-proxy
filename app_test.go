@@ -27,6 +27,8 @@ import (
 	"github.com/qlfu/grav-proxy/internal/config"
 	"github.com/qlfu/grav-proxy/internal/engine"
 	"github.com/qlfu/grav-proxy/internal/happ"
+	"github.com/qlfu/grav-proxy/internal/opencode"
+	"github.com/qlfu/grav-proxy/internal/pac"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 	"github.com/qlfu/grav-proxy/internal/updater"
 )
@@ -2871,5 +2873,136 @@ func TestSaveAntigravityLaunchConfigAndRepatchPreservation(t *testing.T) {
 	}
 	if cfg2.AntigravityLaunchPath != "" || !cfg2.AntigravityAutoConfirm {
 		t.Fatalf("expected Repatch with Set flags to clear path and enable autoConfirm, got path=%q autoConfirm=%v", cfg2.AntigravityLaunchPath, cfg2.AntigravityAutoConfirm)
+	}
+}
+
+func TestResetOpenCodeLimitViaTrayControl(t *testing.T) {
+	localApp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", localApp)
+	dataDir, err := config.DefaultDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := config.EnsureControlToken(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var resetCalled atomic.Int32
+	srv := pac.NewServer(0, "127.0.0.1", 28080, tok, func() bool { return true }, pac.ControlHooks{
+		Status: func() map[string]any {
+			return map[string]any{
+				"endpoint":        "10.0.0.1:443 (reality/tcp)",
+				"openCodeEnabled": true,
+				"openCodePort":    28082,
+				"openCodeRunning": true,
+				"openCodeEndpoint": "10.0.0.3:443 (reality/tcp)",
+				"openCodeExitIp":  "203.0.113.99",
+			}
+		},
+		ResetOpenCodeCtx: func(_ context.Context) (map[string]any, error) {
+			resetCalled.Add(1)
+			return map[string]any{
+				"message":   "Новый узел: 10.0.0.3:443 · IP 203.0.113.99 · OpenCode перезапущен",
+				"allBurned": false,
+			}, nil
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	cfg := config.Default()
+	cfg.ProxyPort = freeLoopbackPort(t)
+	cfg.PACPort = srv.Port()
+	if err := config.SaveToDir(dataDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewApp("GravProxy.exe")
+	res := a.ResetOpenCodeLimit()
+	if !res.OK || resetCalled.Load() != 1 {
+		t.Fatalf("expected ResetOpenCodeLimit to succeed via /_ctl/opencode-reset, got %+v calls=%d", res, resetCalled.Load())
+	}
+	if !strings.Contains(res.Message, "203.0.113.99") {
+		t.Fatalf("unexpected reset message: %q", res.Message)
+	}
+
+	live := a.GetLiveStatus()
+	if !live.OpenCodeRunning || live.OpenCodePort != 28082 || live.OpenCodeExitIP != "203.0.113.99" {
+		t.Fatalf("unexpected OpenCode fields in GetLiveStatus: %+v", live)
+	}
+}
+
+func TestResetOpenCodeLimitRejectsWhenDisabled(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	dataDir, err := config.DefaultDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Components.OpenCode = false
+	if err := config.SaveToDir(dataDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewApp("GravProxy.exe")
+	res := a.ResetOpenCodeLimit()
+	if res.OK || !strings.Contains(res.Message, "отключён") {
+		t.Fatalf("expected disabled rejection, got %+v", res)
+	}
+}
+
+func TestResetOpenCodeLimitOfflineDoesNotLaunchDeadProxy(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	dataDir, err := config.DefaultDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	node1 := "vless://11111111-1111-1111-1111-111111111111@10.0.0.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&type=tcp#n1"
+	cfg := config.Default()
+	cfg.Components.OpenCode = true
+	cfg.Components.Tray = true
+	cfg.ProxyPort = freeLoopbackPort(t)
+	cfg.PACPort = freeLoopbackPort(t)
+	cfg.OpenCodeEndpointURL = node1
+	if err := config.SaveToDir(dataDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var plainStartCalls, stopCalls, cfgCalls, cleanCalls int
+	a := NewApp("GravProxy.exe")
+	a.startPlainTrayFn = func(_, _ string, _ int) bool {
+		plainStartCalls++
+		return false
+	}
+	a.stopOpenCodeFn = func() []string {
+		stopCalls++
+		return []string{"OpenCode"}
+	}
+	a.configureOpenCodeFn = func(_, _, _ string) (string, error) {
+		cfgCalls++
+		return "ok", nil
+	}
+	a.cleanOpenCodeStateFn = func() opencode.CleanupResult {
+		cleanCalls++
+		return opencode.CleanupResult{DraftsCleared: 1}
+	}
+
+	res := a.ResetOpenCodeLimit()
+	if res.OK {
+		t.Fatalf("expected offline reset without running tray to report failure instead of launching OpenCode on dead proxy: %+v", res)
+	}
+	if plainStartCalls != 1 || stopCalls != 1 || cfgCalls != 1 || cleanCalls != 1 {
+		t.Fatalf("unexpected call counts plain=%d stop=%d cfg=%d clean=%d", plainStartCalls, stopCalls, cfgCalls, cleanCalls)
+	}
+	ep, _ := happ.ParseProxyEndpointURL(node1)
+	if !opencode.IsBurned(opencode.LoadLedger(dataDir, time.Now()), engine.StabilityKey(ep), "") {
+		t.Fatal("expected current endpoint recorded in burned ledger even when tray is down")
 	}
 }

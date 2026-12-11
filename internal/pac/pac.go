@@ -282,17 +282,18 @@ const (
 var ErrAlreadyStarted = errors.New("pac server already started")
 
 type ControlHooks struct {
-	Status     func() map[string]any
-	Logs       func(since uint64) map[string]any
-	Toggle     func() (bool, error)
-	ToggleCtx  func(ctx context.Context) (bool, error)
-	Reload     func() error
-	ReloadCtx  func(ctx context.Context) error
-	Recheck    func() error
-	RecheckCtx func(ctx context.Context) error
-	Switch     func(endpointURL string, pinned bool) (string, error)
-	SwitchCtx  func(ctx context.Context, endpointURL string, pinned bool) (string, error)
-	Stop       func()
+	Status           func() map[string]any
+	Logs             func(since uint64) map[string]any
+	Toggle           func() (bool, error)
+	ToggleCtx        func(ctx context.Context) (bool, error)
+	Reload           func() error
+	ReloadCtx        func(ctx context.Context) error
+	Recheck          func() error
+	RecheckCtx       func(ctx context.Context) error
+	ResetOpenCodeCtx func(ctx context.Context) (map[string]any, error)
+	Switch           func(endpointURL string, pinned bool) (string, error)
+	SwitchCtx        func(ctx context.Context, endpointURL string, pinned bool) (string, error)
+	Stop             func()
 }
 
 type Server struct {
@@ -635,6 +636,28 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoint": epSummary})
+	})
+	mux.HandleFunc("/_ctl/opencode-reset", func(w http.ResponseWriter, r *http.Request) {
+		if !requirePost(w, r) || !requireAuth(w, r) {
+			return
+		}
+		if s.hooks.ResetOpenCodeCtx == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "opencode reset unsupported"})
+			return
+		}
+		drainBody(r)
+		extendCtlDeadline(w)
+		res, err := s.hooks.ResetOpenCodeCtx(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out := make(map[string]any, len(res)+1)
+		for k, v := range res {
+			out[k] = v
+		}
+		out["ok"] = true
+		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("/_ctl/stop", func(w http.ResponseWriter, r *http.Request) {
 		if !requirePost(w, r) || !requireAuth(w, r) {

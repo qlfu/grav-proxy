@@ -23,6 +23,7 @@ import (
 	"github.com/qlfu/grav-proxy/internal/config"
 	"github.com/qlfu/grav-proxy/internal/engine"
 	"github.com/qlfu/grav-proxy/internal/happ"
+	"github.com/qlfu/grav-proxy/internal/opencode"
 	"github.com/qlfu/grav-proxy/internal/pac"
 	"github.com/qlfu/grav-proxy/internal/patcher"
 	"github.com/qlfu/grav-proxy/internal/updater"
@@ -67,6 +68,9 @@ type App struct {
 	needsElevatedUninstallCleanupFn func(dataDir string) bool
 	runElevatedUninstallCleanupFn   func(selfExe string) (uint32, error)
 	uninstallOps                    *uninstallSystemOps
+	stopOpenCodeFn                  func() []string
+	configureOpenCodeFn             func(dataDir, selfExe, proxyURL string) (string, error)
+	cleanOpenCodeStateFn            func() opencode.CleanupResult
 }
 
 const (
@@ -646,9 +650,11 @@ type InitialState struct {
 	PACRunning     bool                  `json:"pacRunning"`
 	ActiveEndpoint string                `json:"activeEndpoint"`
 	Nodes          []NodeOption          `json:"nodes,omitempty"`
-	AntigravityOK  bool                  `json:"antigravityOk"`
-	OpenCodeOK     bool                  `json:"openCodeOk"`
-	IsAdmin        bool                  `json:"isAdmin"`
+	AntigravityOK    bool                  `json:"antigravityOk"`
+	OpenCodeOK       bool                  `json:"openCodeOk"`
+	OpenCodeEndpoint string                `json:"openCodeEndpoint,omitempty"`
+	OpenCodeRunning  bool                  `json:"openCodeRunning,omitempty"`
+	IsAdmin          bool                  `json:"isAdmin"`
 	RuleSetsReady  int                   `json:"rulesetsReady"`
 	RuleSetsTotal  int                   `json:"rulesetsTotal"`
 	BypassWarnings []string              `json:"bypassWarnings"`
@@ -685,6 +691,8 @@ func (a *App) GetInitialState() InitialState {
 
 	activeSummary := ""
 	activeKey := ""
+	ocSummary := ""
+	ocRunning := false
 	if pacOpen {
 		if st := a.queryTrayStatus(dataDir, cfg.PACPort); st != nil {
 			if s, ok := st["endpoint"].(string); ok {
@@ -692,6 +700,12 @@ func (a *App) GetInitialState() InitialState {
 			}
 			if k, ok := st["endpointKey"].(string); ok {
 				activeKey = k
+			}
+			if os, ok := st["openCodeEndpoint"].(string); ok {
+				ocSummary = os
+			}
+			if or, ok := st["openCodeRunning"].(bool); ok {
+				ocRunning = or
 			}
 		}
 	}
@@ -738,9 +752,11 @@ func (a *App) GetInitialState() InitialState {
 		PACRunning:     pacOpen,
 		ActiveEndpoint: activeSummary,
 		Nodes:          initialNodes,
-		AntigravityOK:  len(patcher.FindAntigravityRoots()) > 0,
-		OpenCodeOK:     patcher.FindOpenCodeCLI() != "" || patcher.FindOpenCodeGUI() != "",
-		IsAdmin:        patcher.IsProcessElevated(),
+		AntigravityOK:    len(patcher.FindAntigravityRoots()) > 0,
+		OpenCodeOK:       patcher.FindOpenCodeCLI() != "" || patcher.FindOpenCodeGUI() != "",
+		OpenCodeEndpoint: ocSummary,
+		OpenCodeRunning:  ocRunning,
+		IsAdmin:          patcher.IsProcessElevated(),
 		RuleSetsReady:  rsStat.Ready,
 		RuleSetsTotal:  rsStat.Total,
 		BypassWarnings: patcher.DetectConflictingBypass(),
@@ -1181,6 +1197,7 @@ func (a *App) Install(req InstallRequest) ActionResult {
 	}
 
 	a.setProgress(45, "Сохранение конфигурации...")
+	cfg.Normalize()
 	if err := config.SaveToDir(dataDir, cfg); err != nil {
 		a.log("  [FAIL] Ошибка сохранения config.json: " + err.Error())
 		a.setStep("files", "fail", "ошибка")
@@ -1472,7 +1489,11 @@ func (a *App) applyTargetPatches(dataDir, installedExe string, cfg *config.Confi
 			a.setProgress(75, "Настройка OpenCode...")
 			a.setStep("opencode", "active", "...")
 		}
-		msg, err := patcher.ConfigureOpenCode(dataDir, installedExe, fmt.Sprintf("http://127.0.0.1:%d", cfg.ProxyPort))
+		ocPort := cfg.OpenCodeProxyPort
+		if ocPort <= 0 {
+			ocPort = config.DefaultOpenCodeProxyPt
+		}
+		msg, err := patcher.ConfigureOpenCode(dataDir, installedExe, fmt.Sprintf("http://127.0.0.1:%d", ocPort))
 		if err != nil {
 			a.log("  [FAIL] OpenCode: " + err.Error())
 			issues = append(issues, "OpenCode: "+err.Error())
@@ -1625,6 +1646,7 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 		}
 	}
 	applyAntigravityLaunchSettings(&cfg, req)
+	cfg.Normalize()
 	_, cfgStatErr := os.Stat(filepath.Join(dataDir, config.ConfigFileName))
 	cfgExists := cfgStatErr == nil
 	if cfg != oldCfg && cfgExists {
@@ -1729,6 +1751,8 @@ func (a *App) Repatch(req InstallRequest) ActionResult {
 		cfg.PACMode != oldCfg.PACMode ||
 		cfg.Components.BrowserPAC != oldCfg.Components.BrowserPAC ||
 		cfg.Components.YouTubePAC != oldCfg.Components.YouTubePAC ||
+		cfg.Components.OpenCode != oldCfg.Components.OpenCode ||
+		cfg.OpenCodeProxyPort != oldCfg.OpenCodeProxyPort ||
 		cfg.Components.VPNTun != oldCfg.Components.VPNTun ||
 		cfg.VPNMode != oldCfg.VPNMode)
 	if cfgExists && trayReloadNeeded && isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
@@ -2883,8 +2907,14 @@ type LiveStatus struct {
 	RuleSetsReady   int    `json:"rulesetsReady"`
 	RuleSetsTotal   int    `json:"rulesetsTotal"`
 	UptimeSec       int64  `json:"uptimeSec"`
-	LastCheckAt     string `json:"lastCheckAt"`
-	LastCheckOk     bool   `json:"lastCheckOk"`
+	LastCheckAt         string `json:"lastCheckAt"`
+	LastCheckOk         bool   `json:"lastCheckOk"`
+	OpenCodeEnabled     bool   `json:"openCodeEnabled"`
+	OpenCodePort        int    `json:"openCodePort,omitempty"`
+	OpenCodeRunning     bool   `json:"openCodeRunning"`
+	OpenCodeEndpoint    string `json:"openCodeEndpoint,omitempty"`
+	OpenCodeEndpointKey string `json:"openCodeEndpointKey,omitempty"`
+	OpenCodeExitIP      string `json:"openCodeExitIp,omitempty"`
 }
 
 type trayLogEntry struct {
@@ -2929,19 +2959,25 @@ func (a *App) getLiveStatusWithConfigCtx(ctx context.Context, cfg *config.Config
 
 	rsStat := engine.RuleSetsStatus(dataDir)
 	pacCoveredByVPN := isBrowserPACCoveredByVPN(c)
+	ocPort := c.OpenCodeProxyPort
+	if ocPort <= 0 {
+		ocPort = config.DefaultOpenCodeProxyPt
+	}
 	ls := LiveStatus{
-		Installed:     isInstalledInDir(dataDir, pOpen, pendingDel),
-		ProxyRunning:  pOpen,
-		PACRunning:    pacOpen,
-		PinnedNode:    c.PinnedNode,
-		CanRepick:     c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
-		Mode:          c.Mode,
-		PACState:      "off",
-		YouTubePAC:    c.Components.YouTubePAC && c.Mode != "smartdns" && !pacCoveredByVPN,
-		VPNTun:        pacCoveredByVPN,
-		VPNMode:       engine.NormalizeVPNMode(c.VPNMode),
-		RuleSetsReady: rsStat.Ready,
-		RuleSetsTotal: rsStat.Total,
+		Installed:       isInstalledInDir(dataDir, pOpen, pendingDel),
+		ProxyRunning:    pOpen,
+		PACRunning:      pacOpen,
+		PinnedNode:      c.PinnedNode,
+		CanRepick:       c.Mode == "smartdns" || strings.TrimSpace(c.SubscriptionURL) != "",
+		Mode:            c.Mode,
+		PACState:        "off",
+		YouTubePAC:      c.Components.YouTubePAC && c.Mode != "smartdns" && !pacCoveredByVPN,
+		VPNTun:          pacCoveredByVPN,
+		VPNMode:         engine.NormalizeVPNMode(c.VPNMode),
+		RuleSetsReady:   rsStat.Ready,
+		RuleSetsTotal:   rsStat.Total,
+		OpenCodeEnabled: c.Components.OpenCode,
+		OpenCodePort:    ocPort,
 	}
 
 	if pacOpen {
@@ -2994,6 +3030,24 @@ func (a *App) getLiveStatusWithConfigCtx(ctx context.Context, cfg *config.Config
 			if lo, ok := st["lastCheckOk"].(bool); ok {
 				ls.LastCheckOk = lo
 			}
+			if oe, ok := st["openCodeEnabled"].(bool); ok {
+				ls.OpenCodeEnabled = oe
+			}
+			if op, ok := st["openCodePort"].(float64); ok && op > 0 {
+				ls.OpenCodePort = int(op)
+			}
+			if or, ok := st["openCodeRunning"].(bool); ok {
+				ls.OpenCodeRunning = or
+			}
+			if oep, ok := st["openCodeEndpoint"].(string); ok {
+				ls.OpenCodeEndpoint = oep
+			}
+			if oek, ok := st["openCodeEndpointKey"].(string); ok {
+				ls.OpenCodeEndpointKey = oek
+			}
+			if oip, ok := st["openCodeExitIp"].(string); ok {
+				ls.OpenCodeExitIP = oip
+			}
 		}
 	}
 
@@ -3045,6 +3099,112 @@ func (a *App) RepickNode() ActionResult {
 		}
 	}
 	return ActionResult{OK: true, Message: "Узел переключён"}
+}
+
+func (a *App) ResetOpenCodeLimit() ActionResult {
+	if !a.acquireOp() {
+		return ActionResult{OK: false, Message: errOpAlreadyRunning, Issues: 1}
+	}
+	defer a.releaseOp()
+
+	cfg, dataDir, _ := config.Load()
+	cfg.Normalize()
+	if !cfg.Components.OpenCode {
+		return ActionResult{OK: false, Message: "Компонент OpenCode отключён в настройках", Issues: 1}
+	}
+	a.log("== Сброс лимита и перезапуск OpenCode...")
+
+	a.stateMu.Lock()
+	selfExe := a.selfExe
+	a.stateMu.Unlock()
+	installedExe := filepath.Join(dataDir, "GravProxy.exe")
+	if _, err := os.Stat(installedExe); err != nil {
+		installedExe = selfExe
+	}
+
+	_, cfgStatErr := os.Stat(filepath.Join(dataDir, config.ConfigFileName))
+	cfgExists := cfgStatErr == nil
+	trayUp := isLoopbackOpen(cfg.PACPort, 200*time.Millisecond)
+	if !trayUp && cfgExists && cfg.Components.Tray && !isBrowserPACCoveredByVPN(cfg) && installedExe != "" {
+		a.log("  [INFO] Служба трея не запущена — пробую запустить прокси в трее...")
+		if a.startPlainTrayProxy(installedExe, dataDir, cfg.ProxyPort) {
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for {
+				if isLoopbackOpen(cfg.PACPort, 150*time.Millisecond) {
+					trayUp = true
+					break
+				}
+				if time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+
+	if trayUp {
+		body, status, err := a.doTrayRequest(dataDir, cfg.PACPort, http.MethodPost, "/_ctl/opencode-reset", 70*time.Second)
+		if err != nil {
+			a.log("  [FAIL] " + err.Error())
+			return ActionResult{OK: false, Message: err.Error(), Issues: 1}
+		}
+		if status < 200 || status >= 300 {
+			msg := parseTrayErrorMessage(body, status)
+			a.log("  [FAIL] " + msg)
+			return ActionResult{OK: false, Message: msg, Issues: 1}
+		}
+		var resp struct {
+			Message   string `json:"message"`
+			AllBurned bool   `json:"allBurned"`
+		}
+		_ = json.Unmarshal(body, &resp)
+		msg := strings.TrimSpace(resp.Message)
+		if msg == "" {
+			msg = "OpenCode сброшен и перезапущен"
+		}
+		if resp.AllBurned {
+			a.log("  [WARN] " + msg)
+		} else {
+			a.log("  [OK] " + msg)
+		}
+		return ActionResult{OK: true, Message: msg}
+	}
+
+	if raw := strings.TrimSpace(cfg.OpenCodeEndpointURL); raw != "" {
+		if ep, ok := happ.ParseProxyEndpointURL(raw); ok {
+			_, _ = opencode.RecordBurned(dataDir, time.Now(), engine.StabilityKey(ep), "")
+		}
+	}
+	if a.stopOpenCodeFn != nil {
+		a.stopOpenCodeFn()
+	} else {
+		patcher.StopOpenCodeProcesses()
+	}
+
+	ocPort := cfg.OpenCodeProxyPort
+	if installedExe != "" {
+		proxyURL := fmt.Sprintf("http://127.0.0.1:%d", ocPort)
+		if a.configureOpenCodeFn != nil {
+			_, _ = a.configureOpenCodeFn(dataDir, installedExe, proxyURL)
+		} else {
+			_, _ = patcher.ConfigureOpenCode(dataDir, installedExe, proxyURL)
+		}
+	}
+	var cleanRes opencode.CleanupResult
+	if a.cleanOpenCodeStateFn != nil {
+		cleanRes = a.cleanOpenCodeStateFn()
+	} else {
+		cleanRes = opencode.CleanDefaultState()
+	}
+	a.log(fmt.Sprintf("  [OK] Очистка БД OpenCode: drafts=%d, msg=%d, inbox=%d, sessions=%d",
+		cleanRes.DraftsCleared, cleanRes.MessagesCleared, cleanRes.InboxCleared, cleanRes.SessionsReset))
+	for _, e := range cleanRes.Errors {
+		a.log("  [WARN] " + e)
+	}
+
+	msg := "Локальный кэш сброшен и OpenCode остановлен, но служба трея не запущена — запустите GravProxy и откройте OpenCode"
+	a.log("  [WARN] " + msg)
+	return ActionResult{OK: false, Message: msg, Issues: 1}
 }
 
 func (a *App) TogglePause() ActionResult {

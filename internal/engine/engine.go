@@ -49,6 +49,17 @@ func BuildConfigJSON(ep happ.Endpoint, listenPort int, logLevel string) ([]byte,
 }
 
 func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort int, logLevel string) ([]byte, error) {
+	return BuildConfigJSONWithOptions(ep, listenPort, localDNSPort, "", logLevel)
+}
+
+func applyRouteBindInterface(route map[string]any, bindIface string) {
+	if iface := strings.TrimSpace(bindIface); iface != "" {
+		route["auto_detect_interface"] = true
+		route["default_interface"] = iface
+	}
+}
+
+func BuildConfigJSONWithOptions(ep happ.Endpoint, listenPort int, localDNSPort int, bindIface, logLevel string) ([]byte, error) {
 	if logLevel == "" {
 		logLevel = "warn"
 	}
@@ -57,6 +68,11 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 	}
 
 	if ep.Kind == happ.KindDirect {
+		route := map[string]any{
+			"default_domain_resolver": "local-dns",
+			"final":                   "direct-out",
+		}
+		applyRouteBindInterface(route, bindIface)
 		cfg := map[string]any{
 			"log": map[string]any{"level": logLevel, "timestamp": true},
 			"dns": map[string]any{
@@ -81,10 +97,7 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 					"domain_resolver":         map[string]any{"server": "local-dns", "strategy": "ipv4_only"},
 				},
 			},
-			"route": map[string]any{
-				"default_domain_resolver": "local-dns",
-				"final":                   "direct-out",
-			},
+			"route": route,
 		}
 		return json.MarshalIndent(cfg, "", "  ")
 	}
@@ -157,14 +170,18 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 					"domain_resolver":         "bootstrap",
 				},
 			},
-			"route": map[string]any{
-				"default_domain_resolver": "smartdns",
-				"rules": []any{
-					map[string]any{"domain_suffix": []string{"localhost", "local", "lan"}, "outbound": "direct-out"},
-					map[string]any{"ip_cidr": privateCIDRs(), "outbound": "direct-out"},
-				},
-				"final": "vps-out",
-			},
+			"route": func() map[string]any {
+				route := map[string]any{
+					"default_domain_resolver": "smartdns",
+					"rules": []any{
+						map[string]any{"domain_suffix": []string{"localhost", "local", "lan"}, "outbound": "direct-out"},
+						map[string]any{"ip_cidr": privateCIDRs(), "outbound": "direct-out"},
+					},
+					"final": "vps-out",
+				}
+				applyRouteBindInterface(route, bindIface)
+				return route
+			}(),
 		}
 		return json.MarshalIndent(cfg, "", "  ")
 	}
@@ -200,13 +217,17 @@ func BuildConfigJSONWithLocalDNS(ep happ.Endpoint, listenPort int, localDNSPort 
 				"tcp_keep_alive_interval": "10s",
 			},
 		},
-		"route": map[string]any{
-			"rules": []any{
-				map[string]any{"domain_suffix": []string{"localhost", "local", "lan"}, "outbound": "direct-out"},
-				map[string]any{"ip_cidr": privateCIDRs(), "outbound": "direct-out"},
-			},
-			"final": "vps-out",
-		},
+		"route": func() map[string]any {
+			route := map[string]any{
+				"rules": []any{
+					map[string]any{"domain_suffix": []string{"localhost", "local", "lan"}, "outbound": "direct-out"},
+					map[string]any{"ip_cidr": privateCIDRs(), "outbound": "direct-out"},
+				},
+				"final": "vps-out",
+			}
+			applyRouteBindInterface(route, bindIface)
+			return route
+		}(),
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }
@@ -769,9 +790,25 @@ func (m *Manager) prepareEnginePlanCtx(ctx context.Context, ep happ.Endpoint, li
 		}, nil
 	}
 
+	bindIface := ""
+	if vpn.BindPhysical {
+		candIface := strings.TrimSpace(DefaultPhysicalInterfaceName())
+		if candIface != "" && validatePhysicalInterfaceBinding(candIface) == nil {
+			bindIface = candIface
+		}
+	}
+
 	if NeedsXray(ep) {
+		resolvedIP := ""
+		if vpn.BindPhysical && !isIPLiteral(ep.Server) {
+			rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+			if ips := resolveIPv4BypassTUNFn(rCtx, ep.Server); len(ips) > 0 {
+				resolvedIP = ips[0]
+			}
+			rCancel()
+		}
 		// Dial domain directly in non-TUN mode (no static IPv4 pinning) and defer xraycore.New until after any old Xray closes.
-		pbCfg, err := BuildXrayConfig(ep, listenPort, "warning")
+		pbCfg, err := buildXrayConfigWithOpts(ep, listenPort, bindIface, resolvedIP, "warning")
 		if err != nil {
 			return nil, fmt.Errorf("invalid xray config: %w", err)
 		}
@@ -779,6 +816,7 @@ func (m *Manager) prepareEnginePlanCtx(ctx context.Context, ep happ.Endpoint, li
 			ep:         ep,
 			listenPort: listenPort,
 			vpn:        vpn,
+			bindIface:  bindIface,
 			needsXray:  true,
 			xrayCfg:    pbCfg,
 		}, nil
@@ -801,7 +839,7 @@ func (m *Manager) prepareEnginePlanCtx(ctx context.Context, ep happ.Endpoint, li
 		return nil, err
 	}
 
-	cfgBytes, err := BuildConfigJSONWithLocalDNS(ep, listenPort, localDNSPort, "warn")
+	cfgBytes, err := BuildConfigJSONWithOptions(ep, listenPort, localDNSPort, bindIface, "warn")
 	if err != nil {
 		closeEngineResources(nil, nil, newRelay)
 		return nil, err
@@ -913,11 +951,19 @@ func (m *Manager) startEnginePlan(plan *preparedEnginePlan) error {
 	}
 
 	if plan.xrayCfg != nil && plan.xrayInst == nil {
+		var releaseBind func()
+		if plan.vpn.BindPhysical {
+			releaseBind = acquireXrayDynamicPhysBind()
+		}
 		xInst, err := newXrayInstance(plan.xrayCfg)
 		if err != nil {
+			if releaseBind != nil {
+				releaseBind()
+			}
 			return fmt.Errorf("xray init failed: %w", err)
 		}
 		plan.xrayInst = xInst
+		plan.releaseDynBind = releaseBind
 	}
 	if plan.hasBoxOpts && plan.boxInst == nil {
 		bInst, err := box.New(box.Options{Context: plan.boxCtx, Options: plan.boxOpts})
